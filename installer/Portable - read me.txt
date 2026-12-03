@@ -1,0 +1,27 @@
+TaskbarNet, portable copy
+=========================
+
+This is TaskbarNet without an installer. Put this folder anywhere you like and
+double-click TaskbarNet.exe. Two rows of numbers appear on your taskbar, next
+to the clock. Right-click them for the menu.
+
+Good to know
+
+- This copy does not update itself. When a newer version is out, the menu and
+  About say so, and "Get the update" opens the download page. Download the new
+  zip and replace TaskbarNet.exe.
+
+- "Start with Windows > On" works here. "As administrator" does not: it is only
+  offered by the installed version, which lives in a folder that Windows
+  protects. Per-app internet speed still works in this copy for as long as you
+  use "Restart as administrator".
+
+- Your settings are saved in settings.xml, next to TaskbarNet.exe.
+
+- To remove it, choose Exit from the menu and delete this folder.
+
+Prefer an installer? It is on the same page:
+https://github.com/alistotleLB/TaskbarNet/releases/latest
+
+TaskbarNet is free, under the MIT licence (see LICENSE.txt).
+Created by Ali Chehade Farhat.

@@ -1,0 +1,176 @@
+# A real install, update and uninstall of a TEST build (identity TaskbarNetTest), in a work folder, with nothing on
+# screen and the foreground window watched about every 5 ms. Never touches a real TaskbarNet on this PC: its running
+# copy, its startup task, its Run entry, its registry record or its folders. -AlsoUntouched names more folders to check.
+param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\live'), [string[]]$AlsoUntouched = @(), [switch]$NoBuild)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Foreground.ps1')
+$S = $Work
+$pf = Join-Path $S 'pf'                       # stands in for Program Files
+$home1 = Join-Path $pf 'TaskbarNetTest'       # where the test copy is installed
+$exe = Join-Path $home1 'TaskbarNet.exe'
+$log = Join-Path $S 'log.txt'
+$testKey = 'HKCU:\Software\TaskbarNetTest'
+$uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TaskbarNetTest'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$roaming = Join-Path $env:APPDATA 'TaskbarNetTest'
+$local = Join-Path $env:LOCALAPPDATA 'TaskbarNetTest'
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'TaskbarNet (test build).lnk'
+$port = 47811
+$results = New-Object System.Collections.Generic.List[string]
+$script:failed = 0
+function Check([string]$What, [bool]$Ok, [string]$Detail = '') { if (-not $Ok) { $script:failed++ }; $results.Add(('{0}  {1}{2}' -f $(if ($Ok) { 'PASS' } else { 'FAIL' }), $What, $(if ($Detail) { "  [$Detail]" } else { '' }))) }
+function Wait-Until([scriptblock]$Test, [int]$Seconds) { $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt $Seconds) { if (& $Test) { return $true }; Start-Sleep -Milliseconds 200 }; return [bool](& $Test) }
+function LogText { if (Test-Path $log) { Get-Content $log -Raw -Encoding UTF8 } else { '' } }
+function TestMeters { @(Get-Process TaskbarNet -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($S, [StringComparison]::OrdinalIgnoreCase) }) }
+function Run-Hidden([string]$File, [string]$Arguments, [int]$Seconds = 60) {
+    $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru -WindowStyle Hidden; $null = $p.Handle
+    if (-not $p.WaitForExit($Seconds * 1000)) { try { $p.Kill() } catch { }; return 'TIMEOUT' }
+    return $p.ExitCode
+}
+# What belongs to the real TaskbarNet, to prove afterwards that none of it changed.
+function Real-State {
+    $task = (& schtasks.exe /Query /TN TaskbarNet /XML 2>$null) -join "`n"
+    $folder = (@('C:\Program Files\TaskbarNet') + $AlsoUntouched | ForEach-Object { Get-ChildItem $_ -Recurse -Force -ErrorAction SilentlyContinue } | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
+    $meters = (Get-Process TaskbarNet -ErrorAction SilentlyContinue | Where-Object { -not ($_.Path -and $_.Path.StartsWith($S, [StringComparison]::OrdinalIgnoreCase)) } | ForEach-Object { "$($_.Id)|$($_.StartTime.Ticks)" }) -join ','
+    $run = (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).TaskbarNet
+    $hklm = Test-Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TaskbarNet'
+    $settings = (Get-ChildItem (Join-Path $env:APPDATA 'TaskbarNet') -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)|$($_.Length)" }) -join ','
+    [ordered]@{ task = $task; folder = $folder; meters = $meters; run = "$run"; hklm = "$hklm"; roamingFiles = $settings; realProgramFiles = "$(Test-Path 'C:\Program Files\TaskbarNet')" }
+}
+
+$before = Real-State
+$feed = $null
+try {
+    # ---- 0. Two test builds: an older one (1.1.9) and the current source -------------------------------------
+    if (-not $NoBuild) {
+        if (Test-Path $S) { Remove-Item $S -Recurse -Force }
+        $null = New-Item -ItemType Directory -Force $S, (Join-Path $S 'src-old\installer')
+        foreach ($f in 'TaskbarNet.cs', 'app.manifest', 'TaskbarNet.ico', 'CHANGELOG.md', 'LICENSE', 'Build.ps1') { Copy-Item (Join-Path $Project $f) (Join-Path $S 'src-old') }
+        Copy-Item (Join-Path $Project 'installer\*') (Join-Path $S 'src-old\installer')
+        $utf8 = New-Object Text.UTF8Encoding($false)
+        $cs = [IO.File]::ReadAllText((Join-Path $S 'src-old\TaskbarNet.cs'), $utf8)
+        $current = [regex]::Match($cs, 'public const string Version = "([0-9.]+)"').Groups[1].Value
+        [IO.File]::WriteAllText((Join-Path $S 'src-old\TaskbarNet.cs'), $cs.Replace('public const string Version = "' + $current + '"', 'public const string Version = "1.1.9"'), $utf8)
+        $mf = [IO.File]::ReadAllText((Join-Path $S 'src-old\app.manifest'), $utf8)
+        [IO.File]::WriteAllText((Join-Path $S 'src-old\app.manifest'), $mf.Replace($current + '.0', '1.1.9.0'), $utf8)
+        & (Join-Path $S 'src-old\Build.ps1') -OutDir (Join-Path $S 'old') -TestId 3>$null | Out-Null
+        & (Join-Path $Project 'Build.ps1') -OutDir (Join-Path $S 'new') -TestId 3>$null | Out-Null
+    }
+    $oldSetup = Join-Path $S 'old\dist\TaskbarNet-Setup.exe'; $newSetup = Join-Path $S 'new\dist\TaskbarNet-Setup.exe'
+    $newVersion = (Get-Item (Join-Path $S 'new\TaskbarNet.exe')).VersionInfo.ProductVersion
+    Check 'two test builds exist (old 1.1.9, new from the source)' ((Get-Item $oldSetup).VersionInfo.ProductVersion -eq '1.1.9' -and (Get-Item $newSetup).VersionInfo.ProductVersion -eq $newVersion -and $newVersion -ne '1.1.9') "old $((Get-Item $oldSetup).VersionInfo.ProductVersion), new $newVersion"
+    foreach ($leftover in $home1, $roaming, $local, $log) { if (Test-Path $leftover) { Remove-Item $leftover -Recurse -Force } }
+
+    # ---- Test switches (read only by a test build) and a local stand-in for GitHub -----------------------------
+    $null = New-Item $testKey -Force
+    Set-ItemProperty $testKey Root $pf; Set-ItemProperty $testKey Log $log
+    Set-ItemProperty $testKey Feed "http://127.0.0.1:$port/"; Set-ItemProperty $testKey AutoUpdate '1'
+    $state = [hashtable]::Synchronized(@{ tag = "v$newVersion"; setup = $newSetup; stop = $false; hits = 0 })
+    $feed = [PowerShell]::Create()
+    $null = $feed.AddScript({
+        param($port, $state)
+        $listener = New-Object Net.HttpListener; $listener.Prefixes.Add("http://127.0.0.1:$port/"); $listener.Start()
+        while (-not $state.stop) {
+            $pending = $listener.BeginGetContext($null, $null)
+            while (-not $pending.AsyncWaitHandle.WaitOne(200)) { if ($state.stop) { $listener.Stop(); return } }
+            $context = $listener.EndGetContext($pending); $state.hits++
+            try {
+                if ($context.Request.Url.AbsolutePath -eq '/latest.json') {
+                    $bytes = [Text.Encoding]::UTF8.GetBytes('{ "tag_name": "' + $state.tag + '", "body": "- Test: the update arrived by itself.\n- Second: another line." }')
+                    $context.Response.ContentLength64 = $bytes.Length; $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+                } elseif ($context.Request.Url.AbsolutePath -eq '/TaskbarNet-Setup.exe') {
+                    $bytes = [IO.File]::ReadAllBytes($state.setup); $context.Response.ContentLength64 = $bytes.Length
+                    for ($at = 0; $at -lt $bytes.Length; $at += 8192) {   # slowly, so the percentage can be seen counting up
+                        $context.Response.OutputStream.Write($bytes, $at, [Math]::Min(8192, $bytes.Length - $at)); $context.Response.OutputStream.Flush(); Start-Sleep -Milliseconds 40
+                    }
+                } else { $context.Response.StatusCode = 404 }
+            } catch { } finally { try { $context.Response.Close() } catch { } }
+        }
+        $listener.Stop()
+    }).AddArgument($port).AddArgument($state)
+    $feedRun = $feed.BeginInvoke()
+
+    Start-Fg
+
+    # ---- 1. Install (old version), with a startup entry and settings left by a copy "somewhere else" -------------
+    $elsewhere = Join-Path $S 'elsewhere'; $null = New-Item -ItemType Directory -Force $elsewhere
+    [IO.File]::WriteAllText((Join-Path $elsewhere 'settings.xml'), '<?xml version="1.0"?><Settings><Interval>2000</Interval></Settings>')
+    Set-ItemProperty $runKey TaskbarNetTest ('"' + (Join-Path $elsewhere 'TaskbarNet.exe') + '"')
+    $code = Run-Hidden $oldSetup "/S /D=$home1"
+    Check 'install: the installer ran without windows and ended with 0' ($code -eq 0) "exit $code"
+    Check 'install: app, licence and uninstaller are in their own folder' ((Test-Path $exe) -and (Test-Path (Join-Path $home1 'LICENSE.txt')) -and (Test-Path (Join-Path $home1 'Uninstall.exe')) -and (Get-Item $exe).VersionInfo.ProductVersion -eq '1.1.9')
+    $record = Get-ItemProperty $uninstKey -ErrorAction SilentlyContinue
+    Check 'install: Windows has the record (name, version, place, uninstaller)' ($record -and $record.InstallLocation -eq $home1 -and $record.DisplayVersion -eq '1.1.9' -and $record.DisplayName -like 'TaskbarNet*' -and $record.UninstallString -like '*Uninstall.exe*' -and $record.Publisher -eq 'Ali Chehade Farhat')
+    Check 'install: Start menu shortcut' (Test-Path $shortcut)
+    Check 'install: did not start the app by itself (silent, not an update)' ((TestMeters).Count -eq 0)
+    Check 'install: Start with Windows of the copy elsewhere now starts the installed copy' ((Get-ItemProperty $runKey).TaskbarNetTest -eq ('"' + $exe + '"')) "$((Get-ItemProperty $runKey).TaskbarNetTest)"
+    Check 'install: that copy''s settings came along (into the install folder, not the user folder)' ((Test-Path (Join-Path $home1 'settings.xml')) -and (Get-Content (Join-Path $home1 'settings.xml') -Raw) -match '<Interval>2000</Interval>' -and -not (Test-Path (Join-Path $roaming 'settings.xml')))
+
+    # ---- 2. Start it; it finds the newer version, downloads it, and restarts into it -----------------------------
+    Start-Process $exe
+    Check 'run: the installed 1.1.9 starts' (Wait-Until { (LogText) -match '1\.1\.9 start: installed=True' } 15)
+    Check 'run: it knows it is installed, updates itself, and keeps settings in the user folder' ((LogText) -match ('1\.1\.9 start: installed=True admin=False selfUpdating=True settings=' + [regex]::Escape((Join-Path $roaming 'settings.xml')) + ' existed=True interval=2000'))
+    Check 'run: What''s new shown once for settings that came from an older copy' ((LogText) -match '1\.1\.9 dialog: What''s new in TaskbarNet 1\.1\.9')
+    Check 'update: download starts by itself (about 20 s after start)' (Wait-Until { (LogText) -match 'update: Downloading' } 40)
+    Check 'update: ready, and "Restart to update" pressed (by the test switch)' (Wait-Until { (LogText) -match 'restart to update: installer started' } 30)
+    $percents = @([regex]::Matches((LogText), 'update: Downloading (\d+)%') | ForEach-Object { [int]$_.Groups[1].Value })
+    Check 'update: the percentage counted up in steps' ($percents.Count -ge 5 -and ($percents | Sort-Object) -join ',' -eq ($percents -join ',')) "$($percents.Count) steps: $($percents -join ' ')"
+    Check 'update: the status line said so in words' ((LogText) -match ('Downloading version ' + [regex]::Escape($newVersion) + '. \d+%') -and (LogText) -match ('Version ' + [regex]::Escape($newVersion) + ' is ready to install\.'))
+    $restarted = Wait-Until { (LogText) -match ([regex]::Escape($newVersion) + ' start: installed=True') } 40
+    Check 'update: the new version started again by itself' $restarted
+    if (-not $restarted) { $results.Add('  processes at that moment: ' + ((Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'TaskbarNet*' -or $_.Name -like 'Un_*' -or $_.Name -eq 'schtasks.exe' } | ForEach-Object { "[$($_.ProcessId) parent $($_.ParentProcessId) $($_.CreationDate.ToString('HH:mm:ss')) $($_.CommandLine)]" }) -join ' ')) }
+    Check 'update: the installed file is the new version' ((Get-Item $exe).VersionInfo.ProductVersion -eq $newVersion) "$((Get-Item $exe).VersionInfo.ProductVersion)"
+    Check 'update: exactly one test meter runs, from the install folder' (((TestMeters).Count -eq 1) -and (TestMeters)[0].Path -eq $exe) "$((TestMeters | ForEach-Object Path) -join ', ')"
+    Check 'update: What''s new shown once after updating' (Wait-Until { (LogText) -match ([regex]::Escape($newVersion) + ' dialog: What''s new in TaskbarNet ' + [regex]::Escape($newVersion)) } 10)
+    Check 'update: the record says the new version' ((Get-ItemProperty $uninstKey).DisplayVersion -eq $newVersion)
+    Check 'update: the new version checks again and is up to date' (Wait-Until { (LogText) -match ([regex]::Escape($newVersion) + ' update: Current') } 40)
+    Check 'update: the downloaded installer was tidied away' (Wait-Until { @(Get-ChildItem (Join-Path $local 'update') -ErrorAction SilentlyContinue).Count -eq 0 } 5) "$((Get-ChildItem (Join-Path $local 'update') -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
+
+    # ---- 3. A portable copy (from the zip): says so, and does not update itself ----------------------------------
+    $null = Run-Hidden $exe '--exit' 20
+    Check 'exit: --exit closes the installed test meter' (Wait-Until { (TestMeters).Count -eq 0 } 10)
+    $portable = Join-Path $S 'portable'; if (Test-Path $portable) { Remove-Item $portable -Recurse -Force }
+    Expand-Archive (Join-Path $S 'new\dist\TaskbarNet-Portable.zip') $portable
+    Check 'portable: the zip holds the app, the licence and the note' ((@(Get-ChildItem $portable).Count -eq 3) -and (Test-Path (Join-Path $portable 'TaskbarNet.exe')) -and (Test-Path (Join-Path $portable 'Portable - read me.txt')) -and (Get-FileHash (Join-Path $portable 'TaskbarNet.exe')).Hash -eq (Get-FileHash (Join-Path $S 'new\TaskbarNet.exe')).Hash)
+    $state.tag = 'v9.9.9'
+    $mark = (LogText).Length
+    Start-Process (Join-Path $portable 'TaskbarNet.exe')
+    Check 'portable: starts as not installed, not self-updating, settings beside it' (Wait-Until { (LogText).Substring($mark) -match ('start: installed=False admin=False selfUpdating=False settings=' + [regex]::Escape((Join-Path $portable 'settings.xml'))) } 15)
+    Check 'portable: told about the newer version' (Wait-Until { (LogText).Substring($mark) -match 'update: Available 0% \| Version 9\.9\.9 is available\.' } 40)
+    Start-Sleep -Seconds 2
+    Check 'portable: downloaded nothing and did not restart' (-not ((LogText).Substring($mark) -match 'Downloading|restart to update') -and -not (Test-Path (Join-Path $local 'update\*')))
+    $null = Run-Hidden (Join-Path $portable 'TaskbarNet.exe') '--exit' 20
+    Check 'portable: closes' (Wait-Until { (TestMeters).Count -eq 0 } 10)
+
+    # ---- 4. Uninstall while the installed copy is running ---------------------------------------------------------
+    $state.tag = "v$newVersion"
+    Start-Process $exe
+    $null = Wait-Until { (TestMeters).Count -eq 1 } 10
+    $code = Run-Hidden (Join-Path $home1 'Uninstall.exe') '/S' 30
+    Check 'uninstall: folder, app and uninstaller are gone' (Wait-Until { -not (Test-Path $home1) } 40) "$((Get-ChildItem $home1 -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
+    Check 'uninstall: the running copy was closed' ((TestMeters).Count -eq 0)
+    Check 'uninstall: record, shortcut and Start with Windows entry are gone' (-not (Test-Path $uninstKey) -and -not (Test-Path $shortcut) -and -not (Get-ItemProperty $runKey).TaskbarNetTest)
+    Check 'uninstall: downloaded updates folder is gone' (-not (Test-Path $local))
+    Check 'uninstall: settings are kept' (Test-Path (Join-Path $roaming 'settings.xml'))
+    Check 'uninstall: the stand-in Program Files folder itself is untouched' (Test-Path $pf)
+} catch {
+    Check "the test script itself" $false $_.Exception.Message
+} finally {
+    $fg = Stop-Fg @($S)
+    # Leave nothing behind, whatever happened.
+    foreach ($m in TestMeters) { try { $m.Kill() } catch { } }
+    if ($feed) { $state.stop = $true; Start-Sleep -Milliseconds 400; $feed.Dispose() }
+    Remove-Item $testKey -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $uninstKey -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-ItemProperty $runKey TaskbarNetTest -ErrorAction SilentlyContinue
+    foreach ($leftover in $roaming, $local, $shortcut) { if (Test-Path $leftover) { Remove-Item $leftover -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+$after = Real-State
+foreach ($k in $before.Keys) { Check "the real TaskbarNet is untouched: $k" ($before[$k] -eq $after[$k]) }
+$results
+$fg
+'windows that were in front during the test:'; [Fg]::Seen.Keys | ForEach-Object { "  $_" }
+"feed requests served: $($state.hits)"
+"RESULT: $($results.Count - $script:failed) of $($results.Count) passed"
+'--- log'; LogText
+exit $script:failed

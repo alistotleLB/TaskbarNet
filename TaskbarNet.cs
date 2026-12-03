@@ -241,8 +241,8 @@ static class Native {
     public delegate bool EnumWindowsProc(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr data);
     // A private message (instead of WM_CLOSE) plus a window property identify the meter without relying on its title.
-    public static readonly uint ExitMessage = RegisterWindowMessage("TaskbarNet.Exit.v1");
-    public const string MeterProperty = "TaskbarNet.Meter.v1";
+    public static readonly uint ExitMessage = RegisterWindowMessage(Program.Id + ".Exit.v1");
+    public const string MeterProperty = Program.Id + ".Meter.v1";
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] public static extern int GetWindowLong(IntPtr window, int index);
@@ -613,7 +613,7 @@ public sealed class HardwareUsage {
 // Per-application network totals from the Windows kernel network event provider.
 // Needs administrator rights; runs only while the popup is being used.
 public sealed class NetworkTrace {
-    const string SessionName = "TaskbarNetNetwork";
+    const string SessionName = Program.Id + "Network";
     static readonly Guid Provider = new Guid("7DD42A49-5329-4832-8DFD-43D979153A88");
     static readonly long Stale = 4 * Stopwatch.Frequency;
     delegate void RecordCallback(IntPtr record);
@@ -1302,16 +1302,111 @@ public static class AppIcon {
         return found;
     }
 }
-// Asks GitHub whether a newer version has been published. This is the only time the app goes online: one small
-// request for the latest release of Program.Repo, 20 seconds after start, once a day after that, and whenever
-// "Check for updates" is pressed. The answer is shown in About and at the top of the right-click menu.
+// Where this copy of the app lives, and what follows from it. The installer puts the app in its own folder inside
+// Program Files, which Windows itself protects: ordinary programs cannot change files there, or swap the folder.
+// Only that copy may be set to start as administrator at sign-in (a program that starts with full rights must not
+// be replaceable), and only that copy updates itself. Every other copy is "portable": it works the same, but it
+// never starts as administrator by itself and never updates itself. The app never changes the permissions of any
+// folder, wherever it runs from (Build.ps1 stops the build if such a call comes back).
+public static class Install {
+    public const string SetupFile = "TaskbarNet-Setup.exe";
+    const string RecordKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + Program.Id;
+    public static readonly string Folder = Clean(AppDomain.CurrentDomain.BaseDirectory);
+    public static readonly bool Installed = IsInstalled(Folder, Recorded(), ProtectedRoots());
+    // A full path on a drive, tidied (no "..", no trailing slash); "" for anything else.
+    internal static string Clean(string path) {
+        try {
+            if (path == null || path.Length < 3 || !char.IsLetter(path[0]) || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return "";
+            return Path.GetFullPath(path).TrimEnd('\\');
+        } catch (Exception) { return ""; }
+    }
+    // True for a folder inside root, at any depth, but not root itself. "C:\Program Files Extra" is not inside "C:\Program Files".
+    internal static bool Within(string folder, string root) {
+        string inner = Clean(folder), outer = Clean(root);
+        return outer.Length > 3 && inner.Length > outer.Length + 1 && inner[outer.Length] == '\\' && inner.StartsWith(outer, StringComparison.OrdinalIgnoreCase);
+    }
+    // The installed copy sits exactly where the installer recorded, and that place is inside a folder Windows protects.
+    // Both must hold: a record alone could point anywhere, and a place alone was not put there by the installer.
+    internal static bool IsInstalled(string folder, string recorded, IEnumerable<string> roots) {
+        string here = Clean(folder), there = Clean(recorded);
+        if (here.Length == 0 || there.Length == 0 || !string.Equals(here, there, StringComparison.OrdinalIgnoreCase)) return false;
+        foreach (string root in roots ?? new string[0]) if (Within(here, root)) return true;
+        return false;
+    }
+    internal static List<string> ProtectedRoots() {
+        List<string> roots = new List<string>();
+        roots.Add(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+        roots.Add(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86));
+#if TESTID
+        roots.Add(Program.TestSetting("Root"));   // a throwaway folder stands in for Program Files in a live test
+#endif
+        return roots;
+    }
+    // Written by the installer where only administrators can write (a test build keeps its own record under the user).
+    static string Recorded() {
+        try {
+#if TESTID
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RecordKey))
+#else
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(RecordKey))
+#endif
+                return key == null ? "" : Convert.ToString(key.GetValue("InstallLocation", ""));
+        } catch (Exception) { return ""; }
+    }
+    // The program a startup task runs, read from Windows' description of the task; "" when there is none.
+    internal static string TaskCommand(string xml) {
+        xml = xml ?? "";
+        int start = xml.IndexOf("<Command>", StringComparison.Ordinal), end = xml.IndexOf("</Command>", StringComparison.Ordinal);
+        return start >= 0 && end > start ? System.Net.WebUtility.HtmlDecode(xml.Substring(start + 9, end - start - 9)).Trim().Trim('"') : "";
+    }
+    // A startup entry that starts another copy of TaskbarNet (an older one, somewhere else) is taken over by the installed copy.
+    internal static bool ShouldAdopt(string command, string thisExe) {
+        string other = Clean((command ?? "").Trim().Trim('"')), mine = Clean(thisExe);
+        return other.Length > 0 && mine.Length > 0 && !string.Equals(other, mine, StringComparison.OrdinalIgnoreCase) && string.Equals(Path.GetFileName(other), Path.GetFileName(mine), StringComparison.OrdinalIgnoreCase);
+    }
+    // Run once by the installer ("--installed"), with the installer's rights. If Start with Windows was set up for a
+    // copy somewhere else, it now starts this one, and that copy's settings come along when there are none yet.
+    internal static int AfterInstall() {
+        if (!Installed) return 1;
+        string exe = Application.ExecutablePath, moved = "";
+        try {
+            string output;
+            if (Meter.RunSchtasks("/Query /TN \"" + Program.Id + "\" /XML", out output) == 0 && ShouldAdopt(TaskCommand(output), exe)) { moved = TaskCommand(output); Meter.CreateElevatedTask(); }
+        } catch (Exception) { }
+        try {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(Meter.RunPath, true)) {
+                string command = key == null ? "" : Convert.ToString(key.GetValue(Program.Id, ""));
+                if (ShouldAdopt(command, exe)) { if (moved.Length == 0) moved = command.Trim().Trim('"'); key.SetValue(Program.Id, "\"" + exe + "\""); }
+            }
+        } catch (Exception) { }
+        try {
+            // Into the install folder, never into the user's folders: this runs with the installer's administrator
+            // rights. The meter reads its settings from here whenever they are the newest (Meter.LoadSettings).
+            string old = moved.Length > 0 ? Path.Combine(Path.GetDirectoryName(moved), "settings.xml") : "", mine = Path.Combine(Folder, "settings.xml");
+            if (old.Length > 0 && File.Exists(old) && !File.Exists(mine)) File.Copy(old, mine);   // the copy keeps its date, so the newest settings win
+        } catch (Exception) { }
+        return 0;
+    }
+}
+// Asks GitHub whether a newer version has been published. The app goes online for this only: one small request
+// for the latest release of Program.Repo, 20 seconds after start, once a day after that, and whenever "Check for
+// updates" is pressed; and, in the installed copy, the download of that newer version's installer from GitHub.
+// The answer is shown in About and at the top of the right-click menu.
 public static class Updates {
-    public enum Phase { Never, Checking, Current, Available, Failed }
+    public enum Phase { Never, Checking, Current, Available, Downloading, Ready, Failed }
     public static volatile Phase Now = Phase.Never;
-    public static string Latest = "", Notes = "", Error = "";
+    public static string Latest = "", Notes = "", Error = "", Tag = "", SetupPath = "";
+    public static volatile int Percent;              // how much of the new version has been downloaded, 0-100
+    public static volatile bool DownloadFailed;      // a newer version exists, but its installer could not be fetched
     public static DateTime When;
     public static event Action Changed;        // raised on whichever thread finished; listeners move to their own
     public static Func<string> Fetch = FromGitHub;   // tests and pictures put their own answer here, so they never go online
+    // Fetches a version's installer (address, where to write the bytes) and reports 0-100 as it goes. Tests put their own here.
+    public static Action<string, Stream, Action<int>> Download = FromGitHubFile;
+    // Only the installed copy updates itself. A portable copy says a newer version exists and where to get it.
+    public static bool SelfUpdating = Install.Installed;
+    public static Func<string> SetupFolder = DefaultSetupFolder;
+    static FileStream held;   // keeps the checked installer open, so no other program can swap or change it before it runs
     static int busy;
     public static string Page { get { return "https://github.com/" + Program.Repo; } }
     static void Raise() { Action listeners = Changed; if (listeners != null) listeners(); }
@@ -1320,11 +1415,16 @@ public static class Updates {
         Now = Phase.Checking; Raise();
         ThreadPool.QueueUserWorkItem(delegate {
             Phase result;
+            if (held == null) Tidy();   // the installer that brought this version is no longer needed
             try { result = Read(Fetch()); Error = ""; }
             catch (Exception e) { Error = Reason(e); result = Phase.Failed; }
             When = DateTime.Now;
+            // The installed copy fetches the new version straight away, in the background; "Restart to update" appears when it is ready.
+            if (result == Phase.Available && SelfUpdating) result = Fetched() ? Phase.Ready : GetSetup();
+            else if (result == Phase.Failed && Fetched()) result = Phase.Ready;   // a later check that fails does not throw away an update that is already waiting
+            Now = result;   // said before the next check may begin, so an old answer never lands on top of a new "Checking"
             Interlocked.Exchange(ref busy, 0);
-            Now = result; Raise();
+            Raise();
         });
     }
     // Reads GitHub's answer for the latest release: its tag is the version, its text is what's new.
@@ -1332,9 +1432,116 @@ public static class Updates {
         Dictionary<string, string> release = Json.Strings(json);
         string tag, notes;
         if (!release.TryGetValue("tag_name", out tag) || Parts(tag) == null) throw new FormatException("No version number in GitHub's answer.");
-        Latest = tag.Trim().TrimStart('v', 'V');
+        Tag = tag.Trim();
+        Latest = Tag.TrimStart('v', 'V');
         Notes = release.TryGetValue("body", out notes) ? notes : "";
-        return Newer(Latest, Program.Version) ? Phase.Available : Phase.Current;
+        return Newer(Latest, Running) ? Phase.Available : Phase.Current;
+    }
+    internal static string Running = Program.Version;   // the self-test pretends to be an older version here
+    // Back to "not checked yet", letting go of a waiting installer (the self-test, between its cases).
+    internal static void Reset() { Release(); DownloadFailed = false; Percent = 0; Latest = Notes = Tag = Error = ""; Now = Phase.Never; }
+    // Every release carries the installer under the same file name, so its address follows from the version tag.
+    internal static string SetupAddress(string tag) {
+#if TESTID
+        if (Program.TestSetting("Feed").Length > 0) return Program.TestSetting("Feed") + Install.SetupFile;
+#endif
+        return Page + "/releases/download/" + Uri.EscapeDataString(tag) + "/" + Install.SetupFile;
+    }
+    // Where the downloaded installer waits. A meter running as administrator will start it with full rights and no
+    // question from Windows, so there it is kept inside the install folder, which only administrators can write to.
+    static string DefaultSetupFolder() {
+        if (Install.Installed && Meter.IsAdmin()) return Path.Combine(Install.Folder, "update");
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Program.Id, "update");
+    }
+    static bool Fetched() { return held != null && Latest.Length > 0 && SetupPath.EndsWith("-" + Latest + ".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(SetupPath); }
+    static readonly object gate = new object();   // the waiting installer is never let go of while it is being started
+    static void Release() { lock (gate) { FileStream open = held; held = null; SetupPath = ""; if (open != null) open.Dispose(); } }
+    // Fetches the installer of the newer version, then checks that it really is TaskbarNet's installer for that version.
+    static Phase GetSetup() {
+        Release();
+        DownloadFailed = false; Percent = 0; Now = Phase.Downloading; Raise();
+        string file = "";
+        FileStream writer = null, bridge = null, keep = null;
+        try {
+            string folder = SetupFolder();
+            Directory.CreateDirectory(folder);
+            foreach (string old in Directory.GetFiles(folder, "TaskbarNet-Setup-*")) { try { File.Delete(old); } catch (Exception) { } }
+            file = Path.Combine(folder, "TaskbarNet-Setup-" + Latest + ".exe");
+            // What runs must be exactly what GitHub sent. So the bytes are fingerprinted as they arrive; the file is
+            // never without one of our handles on it (nobody can delete or replace it); the handle that is kept
+            // refuses to open while anyone else can write to the file; and the kept file is fingerprinted again.
+            byte[] sent, kept;
+            writer = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.Read);
+            using (System.Security.Cryptography.SHA256 fingerprint = System.Security.Cryptography.SHA256.Create()) {
+                HashingStream through = new HashingStream(writer, fingerprint);
+                Download(SetupAddress(Tag), through, delegate(int percent) {
+                    percent = Math.Max(0, Math.Min(100, percent));
+                    if (percent != Percent) { Percent = percent; Raise(); }
+                });
+                writer.Flush();
+                sent = through.Finish();
+            }
+            bridge = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            writer.Dispose(); writer = null;
+            if (Between != null) Between(file);
+            keep = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            bridge.Dispose(); bridge = null;
+            using (System.Security.Cryptography.SHA256 fingerprint = System.Security.Cryptography.SHA256.Create()) kept = fingerprint.ComputeHash(keep);
+            // It is started by the place Windows itself reports for the kept file, so a redirected folder cannot lead elsewhere.
+            string real = FinalPath(keep);
+            if (real.Length == 0) real = file;
+            if (!sent.SequenceEqual(kept) || !IsSetup(real, Latest)) throw new InvalidDataException("Not the installer that was expected.");
+            lock (gate) { held = keep; keep = null; SetupPath = real; }
+            Percent = 100;
+            return Phase.Ready;
+        } catch (Exception) {
+            foreach (FileStream open in new[] { writer, bridge, keep }) if (open != null) open.Dispose();
+            try { if (file.Length > 0 && File.Exists(file)) File.Delete(file); } catch (Exception) { }   // no half or wrong download is left behind
+            DownloadFailed = true; return Phase.Available;
+        }
+    }
+    internal static Action<string> Between;   // the self-test meddles with the file here, at the one moment the writer has let go
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint GetFinalPathNameByHandle(IntPtr file, System.Text.StringBuilder path, uint size, uint flags);
+    static string FinalPath(FileStream open) {
+        try {
+            System.Text.StringBuilder path = new System.Text.StringBuilder(1024);
+            uint length = GetFinalPathNameByHandle(open.SafeFileHandle.DangerousGetHandle(), path, 1024, 0);
+            string full = length == 0 || length >= 1024 ? "" : path.ToString();
+            return full.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? "" : full.StartsWith(@"\\?\", StringComparison.Ordinal) ? full.Substring(4) : full;
+        } catch (Exception) { return ""; }
+    }
+    // A Windows program whose own details say "TaskbarNet" and exactly the version that was announced.
+    internal static bool IsSetup(string file, string version) {
+        try {
+            if (new FileInfo(file).Length < 30000) return false;
+            using (FileStream start = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read)) if (start.ReadByte() != 'M' || start.ReadByte() != 'Z') return false;
+            FileVersionInfo details = FileVersionInfo.GetVersionInfo(file);
+            return details.ProductName == "TaskbarNet" && Parts(details.ProductVersion) != null && Parts(version) != null && !Newer(details.ProductVersion, version) && !Newer(version, details.ProductVersion);
+        } catch (Exception) { return false; }
+    }
+    // "Restart to update": starts the waiting installer without its windows. It closes the meter, replaces it and
+    // starts it again. Windows asks for permission first, unless the meter already runs as administrator.
+    // False when there is nothing to run or permission was declined; the meter then simply carries on.
+    public static bool RunSetup() {
+        lock (gate) {
+            if (Now != Phase.Ready || !Fetched()) return false;
+            try {
+                ProcessStartInfo info = new ProcessStartInfo(SetupPath, "/S /update");
+                info.UseShellExecute = true; info.WorkingDirectory = Path.GetDirectoryName(SetupPath);
+                Process started = Process.Start(info);
+                if (started != null) started.Dispose();
+                return true;
+            } catch (Exception) { return false; }
+        }
+    }
+    // A download left behind by an earlier version (the update that was just installed) is removed before the next
+    // check. Only in the folder this copy itself downloads to: a meter running as administrator never deletes
+    // anything in a folder that other programs control.
+    public static void Tidy() {
+        try {
+            string folder = SetupFolder();
+            if (Install.Installed && Directory.Exists(folder)) foreach (string old in Directory.GetFiles(folder, "TaskbarNet-Setup-*")) { try { File.Delete(old); } catch (Exception) { } }
+        } catch (Exception) { }
     }
     static int[] Parts(string version) {
         string[] bits = (version ?? "").Trim().TrimStart('v', 'V').Split('.');
@@ -1359,22 +1566,66 @@ public static class Updates {
         if (reply != null) return "GitHub didn't answer the update check. Try again later.";
         return "Couldn't reach GitHub. Check your internet connection.";
     }
+    // The line at the top of the right-click menu while a newer version waits; it opens About.
+    public static string MenuLine() {
+        Phase phase = Now;
+        return phase == Phase.Ready ? "Version " + Latest + " is ready: restart to update…" : phase == Phase.Available || phase == Phase.Downloading ? "Version " + Latest + " is available…" : "";
+    }
     public static string StatusText() {
         switch (Now) {
             case Phase.Checking: return "Checking for updates…";
             case Phase.Current: return "You have the latest version. Checked " + (When.Date == DateTime.Now.Date ? "today" : "on " + When.ToString("d MMM", CultureInfo.InvariantCulture)) + " at " + When.ToString("HH:mm", CultureInfo.InvariantCulture) + ".";
-            case Phase.Available: return "Version " + Latest + " is available.";
+            case Phase.Available: return SelfUpdating && DownloadFailed ? "Version " + Latest + " is available, but the download didn't finish." : "Version " + Latest + " is available.";
+            case Phase.Downloading: return "Downloading version " + Latest + "… " + Percent + "%";
+            case Phase.Ready: return "Version " + Latest + " is ready to install.";
             case Phase.Failed: return Error.Length > 0 ? Error : "Couldn't check for updates. Try again later.";
             default: return "TaskbarNet hasn't checked for updates yet.";
         }
     }
+    // Only GitHub's own servers, and only over an encrypted connection.
+    internal static bool Trusted(Uri address) {
+#if TESTID
+        if (Program.TestSetting("Feed").Length > 0) return true;
+#endif
+        if (address == null || !address.IsAbsoluteUri || address.Scheme != "https") return false;
+        string host = address.Host.ToLowerInvariant();
+        return host == "github.com" || host.EndsWith(".github.com", StringComparison.Ordinal) || host.EndsWith(".githubusercontent.com", StringComparison.Ordinal);
+    }
+    // The installer of one release, saved to a file. It is followed wherever GitHub sends it, as long as that is still GitHub.
+    static void FromGitHubFile(string address, Stream to, Action<int> progress) {
+        if (!Trusted(new Uri(address))) throw new System.Net.WebException("Not a GitHub address.");
+        System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072;   // TLS 1.2, which GitHub requires
+        System.Net.HttpWebRequest request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(address);
+        request.UserAgent = "TaskbarNet/" + Program.Version;
+        request.Timeout = 30000; request.ReadWriteTimeout = 30000;
+        using (System.Net.WebResponse response = request.GetResponse()) {
+            if (!Trusted(response.ResponseUri)) throw new System.Net.WebException("The download left GitHub.");
+            long total = response.ContentLength, done = 0;
+            using (Stream from = response.GetResponseStream()) {
+                byte[] part = new byte[65536];
+                int read;
+                while ((read = from.Read(part, 0, part.Length)) > 0) {
+                    done += read;
+                    if (done > 100000000) throw new InvalidDataException("The download is far larger than the installer can be.");   // the installer is well under 1 MB
+                    to.Write(part, 0, read);
+                    if (total > 0) progress((int)(done * 100 / total));
+                }
+            }
+            if (total > 0 && done != total) throw new EndOfStreamException("The download stopped early.");
+        }
+    }
     static string FromGitHub() {
         System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072;   // TLS 1.2, which GitHub requires
-        System.Net.HttpWebRequest request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://api.github.com/repos/" + Program.Repo + "/releases/latest");
+        string address = "https://api.github.com/repos/" + Program.Repo + "/releases/latest";
+#if TESTID
+        if (Program.TestSetting("Feed").Length > 0) address = Program.TestSetting("Feed") + "latest.json";
+#endif
+        System.Net.HttpWebRequest request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(address);
         request.UserAgent = "TaskbarNet/" + Program.Version; request.Accept = "application/vnd.github+json";
         request.Timeout = 15000; request.ReadWriteTimeout = 15000;
         using (System.Net.WebResponse response = request.GetResponse())
         using (StreamReader reader = new StreamReader(response.GetResponseStream(), System.Text.Encoding.UTF8)) {
+            if (!Trusted(response.ResponseUri)) throw new System.Net.WebException("The answer did not come from GitHub.");
             char[] part = new char[8192];
             System.Text.StringBuilder all = new System.Text.StringBuilder();
             int read;
@@ -1382,6 +1633,23 @@ public static class Updates {
             return all.ToString();
         }
     }
+}
+// Passes bytes on to a file and fingerprints them (SHA-256) on the way, so the download can be compared with the file kept.
+sealed class HashingStream : Stream {
+    readonly Stream inner;
+    readonly System.Security.Cryptography.HashAlgorithm fingerprint;
+    public HashingStream(Stream to, System.Security.Cryptography.HashAlgorithm with) { inner = to; fingerprint = with; }
+    public override void Write(byte[] buffer, int offset, int count) { inner.Write(buffer, offset, count); fingerprint.TransformBlock(buffer, offset, count, null, 0); }
+    public byte[] Finish() { fingerprint.TransformFinalBlock(new byte[0], 0, 0); return fingerprint.Hash; }
+    public override void Flush() { inner.Flush(); }
+    public override bool CanRead { get { return false; } }
+    public override bool CanSeek { get { return false; } }
+    public override bool CanWrite { get { return true; } }
+    public override long Length { get { throw new NotSupportedException(); } }
+    public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+    public override int Read(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+    public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+    public override void SetLength(long value) { throw new NotSupportedException(); }
 }
 // Just enough JSON for a GitHub release: the text values at the top level of an object. Nested objects and lists
 // are stepped over properly, so a "tag_name" or "body" inside them (or inside a text) is never mistaken for the real one.
@@ -1500,7 +1768,12 @@ public static class Say {
     public static DialogText SaveFailed(string details) { return new DialogText("Couldn't save your settings", "They will work until TaskbarNet closes.", details); }
     public static DialogText AdminFirst() { return new DialogText("Administrator rights needed", "Right-click the meter and choose Restart as administrator, then pick this option again.", null); }
     public static DialogText StartupFailed(bool turningOff, string details) { return new DialogText(turningOff ? "Couldn't turn off Start with Windows" : "Couldn't set TaskbarNet to start with Windows", "Try again, or restart your PC first.", details); }
-    public static DialogText FolderUnprotected(string details) { return new DialogText("Start with Windows is on", "But TaskbarNet couldn't protect its own folder.", details); }
+    // A portable copy was asked to start as administrator: say why not, and where the installer is. First button = get it.
+    public static DialogText AdminNeedsInstall() {
+        DialogText text = new DialogText("This needs the installed version", "Starting as administrator is only offered when TaskbarNet is installed, in a folder that other programs can't change. This copy runs from an ordinary folder.", null);
+        text.Buttons = new[] { "Get the installer", "Cancel" };
+        return text;
+    }
     public static DialogText StartupLocked(string details) { return new DialogText("Couldn't change Start with Windows", "It was set up with administrator rights. Restart TaskbarNet as administrator, then try again.", details); }
     // What's new in one version: at most eight short items, or the standard line when a version only has fixes.
     public static DialogText WhatsNew(string version, List<string> items) {
@@ -1510,15 +1783,20 @@ public static class Say {
     public static DialogText About(bool amdCard, List<DialogRow> rows) {
         DialogText text = new DialogText("TaskbarNet", "Version " + Program.Version + "\nCreated by " + Program.Author, null);
         text.Hero = true; text.MainButton = false; text.Buttons = new[] { "Close" }; text.Rows = rows;
-        text.Note = "Speeds are in megabytes per second (1 MB = 1,000,000 bytes). TaskbarNet goes online only to ask GitHub whether a newer version exists." + (amdCard ? " Graphics memory on AMD cards is experimental." : "");
+        text.Note = "Speeds are in megabytes per second (1 MB = 1,000,000 bytes). " +
+            (Updates.SelfUpdating ? "TaskbarNet goes online only to ask GitHub whether a newer version exists, and to download it." : "TaskbarNet goes online only to ask GitHub whether a newer version exists. This is a portable copy: it tells you about a new version but doesn't update itself.") +
+            (amdCard ? " Graphics memory on AMD cards is experimental." : "");
         return text;
     }
-    public static List<DialogRow> AboutRows(Action check, Action get, Action news, Action page, Action folder) {
+    // The update line, its one button and the links. The installed copy downloads a newer version by itself and then
+    // offers "Restart to update"; a portable copy offers "Get the update", which opens the download page.
+    public static List<DialogRow> AboutRows(Action check, Action get, Action restart, Action news, Action page, Action folder) {
         List<DialogRow> rows = new List<DialogRow>();
         Updates.Phase phase = Updates.Now;
         rows.Add(DialogRow.Line(Updates.StatusText()));
-        if (phase == Updates.Phase.Available) {
-            rows.Add(DialogRow.Button("Get the update", get, true, false));
+        if (phase == Updates.Phase.Available || phase == Updates.Phase.Downloading || phase == Updates.Phase.Ready) {
+            if (phase == Updates.Phase.Available) rows.Add(Updates.SelfUpdating ? DialogRow.Button("Try again", check, true, false) : DialogRow.Button("Get the update", get, true, false));
+            else rows.Add(DialogRow.Button("Restart to update", restart, true, phase == Updates.Phase.Downloading));   // greyed until the download is complete
             rows.Add(DialogRow.Link(Changelog.Bullets(Updates.Notes).Count > 0 ? "See what's new in " + Updates.Latest : "See what's new on GitHub", news));
         } else {
             rows.Add(DialogRow.Button(phase == Updates.Phase.Failed ? "Try again" : "Check for updates", check, false, phase == Updates.Phase.Checking));
@@ -1675,6 +1953,7 @@ public sealed class AppDialog : Form {
     // opened: handed the dialog just before it appears, for a caller that changes its rows while it is open (About).
     public static int Show(DialogText text, bool light, Action<AppDialog> opened) {
         if (Program.SelfTest) return text.Buttons.Length - 1;   // tests never put a window on screen
+        if (Program.TestQuiet) { Program.TestLog("dialog: " + text.Heading); return text.Buttons.Length - 1; }   // a quiet live test (test builds only)
         // Always-on-top is set here only, for a dialog the user is about to see. Windows activates a window the moment it
         // is made always-on-top, even a hidden one, so the copies made for tests and pictures must never have it.
         using (AppDialog dialog = new AppDialog(text, light, 0f)) { dialog.TopMost = true; if (opened != null) opened(dialog); dialog.ShowDialog(); return dialog.Result; }
@@ -1717,10 +1996,26 @@ public sealed class AppDialog : Form {
     }
     // Replaces the extra rows while the dialog is open (About's update line and buttons) and keeps the keyboard where it was.
     internal void SetRows(List<DialogRow> next) {
+        next = next ?? new List<DialogRow>();
+        // The same rows with new words (a download percentage counting up): change them in place, so nothing flickers.
+        bool same = next.Count > 0 && next.Count == rows.Count && rowControls.Count == rows.Count;
+        for (int i = 0; same && i < next.Count; i++) same = next[i].Kind == rows[i].Kind;
+        if (same) {
+            bool lost = false;
+            rows = next;
+            for (int i = 0; i < rows.Count; i++) {
+                Control control = rowControls[i];
+                if (control.Text != rows[i].Text) { control.Text = control.AccessibleName = rows[i].Text; control.Invalidate(); }
+                if (control is DialogButton && control.Enabled == rows[i].Busy) { lost |= rows[i].Busy && control == ActiveControl; control.Enabled = !rows[i].Busy; }
+            }
+            Arrange();
+            if (lost && Visible && !Quiet) buttons[0].Select();
+            return;
+        }
         int had = rowControls.IndexOf(ActiveControl);
         foreach (Control old in rowControls) { Controls.Remove(old); old.Dispose(); }
         rowControls.Clear();
-        rows = next ?? new List<DialogRow>();
+        rows = next;
         foreach (DialogRow row in rows) {
             Control control;
             if (row.Kind == DialogRow.Sort.Text) { control = new DialogLabel(); control.ForeColor = Fluent.Ink(!light); }
@@ -1729,8 +2024,8 @@ public sealed class AppDialog : Form {
                 button.Kind = row.Kind == DialogRow.Sort.Link ? DialogButton.Look.Link : row.Kind == DialogRow.Sort.MainButton ? DialogButton.Look.Main : DialogButton.Look.Plain;
                 if (row.Kind == DialogRow.Sort.Link) { button.AccessibleRole = AccessibleRole.Link; button.Cursor = Cursors.Hand; }
                 button.Enabled = !row.Busy;
-                Action run = row.Run;
-                button.Click += delegate { if (run != null) run(); };   // does its job; the dialog stays open
+                int index = rowControls.Count;
+                button.Click += delegate { Action run = index < rows.Count ? rows[index].Run : null; if (run != null) run(); };   // does its job; the dialog stays open
                 control = button;
             }
             control.Text = control.AccessibleName = row.Text;
@@ -1960,7 +2255,7 @@ public class Meter : Form {
     readonly ProcessUsage usage;
     readonly NetworkTrace network;
     readonly bool isAdmin = IsAdmin();
-    static bool IsAdmin() {
+    internal static bool IsAdmin() {
         try { using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator); }
         catch (Exception) { return false; }
     }
@@ -1983,21 +2278,30 @@ public class Meter : Form {
     static int CurrentPid() { using (Process p = Process.GetCurrentProcess()) return p.Id; }
     static readonly Media.Typeface MeterTypeface = new Media.Typeface(new Media.FontFamily("Segoe UI Variable Small"), Wpf.FontStyles.Normal, Wpf.FontWeights.Normal, Wpf.FontStretches.Normal);
     readonly string settingsPath = SettingsPath;
-    // settings.xml lives beside the executable (portable). When that folder cannot be written - for example the
-    // protected install folder while the meter runs without administrator rights - it lives in %APPDATA%\TaskbarNet,
-    // starting from a copy of the portable settings.
+    // Where settings.xml is SAVED. A portable copy: beside the executable, or in the user's %APPDATA%\TaskbarNet when
+    // its folder cannot be written. The installed copy: in %APPDATA%\TaskbarNet; but while it runs as administrator,
+    // beside the executable in the install folder, because a program with full rights must not write into a folder
+    // that other programs control (they could point that folder somewhere else). Settings are READ from whichever of
+    // the two places was saved last (LoadSettings), so both ways of running show the same settings.
+    internal static readonly string RoamingSettings = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), Program.Id, "settings.xml");
+    internal static string SettingsFile(bool installed, bool admin, string folder, string roaming, bool folderWritable) {
+        string beside = Path.Combine(folder, "settings.xml");
+        if (installed) return admin ? beside : roaming;
+        return folderWritable ? beside : roaming;
+    }
+    static readonly string BesideSettings = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.xml");
     static readonly string SettingsPath = ChooseSettingsPath();
     static string ChooseSettingsPath() {
-        string folder = AppDomain.CurrentDomain.BaseDirectory, beside = Path.Combine(folder, "settings.xml");
-        try {
+        string folder = AppDomain.CurrentDomain.BaseDirectory;
+        bool writable = false;
+        if (!Install.Installed) try {
             string probe = Path.Combine(folder, "settings.write-test");
             using (File.Create(probe, 1, FileOptions.DeleteOnClose)) { }
-            return beside;
+            writable = true;
         } catch (Exception) { }
-        string roaming = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TaskbarNet");
-        string fallback = Path.Combine(roaming, "settings.xml");
-        try { Directory.CreateDirectory(roaming); if (!File.Exists(fallback) && File.Exists(beside)) File.Copy(beside, fallback); } catch (Exception) { }
-        return fallback;
+        string chosen = SettingsFile(Install.Installed, IsAdmin(), folder, RoamingSettings, writable);
+        try { Directory.CreateDirectory(Path.GetDirectoryName(chosen)); } catch (Exception) { }
+        return chosen;
     }
     static readonly XmlSerializer SettingsXml = new XmlSerializer(typeof(Settings));
     bool saveWarned;
@@ -2096,7 +2400,7 @@ public class Meter : Form {
         BackColor = Color.Black; ForeColor = Color.White;
         if (owner == null) {
         RefreshTheme(Stopwatch.GetTimestamp()); UpdateTrayIcon();
-        tray.Text = "TaskbarNet — MB/s"; tray.Visible = true;
+        tray.Text = "TaskbarNet — MB/s"; tray.Visible = !Program.TestQuiet;
         tray.ContextMenuStrip = menu;
         }
         ContextMenuStrip = owner != null ? owner.menu : menu;
@@ -2131,15 +2435,9 @@ public class Meter : Form {
         MouseMove += delegate { if (!hoverTimer.Enabled) hoverTimer.Start(); };
         MouseLeave += delegate { HoverTick(); };
         if (owner == null) ThreadPool.QueueUserWorkItem(delegate {
-            try {
-                string o; startupTask = RunSchtasks("/Query /TN TaskbarNet /XML", out o) == 0;
-                // Re-apply the folder protection at every elevated start while the administrator startup task
-                // runs this very executable (never a development copy elsewhere).
-                int start = o.IndexOf("<Command>", StringComparison.Ordinal), end = o.IndexOf("</Command>", StringComparison.Ordinal);
-                string command = start >= 0 && end > start ? System.Net.WebUtility.HtmlDecode(o.Substring(start + 9, end - start - 9)).Trim().Trim('"') : "";
-                if (startupTask && isAdmin && !Program.SelfTest && string.Equals(Path.GetFullPath(command), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)) SecureFolder();
-            } catch (Exception) { }
+            try { string o; startupTask = RunSchtasks("/Query /TN \"" + Program.Id + "\"", out o) == 0; } catch (Exception) { }
         });
+        if (owner == null) Program.TestLog("start: installed=" + Install.Installed + " admin=" + isAdmin + " selfUpdating=" + Updates.SelfUpdating + " settings=" + settingsPath + " existed=" + settingsExisted + " interval=" + settings.Interval + " from=" + Install.Folder);
         Shown += delegate {
             if (announce) { announce = false; SaveSettings(); BeginInvoke(new Action(delegate { AppDialog.Show(Say.WhatsNew(Program.Version, Changelog.Items(Changelog.Text, Program.Version)), DarkText()); })); }
         };
@@ -2206,12 +2504,16 @@ public class Meter : Form {
     }
     protected override bool ShowWithoutActivation { get { return true; } }
     // 0x8 = always on top, set as a window style and not through Form.TopMost (see HoverCard: TopMost takes the keyboard).
-    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x00080000 | 0x8; return c; } }
+    // A quiet live test (test builds only) adds 0x20: the mouse passes through the unseen test meter to whatever is under it.
+    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x00080000 | 0x8 | (Program.TestQuiet ? 0x20 : 0); return c; } }
     bool settingsExisted;
     Settings LoadSettings() {
         Settings loaded;
-        settingsExisted = File.Exists(settingsPath);
-        try { using (Stream s = File.OpenRead(settingsPath)) loaded = (Settings)SettingsXml.Deserialize(s); }
+        // Read from whichever place was saved last: the one this copy saves to, or the other one (see SettingsFile).
+        string from = settingsPath, other = string.Equals(settingsPath, BesideSettings, StringComparison.OrdinalIgnoreCase) ? RoamingSettings : BesideSettings;
+        try { if (File.Exists(other) && (!File.Exists(from) || File.GetLastWriteTimeUtc(other) > File.GetLastWriteTimeUtc(from))) from = other; } catch (Exception) { }
+        settingsExisted = File.Exists(from);
+        try { using (Stream s = File.OpenRead(from)) loaded = (Settings)SettingsXml.Deserialize(s); }
         catch { loaded = new Settings(); }
         if (loaded.MonitorOffsets == null) loaded.MonitorOffsets = new List<MonitorOffset>();
         if (loaded.Interval != 500 && loaded.Interval != 1000 && loaded.Interval != 2000) loaded.Interval = 1000;
@@ -2233,11 +2535,11 @@ public class Meter : Form {
     }
     bool StartupEnabled() {
         using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
-            return k != null && k.GetValue("TaskbarNet") != null;
+            return k != null && k.GetValue(Program.Id) != null;
     }
     volatile bool startupTask;   // an elevated "run at logon" scheduled task exists
-    const string RunPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    static int RunSchtasks(string arguments, out string output) {
+    internal const string RunPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    internal static int RunSchtasks(string arguments, out string output) {
         ProcessStartInfo info = new ProcessStartInfo("schtasks.exe", arguments);
         info.UseShellExecute = false; info.CreateNoWindow = true; info.RedirectStandardOutput = true; info.RedirectStandardError = true;
         using (Process process = Process.Start(info)) {
@@ -2249,12 +2551,12 @@ public class Meter : Form {
     }
     void SetRunKey(bool on) {
         using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunPath)) {
-            if (on) key.SetValue("TaskbarNet", "\"" + Application.ExecutablePath + "\"");
-            else key.DeleteValue("TaskbarNet", false);
+            if (on) key.SetValue(Program.Id, "\"" + Application.ExecutablePath + "\"");
+            else key.DeleteValue(Program.Id, false);
         }
     }
     // Returns null on success, otherwise the reason. Needs administrator rights.
-    string CreateElevatedTask() {
+    internal static string CreateElevatedTask() {
         string user = WindowsIdentity.GetCurrent().Name, exe = Application.ExecutablePath, folder = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
         string xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
             "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
@@ -2262,62 +2564,35 @@ public class Meter : Form {
             "  <Principals><Principal id=\"Author\"><UserId>" + System.Security.SecurityElement.Escape(user) + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
             "  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled></Settings>\r\n" +
             "  <Actions Context=\"Author\"><Exec><Command>" + System.Security.SecurityElement.Escape(exe) + "</Command><WorkingDirectory>" + System.Security.SecurityElement.Escape(folder) + "</WorkingDirectory></Exec></Actions>\r\n</Task>";
-        string file = Path.Combine(Path.GetTempPath(), "TaskbarNet-task.xml"), output;
+        // Windows reads the task's description from a file. It is written into the install folder, where only
+        // administrators can write (the task is only ever made by the installed copy, as administrator), and never
+        // into the temp folder, where another program could swap it before Windows reads it.
+        string file = Path.Combine(Install.Folder, Program.Id + "-task.xml"), output;
         File.WriteAllText(file, xml, System.Text.Encoding.Unicode);
-        int code = RunSchtasks("/Create /TN \"TaskbarNet\" /XML \"" + file + "\" /F", out output);
+        int code = RunSchtasks("/Create /TN \"" + Program.Id + "\" /XML \"" + file + "\" /F", out output);
         try { File.Delete(file); } catch (Exception) { }
         return code == 0 ? null : output.Trim();
     }
-    // The administrator startup task runs this executable with full rights at every sign-in. If ordinary
-    // programs could change files in this folder, they could swap the executable and gain administrator
-    // rights silently. So only Administrators and Windows itself may change it; everyone else may read
-    // and run it. OWNER RIGHTS limits the folder owner too, who could otherwise rewrite these permissions.
-    // Returns null on success, otherwise the reason. Needs administrator rights.
-    internal static string SecureFolder() {
-        try {
-            string folder = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-            var inherit = System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit;
-            var none = System.Security.AccessControl.PropagationFlags.None;
-            var allow = System.Security.AccessControl.AccessControlType.Allow;
-            var full = System.Security.AccessControl.FileSystemRights.FullControl;
-            var read = System.Security.AccessControl.FileSystemRights.ReadAndExecute;
-            var security = new System.Security.AccessControl.DirectorySecurity();
-            security.SetOwner(admins);
-            security.SetAccessRuleProtection(true, false);
-            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(admins, full, inherit, none, allow));
-            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), full, inherit, none, allow));
-            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null), read, inherit, none, allow));
-            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(new SecurityIdentifier("S-1-3-4"), read, inherit, none, allow)); // OWNER RIGHTS
-            Directory.SetAccessControl(folder, security);
-            // Files and subfolders: Administrators as owner, and only the permissions inherited from the folder.
-            foreach (string path in Directory.GetFileSystemEntries(folder, "*", SearchOption.AllDirectories)) {
-                if (Directory.Exists(path)) {
-                    var d = new System.Security.AccessControl.DirectorySecurity(); d.SetOwner(admins); d.SetAccessRuleProtection(false, false);
-                    Directory.SetAccessControl(path, d);
-                } else {
-                    var f = new System.Security.AccessControl.FileSecurity(); f.SetOwner(admins); f.SetAccessRuleProtection(false, false);
-                    File.SetAccessControl(path, f);
-                }
-            }
-            return null;
-        } catch (Exception e) { return e.Message; }
-    }
+    // What choosing "Start with Windows > As administrator" does, by where this copy lives. The startup task runs
+    // the program with full rights at every sign-in, so it is only ever made for the installed copy, whose folder
+    // Windows protects. A portable copy explains this and points to the installer; nothing about its folder changes.
+    internal enum AdminStart { NeedsInstall, NeedsAdmin, Create }
+    internal static AdminStart AdminStartFor(bool installed, bool admin) { return !installed ? AdminStart.NeedsInstall : !admin ? AdminStart.NeedsAdmin : AdminStart.Create; }
     // mode: "off", "normal" (current user, no prompt rights) or "admin" (elevated at sign-in, needed for per-app network).
     void SetStartup(string mode) {
         try {
             string output;
             if (mode == "admin") {
-                if (!isAdmin) { AppDialog.Show(Say.AdminFirst(), DarkText()); return; }
+                AdminStart step = AdminStartFor(Install.Installed, isAdmin);
+                if (step == AdminStart.NeedsInstall) { if (AppDialog.Show(Say.AdminNeedsInstall(), DarkText()) == 0) OpenPage(Updates.Page + "/releases/latest"); return; }
+                if (step == AdminStart.NeedsAdmin) { AppDialog.Show(Say.AdminFirst(), DarkText()); return; }
                 string error = CreateElevatedTask();
                 if (error != null) { AppDialog.Show(Say.StartupFailed(false, error), DarkText()); return; }
                 startupTask = true; SetRunKey(false);
-                string locked = SecureFolder();
-                if (locked != null) AppDialog.Show(Say.FolderUnprotected(locked), DarkText());
                 return;
             }
             if (startupTask) {
-                if (RunSchtasks("/Delete /TN \"TaskbarNet\" /F", out output) != 0) { AppDialog.Show(Say.StartupLocked(output), DarkText()); return; }
+                if (RunSchtasks("/Delete /TN \"" + Program.Id + "\" /F", out output) != 0) { AppDialog.Show(Say.StartupLocked(output), DarkText()); return; }
                 startupTask = false;
             }
             SetRunKey(mode == "normal");
@@ -2379,7 +2654,7 @@ public class Meter : Form {
         while (menu.Items.Count > 0) { ToolStripItem item = menu.Items[0]; menu.Items.RemoveAt(0); item.Dispose(); }
         fluent.Dark = !DarkText();
         ToolStripMenuItem title = new ToolStripMenuItem("TaskbarNet " + Program.Version + "   ↑ " + Format(rate.Up) + "  ↓ " + Format(rate.Down) + " MB/s"); title.Enabled = false; menu.Items.Add(title);
-        if (Updates.Now == Updates.Phase.Available) menu.Items.Add("Version " + Updates.Latest + " is available…", null, delegate { ShowAbout(); });
+        if (Updates.MenuLine().Length > 0) menu.Items.Add(Updates.MenuLine(), null, delegate { ShowAbout(); });
         if (HiddenReason(placement).Length > 0) { ToolStripMenuItem why = new ToolStripMenuItem(HiddenReason(placement)); why.Enabled = false; menu.Items.Add(why); }
         ToolStripMenuItem current = new ToolStripMenuItem(rate.Name + (isAdmin ? "  ·  administrator" : "")); current.Enabled = false; menu.Items.Add(current);
         menu.Items.Add(new ToolStripSeparator());
@@ -2437,8 +2712,9 @@ public class Meter : Form {
         bool task = startupTask, run = StartupEnabled();
         ToolStripMenuItem off = Choice("Off", !task && !run, delegate { SetStartup("off"); });
         ToolStripMenuItem normal = Choice("On", !task && run, delegate { SetStartup("normal"); });
-        ToolStripMenuItem elevated = Choice(isAdmin ? "As administrator (per-app network)" : "As administrator (restart as administrator first)", task, delegate { SetStartup("admin"); });
-        elevated.Enabled = isAdmin;
+        AdminStart step = AdminStartFor(Install.Installed, isAdmin);
+        ToolStripMenuItem elevated = Choice(step == AdminStart.NeedsInstall ? "As administrator (installed version only)…" : step == AdminStart.Create ? "As administrator (per-app network)" : "As administrator (restart as administrator first)", task, delegate { SetStartup("admin"); });
+        elevated.Enabled = step != AdminStart.NeedsAdmin;   // a portable copy can still choose it, to be told why and where the installer is
         if (task && !isAdmin) { off.Enabled = false; normal.Enabled = false; }
         startup.DropDownItems.Add(off); startup.DropDownItems.Add(normal); startup.DropDownItems.Add(elevated);
         menu.Items.Add(startup);
@@ -2482,9 +2758,23 @@ public class Meter : Form {
     bool announce;
     long nextUpdateCheck;
     internal static bool ShouldAnnounce(string lastVersion, bool settingsExisted) { return settingsExisted && lastVersion != Program.Version; }
-    void UpdatesChanged() { if (about != null && !about.IsDisposed) about.SetRows(AboutRows()); }
+    void UpdatesChanged() {
+        if (about != null && !about.IsDisposed) about.SetRows(AboutRows());
+        if (Program.TestQuiet) {   // a quiet live test (test builds only): record each step, and press "Restart to update" by itself when asked to
+            Program.TestLog("update: " + Updates.Now + " " + Updates.Percent + "% | " + Updates.StatusText());
+            if (Updates.Now == Updates.Phase.Ready && Program.TestSetting("AutoUpdate") == "1") RestartToUpdate();
+        }
+    }
     List<DialogRow> AboutRows() {
-        return Say.AboutRows(delegate { Updates.Check(); }, delegate { OpenPage(Updates.Page + "/releases/latest"); }, delegate { ShowNews(); }, delegate { OpenPage(Updates.Page); }, delegate { OpenFolder(); });
+        return Say.AboutRows(delegate { Updates.Check(); }, delegate { OpenPage(Updates.Page + "/releases/latest"); }, delegate { RestartToUpdate(); }, delegate { ShowNews(); }, delegate { OpenPage(Updates.Page); }, delegate { OpenFolder(); });
+    }
+    // Hands over to the downloaded installer and closes, so the installer can replace the app and start it again.
+    // If Windows' permission question is declined, nothing changes and "Restart to update" stays where it is.
+    void RestartToUpdate() {
+        if (!Updates.RunSetup()) return;
+        Program.TestLog("restart to update: installer started");
+        if (about != null && !about.IsDisposed) about.Close();
+        BeginInvoke(new Action(Close));
     }
     void ShowAbout() {
         if (about != null) return;   // already open: the tray icon's menu still works while a dialog is up
@@ -2494,7 +2784,7 @@ public class Meter : Form {
     }
     // What's new: for a waiting update, the notes GitHub sent (or its page when there are none); otherwise this version's part of CHANGELOG.md.
     void ShowNews() {
-        bool waiting = Updates.Now == Updates.Phase.Available;
+        bool waiting = Updates.Now == Updates.Phase.Available || Updates.Now == Updates.Phase.Downloading || Updates.Now == Updates.Phase.Ready;
         List<string> items = waiting ? Changelog.Bullets(Updates.Notes) : Changelog.Items(Changelog.Text, Program.Version);
         if (waiting && items.Count == 0) { OpenPage(Updates.Page + "/releases/latest"); return; }
         AppDialog.Show(Say.WhatsNew(waiting ? Updates.Latest : Program.Version, items), DarkText());
@@ -2933,7 +3223,7 @@ public class Meter : Form {
         try {
             Native.Position position = new Native.Position(Left, Top), origin = new Native.Position(0,0);
             Native.Dimensions size = new Native.Dimensions(Width,Height);
-            Native.Blend blend = new Native.Blend { Operation=0, Flags=0, Alpha=255, Format=1 };
+            Native.Blend blend = new Native.Blend { Operation=0, Flags=0, Alpha=(byte)(Program.TestQuiet ? 0 : 255), Format=1 };   // a quiet live test draws nothing
             if (!Native.UpdateLayeredWindow(Handle, screen, ref position, ref size, surfaceDc, ref origin, 0, ref blend, 2))
                 throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         } finally { Native.ReleaseDC(IntPtr.Zero, screen); }
@@ -2998,15 +3288,128 @@ public class Meter : Form {
         drawing.DrawText(text, new Wpf.Point(Math.Round(x), Math.Round(y + (rowHeight - text.Height) / 2)));
     }
 }
+// The installer's pictures, drawn by the same code as the icon so they always match it. Build.ps1 asks the fresh
+// build for them (--make-installer-art) and hands them to NSIS. The look Ali chose ("On your taskbar", 2026-12-03):
+// a light Windows page whose top is a close-up of a dark taskbar with the meter on it, a thin ice-blue line under
+// it, and colour only in the icon. Each picture is drawn once per Windows scaling, so it stays sharp; the installer
+// picks the one for the screen (installer\LookPages.nsh). Sizes are those of the NSIS window at 100%.
+public static class InstallerArt {
+    public static readonly Color Graphite = Color.FromArgb(0x1E, 0x22, 0x27), Desk = Color.FromArgb(0x2D, 0x33, 0x3B), Edge = Color.FromArgb(0x47, 0x4F, 0x5A), Quiet = Color.FromArgb(0xC3, 0xCB, 0xD3);
+    public static readonly int[] Scales = { 100, 125, 150, 175, 200, 250 };
+    public const int BannerWidth = 497, BannerHeight = 111, TileSize = 56, HeaderWidth = 150, HeaderHeight = 57;
+    public static void Write(string folder) {
+        Directory.CreateDirectory(folder);
+        foreach (int percent in Scales) {
+            float scale = percent / 100f;
+            using (Bitmap banner = Banner(scale)) banner.Save(Path.Combine(folder, "banner-" + percent + ".bmp"), System.Drawing.Imaging.ImageFormat.Bmp);
+            using (Bitmap tile = Tile(scale)) tile.Save(Path.Combine(folder, "icon-" + percent + ".bmp"), System.Drawing.Imaging.ImageFormat.Bmp);
+            using (Bitmap header = Header(scale)) header.Save(Path.Combine(folder, "header-" + percent + ".bmp"), System.Drawing.Imaging.ImageFormat.Bmp);
+        }
+    }
+    // NSIS wants 24-bit pictures without see-through parts. Everything is drawn in 100% measures and scaled as it is drawn.
+    static Bitmap Canvas(int width, int height, float scale, Color back, out Graphics g) {
+        Bitmap picture = new Bitmap(Math.Max(1, (int)Math.Round(width * scale)), Math.Max(1, (int)Math.Round(height * scale)), System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        g = Graphics.FromImage(picture);
+        g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.Half; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        g.Clear(back);
+        g.ScaleTransform(scale, scale);
+        return picture;
+    }
+    static readonly StringFormat Tight = MakeTight();
+    static StringFormat MakeTight() { StringFormat format = new StringFormat(StringFormat.GenericTypographic); format.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap; return format; }
+    // Draws words with their left edge at x (or their right edge, when rightEdge is set) and returns where they end.
+    static float Put(Graphics g, string words, Font font, Color colour, float x, float y, bool rightEdge) {
+        float width = g.MeasureString(words, font, 10000, Tight).Width;
+        if (rightEdge) x -= width;
+        using (SolidBrush brush = new SolidBrush(colour)) g.DrawString(words, font, brush, x, y, Tight);
+        return x + width;
+    }
+    // The top of the first and the last page: the meter as it will sit on a dark taskbar, with sample readings.
+    internal static Bitmap Banner(float scale) {
+        Graphics g;
+        Bitmap picture = Canvas(BannerWidth, BannerHeight, scale, Desk, out g);
+        using (g)
+        using (Font number = new Font("Segoe UI", 16.5f, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (Font label = new Font("Segoe UI", 15f, FontStyle.Regular, GraphicsUnit.Pixel)) {
+            const float top = 44, first = 53, second = 77;   // where the taskbar starts, and its two rows of words
+            using (GraphicsPath bar = Fluent.Rounded(new RectangleF(-30, top, BannerWidth + 30, 120), 12)) {
+                using (SolidBrush fill = new SolidBrush(Graphite)) g.FillPath(fill, bar);
+                using (Pen rim = new Pen(Edge, 1f)) g.DrawPath(rim, bar);
+            }
+            // Upload and download.
+            float x = Put(g, "↑", label, Color.White, 28, first, false) + 6;
+            x = Put(g, "0.42", number, Color.White, x, first - 1, false);
+            Put(g, " MB/s", label, Color.White, x, first, false);
+            x = Put(g, "↓", label, Color.White, 28, second, false) + 6;
+            x = Put(g, "12.80", number, Color.White, x, second - 1, false);
+            Put(g, " MB/s", label, Color.White, x, second, false);
+            // Processor and graphics card, then memory: labels end on one line, the numbers start right after it.
+            Put(g, "CPU", label, Quiet, 166, first, true); Put(g, "23%", number, Color.White, 172, first - 1, false);
+            Put(g, "GPU", label, Quiet, 166, second, true); Put(g, "41%", number, Color.White, 172, second - 1, false);
+            Put(g, "RAM", label, Quiet, 257, first, true); Put(g, "58%", number, Color.White, 263, first - 1, false);
+            Put(g, "VRAM", label, Quiet, 257, second, true); Put(g, "13%", number, Color.White, 263, second - 1, false);
+            // The corner of the taskbar every Windows user knows: the arrow, two small icons and the time.
+            using (Pen divider = new Pen(Edge, 1.5f)) g.DrawLine(divider, 308, 56, 308, 100);
+            using (Font icons = new Font("Segoe Fluent Icons", 19f, FontStyle.Regular, GraphicsUnit.Pixel)) {
+                if (icons.Name == "Segoe Fluent Icons") {
+                    Put(g, ((char)0xE70E).ToString(), icons, Color.White, 322, 68, false);   // arrow up
+                    Put(g, ((char)0xE7F4).ToString(), icons, Color.White, 352, 68, false);   // screen
+                    Put(g, ((char)0xE767).ToString(), icons, Color.White, 382, 68, false);   // sound
+                }
+            }
+            Put(g, "10:24 AM", label, Color.White, BannerWidth - 16, 67, true);
+        }
+        return picture;
+    }
+    // The app icon on the page's white, beside the name.
+    internal static Bitmap Tile(float scale) {
+        Graphics g;
+        Bitmap picture = Canvas(TileSize, TileSize, scale, Color.White, out g);
+        using (g) using (Bitmap icon = AppIcon.Draw(picture.Width)) { g.ResetTransform(); g.DrawImageUnscaled(icon, 0, 0); }
+        return picture;
+    }
+    // The strip across the top of the "Installing" and "Remove" pages: graphite, with the icon at its right end.
+    internal static Bitmap Header(float scale) {
+        Graphics g;
+        Bitmap picture = Canvas(HeaderWidth, HeaderHeight, scale, Graphite, out g);
+        int edge = (int)Math.Round(36 * scale);
+        using (g) using (Bitmap icon = AppIcon.Draw(edge)) { g.ResetTransform(); g.DrawImageUnscaled(icon, picture.Width - edge - (int)Math.Round(14 * scale), (picture.Height - edge) / 2); }
+        return picture;
+    }
+}
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.1.1";
+    public const string Version = "1.2.0";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
     public static bool SelfTest;
+    // The one name Windows knows the app by: the single-copy lock, the startup entries, the settings folder and the
+    // installer's record. A test build (Build.ps1 -TestId) gets another name, so it can be installed, updated and
+    // removed beside the real app without touching it. The words people read stay "TaskbarNet".
+#if TESTID
+    public const string Id = "TaskbarNetTest";
+    // Switches for a live test, kept in HKCU\Software\TaskbarNetTest. They exist only in a test build:
+    // Quiet=0 (show the test meter; without it a test build never puts anything on screen), Root (a folder that
+    // counts as protected), Feed (a local address in place of GitHub), AutoUpdate=1 (press "Restart to update" by
+    // itself), Log (a file that records what happened).
+    public static string TestSetting(string name) {
+        try { using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\" + Id)) return key == null ? "" : Convert.ToString(key.GetValue(name, "")); }
+        catch (Exception) { return ""; }
+    }
+    public static readonly bool TestQuiet = TestSetting("Quiet") != "0";
+    public static void TestLog(string line) {
+        try { string file = TestSetting("Log"); if (file.Length > 0) File.AppendAllText(file, DateTime.Now.ToString("HH:mm:ss.fff") + " " + Version + " " + line + "\r\n"); } catch (Exception) { }
+    }
+#else
+    public const string Id = "TaskbarNet";
+    public static string TestSetting(string name) { return ""; }
+    public static readonly bool TestQuiet = false;
+    public static void TestLog(string line) { }
+#endif
     [STAThread] static int Main(string[] args) {
         try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+        TestLog("main: " + string.Join(" ", args));
         if (args.Length > 0 && args[0] == "--exit") {
             List<IntPtr> meters = new List<IntPtr>();
             Native.EnumWindows(delegate(IntPtr window, IntPtr data) { if (Native.GetProp(window, Native.MeterProperty) != IntPtr.Zero) meters.Add(window); return true; }, IntPtr.Zero);
@@ -3023,6 +3426,8 @@ static class Program {
         }
         // Writes the app icon (every size) as a .ico file. Build.ps1 uses it; no window.
         if (args.Length >= 2 && args[0] == "--make-icon") { try { File.WriteAllBytes(args[1], AppIcon.Ico()); return 0; } catch (Exception) { return 1; } }
+        // Writes the installer's pictures into a folder. Build.ps1 uses it; no window.
+        if (args.Length >= 2 && args[0] == "--make-installer-art") { try { InstallerArt.Write(args[1]); return 0; } catch (Exception) { return 1; } }
         // One real update check, written to a file: what GitHub answered, as the app would show it. No window.
         if (args.Length >= 2 && args[0] == "--update-probe") {
             Updates.Check();
@@ -3168,7 +3573,7 @@ static class Program {
                 }
             }
             // Every real message: a short heading without a full stop, a body, a layout that fits, and no window in a test run.
-            foreach (DialogText said in new[] { Say.SaveFailed("x"), Say.AdminFirst(), Say.StartupFailed(false, "x"), Say.StartupFailed(true, "x"), Say.FolderUnprotected("x"), Say.StartupLocked("x"), Say.WhatsNew("1.2.0", new List<string> { "Easier to read: every label now sits right next to its own number, with clear gaps between the groups.", "Plainer menu: simpler words." }), Say.WhatsNew("1.1.1", new List<string>()) }) {
+            foreach (DialogText said in new[] { Say.SaveFailed("x"), Say.AdminFirst(), Say.StartupFailed(false, "x"), Say.StartupFailed(true, "x"), Say.StartupLocked("x"), Say.WhatsNew("1.2.0", new List<string> { "Easier to read: every label now sits right next to its own number, with clear gaps between the groups.", "Plainer menu: simpler words." }), Say.WhatsNew("1.1.1", new List<string>()) }) {
                 if (said.Heading.Length == 0 || said.Heading.Length > 48 || said.Heading.EndsWith(".", StringComparison.Ordinal) || said.Body.Length == 0 || said.Buttons.Length != 1) return 16;
                 using (AppDialog dialog = new AppDialog(said, false, 1f)) {
                     if (!dialog.LayoutOk()) return 16;
@@ -3178,6 +3583,40 @@ static class Program {
                 }
                 if (AppDialog.Show(said, false) != 0) return 16;
             }
+            // Where the app runs from decides what it may do (code 20). Only the copy the installer put inside a folder that
+            // Windows protects counts as installed: look-alike folders, a record that points somewhere else, a protected
+            // place with no record and paths with tricks in them do not. Only that copy may be set to start as
+            // administrator; a portable copy is told why, and nothing about its folder changes.
+            string programFiles = @"C:\Program Files", home = @"C:\Program Files\TaskbarNet";
+            string[] safe = { programFiles, @"C:\Program Files (x86)" };
+            if (!Install.Within(home, programFiles) || !Install.Within(@"c:\program files\TaskbarNet\", programFiles + "\\") || !Install.Within("C:/Program Files/TaskbarNet/update", programFiles)) return 20;
+            if (Install.Within(programFiles, programFiles) || Install.Within(@"C:\Program Files Extra\TaskbarNet", programFiles) || Install.Within(@"C:\Program Files\..\Users\Sam\Downloads", programFiles) || Install.Within(@"C:\Users\Sam\Desktop", programFiles)) return 20;
+            if (Install.Within(home, @"C:\") || Install.Within(home, "") || Install.Within("", programFiles) || Install.Within(null, programFiles) || Install.Within(@"\\server\Program Files\TaskbarNet", programFiles) || Install.Within(@"Program Files\TaskbarNet", programFiles)) return 20;
+            if (!Install.IsInstalled(home, home, safe) || !Install.IsInstalled(home + "\\", @"c:\PROGRAM FILES\taskbarnet", safe)) return 20;
+            foreach (string elsewhere in new[] { @"C:\Users\Sam\Downloads", @"C:\Users\Sam\Desktop\TaskbarNet", @"D:\Portable\TaskbarNet", @"C:\Program Files Extra\TaskbarNet", @"C:\Program Files\..\Users\Sam\Downloads" })
+                if (Install.IsInstalled(elsewhere, elsewhere, safe) || Install.IsInstalled(elsewhere, home, safe) || Install.IsInstalled(home, elsewhere, safe)) return 20;
+            if (Install.IsInstalled(home, "", safe) || Install.IsInstalled(home, null, safe) || Install.IsInstalled(home, home, new string[0]) || Install.IsInstalled(home, home, null) || Install.IsInstalled(programFiles, programFiles, safe)) return 20;
+            // This very copy: outside Program Files it never counts as installed, whatever any record says.
+            if (Install.Installed && (Install.Folder.Length == 0 || !Install.ProtectedRoots().Any(root => Install.Within(Install.Folder, root)))) return 20;
+            // Where settings are saved: a copy running as administrator never saves into the user's own folders
+            // (which other programs control), and a portable copy keeps them beside itself when it can.
+            string roamingFile = @"C:\Users\Sam\AppData\Roaming\TaskbarNet\settings.xml";
+            if (Meter.SettingsFile(true, true, home, roamingFile, false) != home + @"\settings.xml" || Meter.SettingsFile(true, false, home, roamingFile, true) != roamingFile) return 20;
+            if (Meter.SettingsFile(false, false, @"D:\Portable\TaskbarNet", roamingFile, true) != @"D:\Portable\TaskbarNet\settings.xml" || Meter.SettingsFile(false, true, @"D:\Portable\TaskbarNet", roamingFile, true) != @"D:\Portable\TaskbarNet\settings.xml" || Meter.SettingsFile(false, false, @"D:\Portable\TaskbarNet", roamingFile, false) != roamingFile) return 20;
+            if (Meter.AdminStartFor(false, true) != Meter.AdminStart.NeedsInstall || Meter.AdminStartFor(false, false) != Meter.AdminStart.NeedsInstall || Meter.AdminStartFor(true, false) != Meter.AdminStart.NeedsAdmin || Meter.AdminStartFor(true, true) != Meter.AdminStart.Create) return 20;
+            // What a portable copy says instead: a short heading, the installer first, the way out last, and it fits.
+            DialogText needsInstall = Say.AdminNeedsInstall();
+            if (needsInstall.Heading.Length == 0 || needsInstall.Heading.Length > 48 || needsInstall.Heading.EndsWith(".", StringComparison.Ordinal) || needsInstall.Body.IndexOf("installed", StringComparison.Ordinal) < 0 || needsInstall.Buttons.Length != 2 || needsInstall.Buttons[1] != "Cancel") return 20;
+            foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f })
+                using (AppDialog dialog = new AppDialog(needsInstall, lightTheme, scale)) if (!dialog.LayoutOk() || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 1) return 20;
+            if (AppDialog.Show(needsInstall, false) != 1) return 20;   // in a test nothing is shown and nothing is opened
+            // A startup entry left by a copy somewhere else is recognised (the installed copy takes it over), and nothing else is.
+            string installedExe = home + @"\TaskbarNet.exe";
+            if (Install.TaskCommand("<Task><Actions Context=\"Author\"><Exec><Command>C:\\Portable Apps\\TaskbarNet\\TaskbarNet.exe</Command><WorkingDirectory>x</WorkingDirectory></Exec></Actions></Task>") != @"C:\Portable Apps\TaskbarNet\TaskbarNet.exe") return 20;
+            if (Install.TaskCommand("<Command>\"C:\\A &amp; B\\TaskbarNet.exe\"</Command>") != @"C:\A & B\TaskbarNet.exe" || Install.TaskCommand("ERROR: The system cannot find the file specified.") != "" || Install.TaskCommand(null) != "") return 20;
+            if (!Install.ShouldAdopt(@"C:\Portable Apps\TaskbarNet\TaskbarNet.exe", installedExe) || !Install.ShouldAdopt("\"D:\\Old\\taskbarnet.exe\"", installedExe)) return 20;
+            if (Install.ShouldAdopt(installedExe, installedExe) || Install.ShouldAdopt(installedExe.ToUpperInvariant(), installedExe) || Install.ShouldAdopt("", installedExe) || Install.ShouldAdopt(null, installedExe) || Install.ShouldAdopt(@"C:\Windows\System32\cmd.exe", installedExe)) return 20;
+            Updates.SelfUpdating = false;   // the checks of code 19 are those of a portable copy; code 21 covers the installed one
             // Updates, What's new and About (code 19): version numbers compare as numbers, GitHub's answer is read without
             // tripping over nested parts, CHANGELOG.md is inside this file, a check ends in the right state without going
             // online, and About fits and says the right thing in every state.
@@ -3199,7 +3638,7 @@ static class Program {
                 while (Updates.Now == Updates.Phase.Checking && patience.ElapsedMilliseconds < 3000) Thread.Sleep(5);
                 Updates.Phase wanted = fake == answer ? Updates.Phase.Available : fake == "not json" ? Updates.Phase.Failed : Updates.Phase.Current;
                 if (Updates.Now != wanted || (wanted == Updates.Phase.Available && Updates.Latest != "9.9.9")) return 19;
-                List<DialogRow> shown = Say.AboutRows(tap, tap, tap, tap, tap);
+                List<DialogRow> shown = Say.AboutRows(tap, tap, tap, tap, tap, tap);
                 if (shown[0].Kind != DialogRow.Sort.Text || shown[0].Text != Updates.StatusText() || shown[0].Text.Length == 0) return 19;
                 if (shown.Any(r => r.Kind == DialogRow.Sort.MainButton) != (wanted == Updates.Phase.Available) || shown.Count(r => r.Kind == DialogRow.Sort.Link) != 3 || shown[1].Busy) return 19;
                 foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f }) {
@@ -3211,7 +3650,7 @@ static class Program {
                         if (pressed != before + 1 || box.Result != -1 || box.buttons[0].Kind != DialogButton.Look.Plain) return 19;
                         // While a check runs the button cannot be pressed, and swapping the rows keeps everything in place.
                         Updates.Phase real = Updates.Now; Updates.Now = Updates.Phase.Checking;
-                        box.SetRows(Say.AboutRows(tap, tap, tap, tap, tap));
+                        box.SetRows(Say.AboutRows(tap, tap, tap, tap, tap, tap));
                         Updates.Now = real;
                         if (!box.LayoutOk() || box.rowControls[1].Enabled || box.rowControls[0].Text != "Checking for updates…") return 19;
                         if (scale == 1f) using (Bitmap picture = box.Snapshot()) {
@@ -3227,6 +3666,115 @@ static class Program {
             Updates.Changed -= counted;
             if (raised != 6) return 19;
             Updates.Now = Updates.Phase.Never;
+            // Downloading an update and "Restart to update" (code 21), with a made-up answer and download, never online and
+            // never starting an installer. A portable copy only points to the download page. The installed copy fetches
+            // the new version by itself, shows the percentage, checks that the file is TaskbarNet's installer for exactly
+            // that version, keeps it from being swapped, and only then offers "Restart to update". A download that fails
+            // or brings the wrong file says so and offers "Try again".
+            string updateFolder = Path.Combine(Path.GetTempPath(), "TaskbarNet-selftest-" + Process.GetCurrentProcess().Id);
+            string newer = "{ \"tag_name\": \"v" + Program.Version + "\", \"body\": \"- Faster: opens at once.\" }", askedFor = "";
+            int downloads = 0;
+            ManualResetEvent midway = new ManualResetEvent(false), carryOn = new ManualResetEvent(false);
+            Func<bool> finished = delegate {
+                Stopwatch limit = Stopwatch.StartNew();
+                while ((Updates.Now == Updates.Phase.Checking || Updates.Now == Updates.Phase.Downloading) && limit.ElapsedMilliseconds < 5000) Thread.Sleep(5);
+                return Updates.Now != Updates.Phase.Checking && Updates.Now != Updates.Phase.Downloading;
+            };
+            try {
+                Updates.Reset();
+                Updates.Running = "0.0.1"; Updates.SetupFolder = delegate { return updateFolder; }; Updates.Fetch = delegate { return newer; };
+                byte[] standIn = File.ReadAllBytes(Application.ExecutablePath);   // a real Windows program named TaskbarNet with this version stands in for the installer
+                Updates.Download = delegate(string address, Stream to, Action<int> progress) {
+                    downloads++; askedFor = address;
+                    progress(0); progress(42);
+                    midway.Set(); carryOn.WaitOne(30000);
+                    to.Write(standIn, 0, standIn.Length);
+                    progress(100);
+                };
+                // A portable copy: told about the version, sent to the download page, nothing fetched, nothing to restart into.
+                Updates.SelfUpdating = false; carryOn.Set();
+                Updates.Check();
+                List<DialogRow> offer = finished() ? Say.AboutRows(tap, tap, tap, tap, tap, tap) : null;
+                if (offer == null || Updates.Now != Updates.Phase.Available || downloads != 0 || offer[1].Text != "Get the update" || offer[1].Kind != DialogRow.Sort.MainButton || Updates.RunSetup()) return 21;
+                if (Say.About(false, offer).Note.IndexOf("doesn't update itself", StringComparison.Ordinal) < 0 || Updates.MenuLine().IndexOf("is available", StringComparison.Ordinal) < 0) return 21;
+                // The installed copy, halfway through the download: the percentage shows, and the button is there but cannot be pressed yet.
+                Updates.Reset(); Updates.SelfUpdating = true; carryOn.Reset(); midway.Reset();
+                Updates.Check();
+                if (!midway.WaitOne(5000) || Updates.Now != Updates.Phase.Downloading || Updates.Percent != 42 || Updates.StatusText() != "Downloading version " + Program.Version + "… 42%") return 21;
+                offer = Say.AboutRows(tap, tap, tap, tap, tap, tap);
+                if (offer[1].Text != "Restart to update" || !offer[1].Busy || offer[1].Kind != DialogRow.Sort.MainButton || offer[2].Kind != DialogRow.Sort.Link || offer.Count != 5 || Updates.RunSetup()) return 21;
+                if (Say.About(false, offer).Note.IndexOf("doesn't update itself", StringComparison.Ordinal) >= 0) return 21;
+                List<AppDialog> open = new List<AppDialog>();
+                try {
+                    foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f }) {
+                        AppDialog box = new AppDialog(Say.About(true, offer), lightTheme, scale); open.Add(box);
+                        if (!box.LayoutOk() || box.rowControls[1].Enabled || box.rowControls[0].Text.IndexOf("42%", StringComparison.Ordinal) < 0) return 21;
+                    }
+                    // The download completes: the same About windows change in place to "ready" and the button wakes up.
+                    carryOn.Set();
+                    if (!finished() || Updates.Now != Updates.Phase.Ready || Updates.Percent != 100 || downloads != 1 || Updates.StatusText() != "Version " + Program.Version + " is ready to install.") return 21;
+                    offer = Say.AboutRows(tap, tap, tap, tap, tap, tap);
+                    if (offer[1].Text != "Restart to update" || offer[1].Busy || offer[1].Kind != DialogRow.Sort.MainButton || offer[2].Text != "See what's new in " + Program.Version) return 21;
+                    foreach (AppDialog box in open) {
+                        Control button = box.rowControls[1];
+                        box.SetRows(offer);
+                        int before = pressed;
+                        if (box.rowControls[1] != button || !button.Enabled || !box.LayoutOk() || box.rowControls[0].Text != Updates.StatusText()) return 21;
+                        ((DialogButton)button).Press();
+                        if (pressed != before + 1 || box.Result != -1) return 21;
+                    }
+                } finally { foreach (AppDialog box in open) box.Dispose(); }
+                if (Updates.MenuLine().IndexOf("restart to update", StringComparison.Ordinal) < 0) return 21;
+                // It was asked for at the release's own address, it is the checked file, and while it waits nobody can swap or change it.
+                if (askedFor != "https://github.com/" + Program.Repo + "/releases/download/v" + Program.Version + "/TaskbarNet-Setup.exe") return 21;
+                if (Path.GetFileName(Updates.SetupPath) != "TaskbarNet-Setup-" + Program.Version + ".exe" || !File.Exists(Path.Combine(updateFolder, Path.GetFileName(Updates.SetupPath))) || !File.ReadAllBytes(Updates.SetupPath).SequenceEqual(standIn) || !Updates.IsSetup(Updates.SetupPath, Program.Version)) return 21;
+                bool swapped = true;
+                try { File.Delete(Updates.SetupPath); } catch (IOException) { swapped = false; } catch (UnauthorizedAccessException) { swapped = false; }
+                if (!swapped) { swapped = true; try { File.WriteAllText(Updates.SetupPath, "something else"); } catch (IOException) { swapped = false; } catch (UnauthorizedAccessException) { swapped = false; } }
+                if (swapped) return 21;
+                // Checking again, or a check that cannot reach GitHub, keeps the waiting update and does not fetch it twice.
+                Updates.Check();
+                if (!finished() || Updates.Now != Updates.Phase.Ready || downloads != 1) return 21;
+                Updates.Fetch = delegate { throw new System.Net.WebException("offline"); };
+                Updates.Check();
+                if (!finished() || Updates.Now != Updates.Phase.Ready || downloads != 1) return 21;
+                // A download that breaks off: said plainly, with "Try again", and no half file is left to run.
+                Updates.Reset(); Updates.Fetch = delegate { return newer; };
+                Updates.Download = delegate(string address, Stream to, Action<int> progress) { to.Write(standIn, 0, 5000); progress(30); throw new IOException("The connection was lost."); };
+                Updates.Check();
+                offer = finished() ? Say.AboutRows(tap, tap, tap, tap, tap, tap) : null;
+                if (offer == null || Updates.Now != Updates.Phase.Available || !Updates.DownloadFailed || Updates.StatusText().IndexOf("didn't finish", StringComparison.Ordinal) < 0 || offer[1].Text != "Try again" || offer[1].Kind != DialogRow.Sort.MainButton || Updates.RunSetup() || Updates.SetupPath.Length != 0 || Directory.GetFiles(updateFolder).Length != 0) return 21;
+                using (AppDialog box = new AppDialog(Say.About(true, offer), false, 2f)) if (!box.LayoutOk()) return 21;
+                // The wrong file (a web page, or TaskbarNet in another version) is refused and removed.
+                Updates.Download = delegate(string address, Stream to, Action<int> progress) { byte[] page = System.Text.Encoding.ASCII.GetBytes("<html>" + new string('x', 40000) + "</html>"); to.Write(page, 0, page.Length); progress(100); };
+                Updates.Check();
+                if (!finished() || Updates.Now != Updates.Phase.Available || !Updates.DownloadFailed || Directory.GetFiles(updateFolder).Length != 0) return 21;
+                // What runs must be what was sent. Another program that changes the file at the one moment it can, or
+                // that keeps it open for writing, gets the download refused and removed.
+                Updates.Download = delegate(string address, Stream to, Action<int> progress) { to.Write(standIn, 0, standIn.Length); progress(100); };
+                Updates.Between = delegate(string file) { using (FileStream meddler = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) { meddler.Seek(-1, SeekOrigin.End); meddler.WriteByte((byte)(standIn[standIn.Length - 1] ^ 1)); } };
+                Updates.Check();
+                if (!finished() || Updates.Now != Updates.Phase.Available || !Updates.DownloadFailed || Directory.GetFiles(updateFolder).Length != 0) return 21;
+                FileStream lurker = null;
+                Updates.Between = delegate(string file) { lurker = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete); };
+                Updates.Check();
+                bool refused = finished() && Updates.Now == Updates.Phase.Available && Updates.DownloadFailed;
+                if (lurker != null) lurker.Dispose();
+                Updates.Between = null;
+                if (!refused) return 21;
+                // And with nobody meddling, the same download is accepted.
+                Updates.Check();
+                if (!finished() || Updates.Now != Updates.Phase.Ready) return 21;
+                if (!Updates.IsSetup(Application.ExecutablePath, Program.Version) || Updates.IsSetup(Application.ExecutablePath, "9.9.9") || Updates.IsSetup(Application.ExecutablePath, "soon") || Updates.IsSetup(Path.Combine(updateFolder, "missing.exe"), Program.Version)) return 21;
+                // Only GitHub's own servers, and only encrypted.
+                if (!Updates.Trusted(new Uri("https://github.com/x/y/releases/download/v1/TaskbarNet-Setup.exe")) || !Updates.Trusted(new Uri("https://release-assets.githubusercontent.com/a")) || !Updates.Trusted(new Uri("https://api.github.com/repos/x/y"))) return 21;
+                if (Updates.Trusted(new Uri("http://github.com/x")) || Updates.Trusted(new Uri("https://github.com.example.net/x")) || Updates.Trusted(new Uri("https://notgithub.com/x")) || Updates.Trusted(new Uri("https://example.net/github.com/x")) || Updates.Trusted(null)) return 21;
+            } finally {
+                carryOn.Set(); finished();   // let a download that is still under way end before its folder is removed
+                Updates.Between = null;
+                Updates.Reset(); Updates.Running = Program.Version; Updates.SelfUpdating = false;
+                try { if (Directory.Exists(updateFolder)) Directory.Delete(updateFolder, true); } catch (Exception) { }
+            }
             // The dialog really running (code 17), quietly: a key press sent to it travels through the real message loop,
             // Enter answers with the main button, Escape with the last one, and the dialog closes by itself.
             AppDialog.Quiet = true;
@@ -3271,9 +3819,13 @@ static class Program {
             } m.Close(); }
             return 0;
         }
+        // Run once by the installer, after it has copied the app: startup entries left by a copy elsewhere now start this one. No window.
+        if (args.Length > 0 && args[0] == "--installed") return Install.AfterInstall();
+        if (TestQuiet) AppDialog.Quiet = true;
         bool first;
-        using (Mutex mutex = new Mutex(true, @"Local\TaskbarNet.AliFarhat.v1", out first)) {
+        using (Mutex mutex = new Mutex(true, @"Local\" + Id + ".AliFarhat.v1", out first)) {
             if (!first) {
+                TestLog("main: another copy is already running");
                 if (args.Length > 0 && args[0] == "--relaunch") {
                     try { first = mutex.WaitOne(10000); } catch (AbandonedMutexException) { first = true; }
                 }
@@ -3281,6 +3833,7 @@ static class Program {
             }
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new Meter(args.Length >= 2 && args[0] == "--status" ? args[1] : null));
+            TestLog("main: the meter closed");
             mutex.ReleaseMutex();
         }
         return 0;

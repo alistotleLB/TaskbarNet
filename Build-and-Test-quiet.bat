@@ -1,6 +1,7 @@
 @echo off
-rem Builds TaskbarNet.exe in this folder and runs its self-test. It does not touch the meter you are
-rem running; use Install.bat to put a new build into C:\Portable Program Files\TaskbarNet.
+rem Builds TaskbarNet.exe in this folder, the installer and the portable zip in dist\, and runs the
+rem self-test. Close a meter that is running from this folder first (Windows cannot replace a running
+rem program). To install the new build, run dist\TaskbarNet-Setup.exe.
 cd /d "%~dp0"
 set "LOG=%~dp0build-test.log"
 echo === %date% %time% === > "%LOG%"

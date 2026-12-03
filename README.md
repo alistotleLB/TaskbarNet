@@ -94,7 +94,7 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
 
 TaskbarNet reads the numbers from Windows on your own PC and shows them. It collects nothing and sends nothing.
 
-The only time it goes online is to ask GitHub whether a newer version exists: shortly after it starts, once a day, and when you press **Check for updates**.
+The only time it goes online is to ask GitHub whether a newer version exists: shortly after it starts, once a day, and when you press **Check for updates**. If there is one, the installed version also downloads it from GitHub, so that you can update with one click.
 
 ## Questions
 
@@ -122,14 +122,14 @@ Windows only tells administrators which app is using the network. Everything els
 No. Built-in graphics borrow memory from the PC instead of having their own, and Windows lets them borrow a lot, so the share in use is usually small. The popup marks it "shared".
 
 **How do I remove it?**
-Right-click the meter, set **Start with Windows** to **Off**, choose **Exit**, then delete its folder.
+If you used the installer: open Windows **Settings**, then **Apps**, then **Installed apps**, find TaskbarNet and choose **Uninstall**. If you run a copy without an installer: right-click the meter, set **Start with Windows** to **Off**, choose **Exit**, then delete its folder.
 
 ## Known limits
 
 - GPU temperature shows on NVIDIA cards only.
 - AMD graphics memory is experimental until someone has tried it on an AMD card. If you have one, [tell me how it goes](https://github.com/alistotleLB/TaskbarNet/issues).
 - When the Start menu opens, its animation can cover the meter for a moment.
-- **Start with Windows ▸ As administrator** protects the folder the app sits in, so that only administrators can change it. Until the installer is ready, keep TaskbarNet in a folder of its own before you turn that on. Never turn it on while the app sits in Downloads, Documents or on the Desktop.
+- **Start with Windows ▸ As administrator** is only offered by the installed version, which lives in a folder that Windows protects. A copy without an installer (the portable one, or one you built yourself) offers **On** and **Off**, and does not update itself.
 
 ## Build it yourself
 

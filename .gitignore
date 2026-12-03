@@ -1,5 +1,6 @@
 # The built app and test output (the app is published as a Release, not kept in the code)
 *.exe
+dist/
 preview.png
 *.log
 

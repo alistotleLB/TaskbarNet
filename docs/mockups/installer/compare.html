@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TaskbarNet installer: three directions</title>
+<style>
+  :root { --back: #1E2227; --panel: #272C33; --line: #3A414B; --ink: #F2F5F8; --dim: #A9B3BE; --ice: #9FD8FF; --coral: #FF5A4D; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px 24px 48px; background: var(--back); color: var(--ink); font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", sans-serif; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 16px 0 4px; }
+  p { margin: 0 0 8px; }
+  .lead { color: var(--dim); max-width: 760px; margin-bottom: 24px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 24px; align-items: start; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+  .card a { display: block; height: 300px; background: #14171B; border-radius: 4px; }
+  .card img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .tag { display: inline-block; font-size: 13px; padding: 2px 8px; border-radius: 4px; border: 1px solid var(--ice); color: var(--ice); margin-left: 8px; vertical-align: middle; font-weight: 400; }
+  dl { margin: 8px 0 0; }
+  dt { color: var(--dim); font-size: 13px; margin-top: 8px; }
+  dd { margin: 0; }
+  ul { margin: 4px 0 0; padding-left: 20px; color: var(--dim); }
+  .same { margin-top: 32px; max-width: 760px; color: var(--dim); }
+  .same strong { color: var(--ink); }
+</style>
+</head>
+<body>
+<h1>TaskbarNet installer: three directions</h1>
+<p class="lead">Each picture shows the first step of the installer. The steps are the same in all three: Install, a short progress bar, then "TaskbarNet is installed" with a ticked "Open TaskbarNet". Click a picture to see it full size. These are AI pictures to choose a look from; the real installer is built after you choose.</p>
+
+<div class="grid">
+
+  <div class="card">
+    <a href="direction-b.png"><img src="direction-b.png" alt="Direction B: a light window with a picture of the meter on a taskbar across the top"></a>
+    <h2>B. On your taskbar <span class="tag">Best for speed</span></h2>
+    <p>You open the installer and see the meter itself, large, sitting on a taskbar. Under it, a plain light Windows page with one Install button.</p>
+    <dl>
+      <dt>Where the idea comes from</dt><dd>The picture on the front of a box: it shows exactly what you get.</dd>
+      <dt>What you notice first, and how it feels</dt><dd>The six readings. Then the Install button. Calm and native, like part of Windows.</dd>
+      <dt>What it decides</dt><dd>Light page, dark banner across the top, a thin ice-blue line under it. Colour only in the icon.</dd>
+      <dt>Risk</dt><dd>The least "branded" of the three; from across the room it looks like any Windows installer.</dd>
+    </dl>
+    <p style="margin-top:12px">In the picture but won't be built:</p>
+    <ul>
+      <li>The blue Windows wallpaper behind the taskbar (it would be plain graphite)</li>
+      <li>The made-up date and the blue icon in the title bar (the real icon goes there)</li>
+      <li>The minimise and maximise buttons</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <a href="direction-c.png"><img src="direction-c.png" alt="Direction C: one dark surface with a large icon and the name set large"></a>
+    <h2>C. Title card</h2>
+    <p>You open the installer and see the name, large, next to a big icon, like the still frame that names a programme before it starts. Few words, a lot of quiet space.</p>
+    <dl>
+      <dt>Where the idea comes from</dt><dd>A television title card.</dd>
+      <dt>What you notice first, and how it feels</dt><dd>The name TaskbarNet. Then the icon, then Install. Spare and confident.</dd>
+      <dt>What it decides</dt><dd>One graphite surface, no side panel. Big icon left, name in large white type with a thin ice-blue rule ending in a coral dot.</dd>
+      <dt>Risk</dt><dd>Says the least about what the app does; relies on the two sentences.</dd>
+    </dl>
+    <p style="margin-top:12px">In the picture but won't be built:</p>
+    <ul>
+      <li>The outlined dark buttons: the installer tool draws ordinary Windows buttons, so they would be standard buttons on a dark strip</li>
+      <li>The soft shadow around the icon tile</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <a href="direction-a.png"><img src="direction-a.png" alt="Direction A: a dark window with a tall glowing level meter down the left side"></a>
+    <h2>A. Level meter <span class="tag">Most distinctive</span></h2>
+    <p>You open the installer and see a tall level meter glowing down the left side, as on a TV sound desk, with the name and one Install button beside it.</p>
+    <dl>
+      <dt>Where the idea comes from</dt><dd>The LED level meters of a sound desk in a dim control room: the same idea as the app icon you chose.</dd>
+      <dt>What you notice first, and how it feels</dt><dd>The glowing ladder with its coral top. Then the name, then Install. Like studio equipment: quiet and precise.</dd>
+      <dt>What it decides</dt><dd>Graphite everywhere, a tall ladder of ice-blue segments rising to white and one coral segment, white text.</dd>
+      <dt>Risk</dt><dd>The ladder is decoration: it shows no real reading. On the last step it could show "full" to mean done.</dd>
+    </dl>
+    <p style="margin-top:12px">In the picture but won't be built:</p>
+    <ul>
+      <li>The ice-blue filled Install button: the installer tool draws ordinary Windows buttons, so they would be standard buttons on a dark strip</li>
+      <li>The soft glow would be lighter than in the picture</li>
+    </ul>
+  </div>
+
+</div>
+
+<p class="same"><strong>The same in all three:</strong> the app icon, the name and version, the words, one Install button, no folder picker, no "for me / all users" question, and a last step that says "TaskbarNet is installed" with "Open TaskbarNet" ticked. You can also mix parts, for example "C with the taskbar picture from B".</p>
+</body>
+</html>

@@ -8,7 +8,7 @@ Only what you would notice. The newest version is first.
 - Plainer menu: simpler words, "Copy readings" tells you it worked, and the icon by the clock says why the meter is hidden and reads out all six numbers.
 - Graphics memory on any card: VRAM now shows on Intel and AMD graphics, not only NVIDIA. AMD is experimental until it has been tried on a real AMD card.
 - Its own icon and messages: TaskbarNet has a proper icon (by the clock too), and every message now matches the menu and popups, in dark and light, with no Windows alert sound.
-- About and updates: see which version you have, check for a newer one, and read what's new, all from the right-click menu.
+- Installer and one-click updates: TaskbarNet now installs into its own protected folder and keeps itself up to date. About shows your version, what's new and the download of a newer version, then offers Restart to update. A portable copy is still available; it tells you when to get a new one.
 
 ## 1.1.1 (22 November 2026)
 

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TaskbarNet installer: the picture you chose and what was built</title>
+<style>
+  :root { --back: #1E2227; --panel: #272C33; --line: #3A414B; --ink: #F2F5F8; --dim: #A9B3BE; --ice: #9FD8FF; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px 24px 48px; background: var(--back); color: var(--ink); font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", sans-serif; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 32px 0 8px; }
+  p { margin: 0 0 8px; max-width: 760px; }
+  .lead { color: var(--dim); margin-bottom: 24px; }
+  .pair, .row { display: grid; gap: 24px; align-items: start; }
+  .pair { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+  .row { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  figure { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+  figure img { width: 100%; height: auto; display: block; border-radius: 4px; }
+  figcaption { color: var(--dim); font-size: 13px; margin-top: 8px; }
+  ul { margin: 4px 0 0; padding-left: 20px; max-width: 760px; }
+  li { margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<h1>The installer: the picture you chose, and what was built</h1>
+<p class="lead">Left is the picture you picked ("On your taskbar"). Right is the real installer's first page, photographed from the real program. The built pictures show the inside of the window only; the title bar with the icon, "TaskbarNet Setup" and the close button is ordinary Windows.</p>
+
+<div class="pair">
+  <figure><a href="direction-b.png"><img src="direction-b.png" alt="The mockup you chose"></a><figcaption>The picture you chose (an AI picture)</figcaption></figure>
+  <figure><a href="built-1-welcome.png"><img src="built-1-welcome.png" alt="The built first page: a dark taskbar with the meter across the top, then the icon, TaskbarNet 1.2.0, Install TaskbarNet and two sentences"></a><figcaption>Built: the first page</figcaption></figure>
+</div>
+
+<h2>Where the built page differs from the picture</h2>
+<ul>
+  <li>No blue Windows wallpaper behind the taskbar: plain graphite (as announced).</li>
+  <li>No date under the clock, no minimise and maximise buttons, and the real icon in the title bar (as announced).</li>
+  <li>The Install button is Windows' own dark button, not a made-to-measure graphite one. It still shows hover, press and keyboard focus the way Windows buttons do.</li>
+  <li>The sentences are shorter, so each fits on one line: "at a glance" is gone, and so is "Windows will ask for permission once", because Windows asks before this window opens, not after.</li>
+</ul>
+
+<h2>The other pages</h2>
+<div class="row">
+  <figure><a href="built-2-installing.png"><img src="built-2-installing.png" alt="Installing TaskbarNet: a graphite strip across the top, a progress bar"></a><figcaption>Installing (about one second)</figcaption></figure>
+  <figure><a href="built-3-finish.png"><img src="built-3-finish.png" alt="TaskbarNet is installed, with Open TaskbarNet ticked and a Finish button"></a><figcaption>The last page, with "Open TaskbarNet" ticked</figcaption></figure>
+  <figure><a href="built-4-remove.png"><img src="built-4-remove.png" alt="Remove TaskbarNet: your settings are kept, with an Uninstall button"></a><figcaption>Removing it later (from Windows' Installed apps)</figcaption></figure>
+</div>
+<p style="margin-top:16px;color:var(--dim)">Seen at 100% Windows scaling only. The pictures inside are drawn for 100% to 250%, but those sizes have not been looked at.</p>
+</body>
+</html>
