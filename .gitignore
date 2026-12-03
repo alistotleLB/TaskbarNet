@@ -1,0 +1,12 @@
+# The built app and test output (the app is published as a Release, not kept in the code)
+*.exe
+preview.png
+*.log
+
+# Personal settings and old copies kept on this PC
+settings.xml
+backup_*/
+
+# Working notes that stay on this PC
+UI-AUDIT.md
+audit-screenshots/
