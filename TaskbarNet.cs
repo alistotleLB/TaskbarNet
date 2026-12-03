@@ -6,6 +6,7 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -144,6 +145,7 @@ public class Settings {
     public string UsageDate = "";       // the day the data totals below belong to (yyyy-MM-dd, local time)
     public long UsageUp, UsageDown;     // bytes uploaded / downloaded that day on the measured adapter
     public string LastVersion = "";     // the version that last ran with these settings; a change means the app was just updated (added in 1.2.0)
+    public bool TourSeen = false;       // the first-run tour has been shown (added in 1.3.0)
 }
 public class MonitorOffset { public string Monitor = ""; public int Offset; }
 public class Rate {
@@ -245,6 +247,13 @@ static class Native {
     public const string MeterProperty = Program.Id + ".Meter.v1";
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] public static extern bool TerminateProcess(IntPtr process, uint code);
+    [StructLayout(LayoutKind.Sequential)] public struct NotifyIconId { public int Size; public IntPtr Window; public uint Id; public Guid Item; }
+    [DllImport("shell32.dll")] public static extern int Shell_NotifyIconGetRect(ref NotifyIconId icon, out Rect where);
+    // When this copy's meter window was made (Environment.TickCount), so a second copy can tell a start by hand from a double start at sign-in.
+    public const string StartedProperty = Program.Id + ".Started.v1";
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] public static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int capacity);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
@@ -1001,6 +1010,7 @@ static class Fluent {
 // accent-coloured check marks, no grey icon gutter. Light or dark follows the taskbar text setting.
 sealed class FluentMenuRenderer : ToolStripRenderer {
     public bool Dark = true;
+    public float Scale = 1f;   // the scaling of the taskbar the menu opened from
     protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) {
         using (SolidBrush brush = new SolidBrush(Fluent.Back(Dark))) e.Graphics.FillRectangle(brush, e.AffectedBounds);
     }
@@ -1009,7 +1019,8 @@ sealed class FluentMenuRenderer : ToolStripRenderer {
     protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e) {
         if (!e.Item.Selected || !e.Item.Enabled) return;
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (GraphicsPath path = Fluent.Rounded(new RectangleF(4, 1, e.Item.Width - 8, e.Item.Height - 2), 4))
+        float inset = 4 * Scale;
+        using (GraphicsPath path = Fluent.Rounded(new RectangleF(inset, Scale, e.Item.Width - inset * 2, e.Item.Height - Scale * 2), 4 * Scale))
         using (SolidBrush brush = new SolidBrush(Fluent.Hover(Dark))) e.Graphics.FillPath(brush, path);
     }
     protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
@@ -1018,7 +1029,7 @@ sealed class FluentMenuRenderer : ToolStripRenderer {
     protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e) { e.ArrowColor = Fluent.Dim(Dark); base.OnRenderArrow(e); }
     protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e) {
         int y = e.Item.Height / 2;
-        using (Pen pen = new Pen(Fluent.Line(Dark))) e.Graphics.DrawLine(pen, 4, y, e.Item.Width - 4, y);
+        using (Pen pen = new Pen(Fluent.Line(Dark), Math.Max(1f, (float)Math.Round(Scale)))) e.Graphics.DrawLine(pen, 4 * Scale, y, e.Item.Width - 4 * Scale, y);
     }
     protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) {
         Rectangle r = e.ImageRectangle;
@@ -1038,6 +1049,7 @@ sealed class FluentMenuRenderer : ToolStripRenderer {
 public sealed class HoverCard : Form {
     string title = "", detail = "", note = "", footer = "";
     bool notice;
+    public bool NoteBright;   // a note that tells you what to do is drawn at normal brightness; a status such as "Measuring…" stays grey
     List<UsageRow> rows = new List<UsageRow>();
     Font font, bold;
     float fontPx;
@@ -1082,10 +1094,11 @@ public sealed class HoverCard : Form {
         nameW = Math.Min(nameW, (int)(220 * scale));
         valueWidth = valueW;
         int titleW = TextRenderer.MeasureText(title, bold, Size.Empty, flags).Width + (detail.Length > 0 ? TextRenderer.MeasureText(detail, font, Size.Empty, flags).Width : 0);
-        int noteW = rows.Count == 0 ? TextRenderer.MeasureText(note, font, Size.Empty, flags).Width : 0;
+        string[] noteLines = note.Split('\n');
+        int noteW = rows.Count == 0 ? noteLines.Max(line => TextRenderer.MeasureText(line, font, Size.Empty, flags).Width) : 0;
         if (footer.Length > 0) noteW = Math.Max(noteW, TextRenderer.MeasureText(footer, font, Size.Empty, flags).Width);
         int content = Math.Max(Math.Max(titleW, nameW + (int)(18 * scale) + valueW), Math.Max(noteW, (int)(170 * scale)));
-        int lines = rows.Count > 0 ? rows.Count : 1;
+        int lines = rows.Count > 0 ? rows.Count : noteLines.Length;
         int width = content + pad * 2, height = pad + rowHeight + headGap + lines * rowHeight + (footer.Length > 0 ? headGap + rowHeight : 0) + pad;
         if (width != Width || height != Height) Size = new Size(width, height);
     }
@@ -1113,7 +1126,10 @@ public sealed class HoverCard : Form {
         }
         int top = pad + rowHeight + headGap;
         using (Pen line = new Pen(Fluent.Line(dark))) g.DrawLine(line, pad, top - headGap / 2, Width - pad, top - headGap / 2);
-        if (rows.Count == 0) TextRenderer.DrawText(g, note, font, new Rectangle(pad, top, inner, rowHeight), dim, left);
+        if (rows.Count == 0) {
+            string[] noteLines = note.Split('\n');
+            for (int i = 0; i < noteLines.Length; i++) TextRenderer.DrawText(g, noteLines[i], font, new Rectangle(pad, top + i * rowHeight, inner, rowHeight), NoteBright ? ink : dim, left);
+        }
         for (int i = 0; i < rows.Count; i++) {
             UsageRow row = rows[i];
             int y = top + i * rowHeight;
@@ -1754,11 +1770,13 @@ public sealed class DialogText {
 }
 // One extra line in a dialog: a sentence, a button that does something without closing the dialog, or a link.
 public sealed class DialogRow {
-    public enum Sort { Text, Button, MainButton, Link }
+    public enum Sort { Text, Button, MainButton, Link, Check }
     public Sort Kind;
     public string Text = "";
     public Action Run;
     public bool Busy;   // a button that cannot be pressed right now
+    public bool Checked;   // a tick box: whether it is ticked (the dialog keeps this up to date)
+    public static DialogRow Tick(string text, bool on) { DialogRow row = new DialogRow(); row.Kind = Sort.Check; row.Text = text; row.Checked = on; return row; }
     public static DialogRow Line(string text) { DialogRow row = new DialogRow(); row.Kind = Sort.Text; row.Text = text; return row; }
     public static DialogRow Button(string text, Action run, bool main, bool busy) { DialogRow row = new DialogRow(); row.Kind = main ? Sort.MainButton : Sort.Button; row.Text = text; row.Run = run; row.Busy = busy; return row; }
     public static DialogRow Link(string text, Action run) { DialogRow row = new DialogRow(); row.Kind = Sort.Link; row.Text = text; row.Run = run; return row; }
@@ -1766,7 +1784,28 @@ public sealed class DialogRow {
 // Every message the app shows, in one place, so the words can be read, tested and photographed together.
 public static class Say {
     public static DialogText SaveFailed(string details) { return new DialogText("Couldn't save your settings", "They will work until TaskbarNet closes.", details); }
-    public static DialogText AdminFirst() { return new DialogText("Administrator rights needed", "Right-click the meter and choose Restart as administrator, then pick this option again.", null); }
+    public static DialogText AdminFirst() { return new DialogText("Administrator rights needed", "Right-click the meter and choose Show which apps use the network, then try again.", null); }
+    // "Show which apps use the network…" (audit finding 5): one step in place of two trips through the menu. Only the
+    // installed copy may start as administrator at every sign-in, so only it offers to keep it that way.
+    public const string KeepAdmin = "Keep it this way each time I sign in";
+    public static DialogText NetworkAccess(bool installed, Action getInstaller) {
+        DialogText text = new DialogText("Show which apps use the network", "Windows only shares per-app network use with apps that run as administrator. TaskbarNet will restart with administrator rights.", null);
+        text.Buttons = new[] { "Restart as administrator", "Cancel" };
+        if (installed) text.Rows.Add(DialogRow.Tick(KeepAdmin, true));
+        else {
+            text.Rows.Add(DialogRow.Line("This copy isn't installed, so it can't start this way each time you sign in. The installed version can."));
+            text.Rows.Add(DialogRow.Link("Get the installer", getInstaller));
+        }
+        return text;
+    }
+    // "Start with Windows > Off" while it is set to start as administrator, from a copy without those rights.
+    public static DialogText StartupNeedsAdmin() {
+        DialogText text = new DialogText("Start with Windows was set up as administrator", "To change it, TaskbarNet has to restart with administrator rights.", null);
+        text.Buttons = new[] { "Restart as administrator", "Cancel" };
+        return text;
+    }
+    // The popup for upload or download, without administrator rights: two plain lines at normal brightness.
+    public const string AdminNote = "Per-app network needs administrator rights.\nRight-click the meter to turn it on.";
     public static DialogText StartupFailed(bool turningOff, string details) { return new DialogText(turningOff ? "Couldn't turn off Start with Windows" : "Couldn't set TaskbarNet to start with Windows", "Try again, or restart your PC first.", details); }
     // A portable copy was asked to start as administrator: say why not, and where the installer is. First button = get it.
     public static DialogText AdminNeedsInstall() {
@@ -1774,6 +1813,8 @@ public static class Say {
         text.Buttons = new[] { "Get the installer", "Cancel" };
         return text;
     }
+    // Someone started TaskbarNet while it was already running: say where it is, because nothing else would happen.
+    public static DialogText AlreadyRunning() { return new DialogText("TaskbarNet is already running", "Look next to the clock on the taskbar. If the meter is hidden, its small icon is by the clock or under the ^ arrow.", null); }
     public static DialogText StartupLocked(string details) { return new DialogText("Couldn't change Start with Windows", "It was set up with administrator rights. Restart TaskbarNet as administrator, then try again.", details); }
     // What's new in one version: at most eight short items, or the standard line when a version only has fixes.
     public static DialogText WhatsNew(string version, List<string> items) {
@@ -1790,7 +1831,7 @@ public static class Say {
     }
     // The update line, its one button and the links. The installed copy downloads a newer version by itself and then
     // offers "Restart to update"; a portable copy offers "Get the update", which opens the download page.
-    public static List<DialogRow> AboutRows(Action check, Action get, Action restart, Action news, Action page, Action folder) {
+    public static List<DialogRow> AboutRows(Action check, Action get, Action restart, Action news, Action page, Action folder, Action tour = null) {
         List<DialogRow> rows = new List<DialogRow>();
         Updates.Phase phase = Updates.Now;
         rows.Add(DialogRow.Line(Updates.StatusText()));
@@ -1802,6 +1843,7 @@ public static class Say {
             rows.Add(DialogRow.Button(phase == Updates.Phase.Failed ? "Try again" : "Check for updates", check, false, phase == Updates.Phase.Checking));
             rows.Add(DialogRow.Link("See what's new in " + Program.Version, news));
         }
+        if (tour != null) rows.Insert(3, DialogRow.Link("Show the tour again", tour));   // after "See what's new"
         rows.Add(DialogRow.Link("TaskbarNet on GitHub", page));
         rows.Add(DialogRow.Link("Open app folder", folder));
         return rows;
@@ -1924,6 +1966,65 @@ sealed class DialogButton : Control {
         }
     }
 }
+// A tick box in the Windows 11 look: a 20 px box with rounded corners, filled with the accent colour and a white
+// tick when on, an outline when off, the words beside it. Click anywhere on it or press Space to change it.
+sealed class DialogCheck : Control {
+    public bool Light, Checked;
+    public float Zoom = 1f;
+    public Func<bool> KeyboardUsed;
+    public Action<bool> Changed;
+    bool hot;
+    public DialogCheck() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        TabStop = true; AccessibleRole = AccessibleRole.CheckButton;
+    }
+    public void Toggle() { Checked = !Checked; AccessibilityNotifyClients(AccessibleEvents.StateChange, -1); Invalidate(); if (Changed != null) Changed(Checked); }
+    protected override AccessibleObject CreateAccessibilityInstance() { return new TickAccess(this); }
+    sealed class TickAccess : ControlAccessibleObject {
+        readonly DialogCheck owner;
+        public TickAccess(DialogCheck tick) : base(tick) { owner = tick; }
+        public override AccessibleStates State { get { return base.State | (owner.Checked ? AccessibleStates.Checked : AccessibleStates.None); } }
+        public override string DefaultAction { get { return owner.Checked ? "Untick" : "Tick"; } }
+        public override void DoDefaultAction() { owner.Toggle(); }
+    }
+    // Room for the box and the gap before the words.
+    public static int BoxRoom(float scale) { return (int)Math.Round(20 * scale) + (int)Math.Round(12 * scale); }
+    protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); AccessibleName = Text; Invalidate(); }
+    protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); if (e.Button == MouseButtons.Left && ClientRectangle.Contains(e.Location)) { Focus(); Toggle(); } }
+    protected override void OnKeyUp(KeyEventArgs e) { base.OnKeyUp(e); if (e.KeyCode == Keys.Space) { e.Handled = true; Toggle(); } }
+    protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        bool dark = !Light;
+        int ring = DialogButton.Ring(Zoom), box = (int)Math.Round(20 * Zoom);
+        g.Clear(BackColor);
+        g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.Half;
+        RectangleF square = new RectangleF(ring, (Height - box) / 2f, box, box);
+        using (GraphicsPath path = Fluent.Rounded(square, 4 * Zoom)) {
+            if (Checked) {
+                Color fill = hot ? Fluent.Mix(Fluent.Accent(dark), Fluent.Back(dark), 0.12f) : Fluent.Accent(dark);
+                using (SolidBrush brush = new SolidBrush(fill)) g.FillPath(brush, path);
+                using (Pen tick = new Pen(Fluent.On(fill), Math.Max(1.5f, 1.6f * Zoom))) {
+                    tick.StartCap = LineCap.Round; tick.EndCap = LineCap.Round; tick.LineJoin = LineJoin.Round;
+                    g.DrawLines(tick, new[] { new PointF(square.X + box * 0.24f, square.Y + box * 0.52f), new PointF(square.X + box * 0.43f, square.Y + box * 0.70f), new PointF(square.X + box * 0.77f, square.Y + box * 0.32f) });
+                }
+            } else {
+                if (hot) using (SolidBrush brush = new SolidBrush(Fluent.Hover(dark))) g.FillPath(brush, path);
+                RectangleF edge = square; edge.Inflate(-0.5f, -0.5f);
+                using (GraphicsPath outline = Fluent.Rounded(edge, 4 * Zoom - 0.5f)) using (Pen pen = new Pen(Fluent.Outline(dark))) g.DrawPath(pen, outline);
+            }
+        }
+        TextRenderer.DrawText(g, Text, Font, new Rectangle(ring + BoxRoom(Zoom), 0, Width - ring * 2 - BoxRoom(Zoom), Height), Fluent.Ink(dark), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        if (Focused && (KeyboardUsed == null || KeyboardUsed())) {
+            float width = Math.Max(2f, (float)Math.Round(2 * Zoom));
+            RectangleF around = ClientRectangle; around.Inflate(-width / 2f, -width / 2f);
+            using (GraphicsPath path = Fluent.Rounded(around, 4 * Zoom + ring - width / 2f)) using (Pen pen = new Pen(Fluent.Ink(dark), width)) g.DrawPath(pen, path);
+        }
+    }
+}
 // The app's own dialog, used for every message in place of a Windows message box: the hover popup's
 // colours and typeface, corners rounded by Windows, the main button in the accent colour, Enter and
 // Escape, and no system sound. It can be dragged by any empty part.
@@ -1993,6 +2094,8 @@ public sealed class AppDialog : Form {
         control.BackColor = control == details ? Fluent.Well(!light) : Fluent.Back(!light);
         DialogButton button = control as DialogButton;
         if (button != null) { button.Light = light; button.KeyboardUsed = delegate { return keyboardUsed; }; }
+        DialogCheck tick = control as DialogCheck;
+        if (tick != null) { tick.Light = light; tick.KeyboardUsed = delegate { return keyboardUsed; }; }
     }
     // Replaces the extra rows while the dialog is open (About's update line and buttons) and keeps the keyboard where it was.
     internal void SetRows(List<DialogRow> next) {
@@ -2019,7 +2122,13 @@ public sealed class AppDialog : Form {
         foreach (DialogRow row in rows) {
             Control control;
             if (row.Kind == DialogRow.Sort.Text) { control = new DialogLabel(); control.ForeColor = Fluent.Ink(!light); }
-            else {
+            else if (row.Kind == DialogRow.Sort.Check) {
+                DialogCheck tick = new DialogCheck();
+                tick.Checked = row.Checked;
+                DialogRow kept = row;
+                tick.Changed = delegate(bool on) { kept.Checked = on; };
+                control = tick;
+            } else {
                 DialogButton button = new DialogButton();
                 button.Kind = row.Kind == DialogRow.Sort.Link ? DialogButton.Look.Link : row.Kind == DialogRow.Sort.MainButton ? DialogButton.Look.Main : DialogButton.Look.Plain;
                 if (row.Kind == DialogRow.Sort.Link) { button.AccessibleRole = AccessibleRole.Link; button.Cursor = Cursors.Hand; }
@@ -2050,6 +2159,8 @@ public sealed class AppDialog : Form {
             rowControls[i].Font = rows[i].Kind == DialogRow.Sort.Link ? smallFont : bodyFont;
             DialogButton button = rowControls[i] as DialogButton;
             if (button != null) button.Zoom = scale;
+            DialogCheck tick = rowControls[i] as DialogCheck;
+            if (tick != null) tick.Zoom = scale;
         }
     }
     protected override void Dispose(bool disposing) {
@@ -2100,6 +2211,9 @@ public sealed class AppDialog : Form {
             if (kind == DialogRow.Sort.Text) {
                 y += S(16);
                 rowControls[i].Bounds = new Rectangle(pad, y, inner, DialogLabel.HeightOf(rows[i].Text, bodyFont, inner)); y = rowControls[i].Bottom;
+            } else if (kind == DialogRow.Sort.Check) {
+                y += S(12);
+                rowControls[i].Bounds = new Rectangle(pad - ring, y - ring, inner + ring * 2, S(28) + ring * 2); y = rowControls[i].Bottom - ring;
             } else if (kind == DialogRow.Sort.Link) {
                 bool afterLink = i > 0 && rows[i - 1].Kind == DialogRow.Sort.Link;
                 rowControls[i].Bounds = new Rectangle(pad - ring - S(4), y + (afterLink ? 0 : S(4)), TextRenderer.MeasureText(rows[i].Text, smallFont, Size.Empty, one).Width + ring * 2 + S(8), S(32)); y = rowControls[i].Bottom;
@@ -2148,6 +2262,8 @@ public sealed class AppDialog : Form {
         }
         foreach (DialogButton button in Controls.OfType<DialogButton>())
             if (button.Text.Length > 0 && TextRenderer.MeasureText(button.Text, button.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width > button.Width - ring * 2 - S(8)) return false;
+        foreach (DialogCheck tick in Controls.OfType<DialogCheck>())
+            if (TextRenderer.MeasureText(tick.Text, tick.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width > tick.Width - ring * 2 - DialogCheck.BoxRoom(scale)) return false;
         if (text.Hero && (heading.Left < S(24) + S(48) || heading.Top != S(24))) return false;
         return ClientSize.Width == S(400) && row.Bottom - ring + S(24) == ClientSize.Height;
     }
@@ -2259,9 +2375,20 @@ public class Meter : Form {
         try { using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator); }
         catch (Exception) { return false; }
     }
-    void RestartElevated() {
+    // "Show which apps use the network…": asks once, then restarts as administrator. With the tick box on, the new copy
+    // (which has the rights) also sets itself to start that way at every sign-in: one step where it used to take two.
+    void AskForNetwork() {
+        DialogText ask = Say.NetworkAccess(Install.Installed, delegate { OpenPage(Updates.Page + "/releases/latest"); });
+        if (AppDialog.Show(ask, DarkText()) != 0) return;
+        RestartElevated(ask.Rows.Any(r => r.Kind == DialogRow.Sort.Check && r.Checked));
+    }
+    internal const string KeepAdminSwitch = "--keep-admin";
+    // The restarted copy makes the sign-in task only when asked to, when it is the installed copy, and when it really has the rights.
+    internal static bool MakeTaskOnStart(bool asked, bool installed, bool admin) { return asked && installed && admin; }
+    void RestartElevated() { RestartElevated(false); }
+    void RestartElevated(bool keep) {
         try {
-            ProcessStartInfo info = new ProcessStartInfo(Application.ExecutablePath, "--relaunch");
+            ProcessStartInfo info = new ProcessStartInfo(Application.ExecutablePath, keep ? "--relaunch " + KeepAdminSwitch : "--relaunch");
             info.UseShellExecute = true; info.Verb = "runas"; info.WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory;
             Process started = Process.Start(info);
             if (started != null) started.Dispose();
@@ -2390,6 +2517,7 @@ public class Meter : Form {
             // A changed version number means the app was just updated: What's new shows once. A new install is not an update.
             announce = ShouldAnnounce(settings.LastVersion, settingsExisted);
             settings.LastVersion = Program.Version;
+            if (Tour.ShouldShow(settingsExisted, settings.TourSeen, announce)) tourAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 2;
             Updates.Changed += delegate { try { if (IsHandleCreated) BeginInvoke(new Action(UpdatesChanged)); } catch (Exception) { } };
             nextUpdateCheck = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 20;   // first check 20 s after start, so signing in is not slowed
         }
@@ -2413,21 +2541,27 @@ public class Meter : Form {
             menuWatch.Tick += delegate { MenuWatchTick(); };
             // WinForms pre-cancels opening a menu that has no items yet, which made the first right-click
             // after start do nothing. The items are built here, so the menu may open.
-            menu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e) { menuOpen = true; BuildMenu(); RefreshAdapters(); e.Cancel = false; };
-            menu.Opened += delegate { menuWatch.Start(); };
+            menu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e) { menuOpen = true; menuScale = MenuScaleFor(menu.SourceControl as Meter); BuildMenu(); RefreshAdapters(); e.Cancel = false; };
+            menu.Opened += delegate { menuWatch.Start(); TakeKeyboard(menu.SourceControl); };
+            menu.Closing += delegate(object sender, ToolStripDropDownClosingEventArgs e) { GiveKeyboardBack(e.CloseReason); };
             menu.Closed += delegate { menuOpen = false; menuWatch.Stop(); };
             RefreshAdapters();
             if (isAdmin) ThreadPool.QueueUserWorkItem(delegate { try { NetworkTrace.StopLeftover(); } catch (Exception) { } });
         }
         MouseDown += delegate(object sender, MouseEventArgs e) {
-            if (e.Button == MouseButtons.Left && !settings.Locked) { dragging = true; Capture = true; dragStart = Cursor.Position; originalOffset = Left - anchorX; }
+            if (e.Button == MouseButtons.Left && !settings.Locked) { dragging = true; Capture = true; dragStart = Cursor.Position; originalOffset = Left - anchorX; Cursor = Cursors.SizeWE; PointAt(-1); }
         };
-        MouseMove += delegate { if (dragging) { MyOffset = originalOffset + Cursor.Position.X - dragStart.X; Place(); } };
-        MouseUp += delegate { if (dragging) { MyOffset = Left - anchorX; dragging = false; Capture = false; SaveSettings(); } };
+        MouseMove += delegate { if (dragging) { MyOffset = originalOffset + Cursor.Position.X - dragStart.X; Place(); FollowTour(); } else PointAt(HitCell(Cursor.Position)); };
+        MouseUp += delegate { if (dragging) { MyOffset = Left - anchorX; dragging = false; Capture = false; Cursor = Cursors.Default; SaveSettings(); } };
+        MouseLeave += delegate { PointAt(-1); };
         timer.Interval = settings.Interval;
         timer.Tick += delegate { UpdateMeter(); };
         layoutTimer.Interval = 250;
-        layoutTimer.Tick += delegate { Place(); };
+        layoutTimer.Tick += delegate {
+            Place();
+            if (tourAt != 0 && Visible && Stopwatch.GetTimestamp() > tourAt) { tourAt = 0; StartTour(); }
+            FollowTour();
+        };
         layoutTimer.Start();
         hoverTimer.Interval = 120;
         hoverTimer.Tick += delegate { HoverTick(); };
@@ -2439,6 +2573,8 @@ public class Meter : Form {
         });
         if (owner == null) Program.TestLog("start: installed=" + Install.Installed + " admin=" + isAdmin + " selfUpdating=" + Updates.SelfUpdating + " settings=" + settingsPath + " existed=" + settingsExisted + " interval=" + settings.Interval + " from=" + Install.Folder);
         Shown += delegate {
+            // Restarted from "Show which apps use the network…" with the tick box on: start this way at every sign-in.
+            if (primary == null && MakeTaskOnStart(Program.KeepAdminAsked, Install.Installed, isAdmin)) BeginInvoke(new Action(delegate { SetStartup("admin"); }));
             if (announce) { announce = false; SaveSettings(); BeginInvoke(new Action(delegate { AppDialog.Show(Say.WhatsNew(Program.Version, Changelog.Items(Changelog.Text, Program.Version)), DarkText()); })); }
         };
         Shown += delegate {
@@ -2456,7 +2592,9 @@ public class Meter : Form {
         FormClosed += delegate {
             timer.Stop(); timer.Dispose(); layoutTimer.Stop(); layoutTimer.Dispose();
             hoverTimer.Stop(); hoverTimer.Dispose(); card.Dispose();
+            if (tour != null && !tour.IsDisposed) tour.Close();
             if (meterFont != null) meterFont.Dispose();
+            if (menuFont != null) menuFont.Dispose();
             if (primary == null) {
                 foreach (Meter other in secondaries.ToArray()) other.Close();
                 menuWatch.Stop(); menuWatch.Dispose();
@@ -2493,6 +2631,7 @@ public class Meter : Form {
         base.OnHandleCreated(e);
         if (primary != null) return;
         Native.SetProp(Handle, Native.MeterProperty, new IntPtr(1));
+        Native.SetProp(Handle, Native.StartedProperty, new IntPtr(Environment.TickCount | 1));   // never 0, which reads as "not set"
         // Lets a non-elevated "--exit" (for example from the build script) close a meter running as administrator.
         try { if (Native.ExitMessage != 0) Native.ChangeWindowMessageFilterEx(Handle, Native.ExitMessage, 1, IntPtr.Zero); } catch (Exception) { }
     }
@@ -2578,10 +2717,15 @@ public class Meter : Form {
     // Windows protects. A portable copy explains this and points to the installer; nothing about its folder changes.
     internal enum AdminStart { NeedsInstall, NeedsAdmin, Create }
     internal static AdminStart AdminStartFor(bool installed, bool admin) { return !installed ? AdminStart.NeedsInstall : !admin ? AdminStart.NeedsAdmin : AdminStart.Create; }
-    // mode: "off", "normal" (current user, no prompt rights) or "admin" (elevated at sign-in, needed for per-app network).
-    void SetStartup(string mode) {
+    // mode: "off"; "on" (the way this copy runs now: as administrator for the installed copy running with those rights,
+    // otherwise as the user); or "admin" (as administrator at sign-in, asked for from "Show which apps use the network…").
+    // Since 1.3.0 the menu offers only Off and On; the administrator start is set up in that one step.
+    internal static string StartupMode(string asked, bool installed, bool admin) { return asked == "on" && installed && admin ? "admin" : asked; }
+    void SetStartup(string asked) {
+        string mode = StartupMode(asked, Install.Installed, isAdmin);
         try {
             string output;
+            if (mode == "on" && startupTask) return;   // already starts at sign-in, as administrator
             if (mode == "admin") {
                 AdminStart step = AdminStartFor(Install.Installed, isAdmin);
                 if (step == AdminStart.NeedsInstall) { if (AppDialog.Show(Say.AdminNeedsInstall(), DarkText()) == 0) OpenPage(Updates.Page + "/releases/latest"); return; }
@@ -2592,10 +2736,11 @@ public class Meter : Form {
                 return;
             }
             if (startupTask) {
+                if (!isAdmin) { if (AppDialog.Show(Say.StartupNeedsAdmin(), DarkText()) == 0) RestartElevated(); return; }
                 if (RunSchtasks("/Delete /TN \"" + Program.Id + "\" /F", out output) != 0) { AppDialog.Show(Say.StartupLocked(output), DarkText()); return; }
                 startupTask = false;
             }
-            SetRunKey(mode == "normal");
+            SetRunKey(mode == "on");
         } catch (Exception e) { AppDialog.Show(Say.StartupFailed(mode == "off", e.Message), DarkText()); }
     }
     void RefreshAdapters() {
@@ -2605,6 +2750,72 @@ public class Meter : Form {
             catch (Exception) { }
             finally { Interlocked.Exchange(ref refreshingAdapters, 0); }
         });
+    }
+    // Menu size (audit finding 12): Windows 11's own menus, 14 px Segoe UI Variable Text in rows of 32 px, at the
+    // scaling of the taskbar the menu was opened from (the popups already follow it), not of the main screen.
+    float menuScale = 1f;
+    Font menuFont;
+    internal const int MenuRowPx = 32, MenuTextPx = 14;
+    internal static int MenuRow(float scale) { return (int)Math.Round(MenuRowPx * scale); }
+    float MenuScaleFor(Meter from) {
+        IntPtr bar = from != null && from.primary != null ? from.ownTaskbar : Native.FindWindow("Shell_TrayWnd", null);
+        float scale = 0;
+        try { if (bar != IntPtr.Zero) scale = Native.GetDpiForWindow(bar) / 96f; } catch (Exception) { }
+        return scale > 0 ? scale : 1f;
+    }
+    void DressMenu(ToolStripDropDown drop) {
+        if (menuFont == null || Math.Abs(menuFont.Size - MenuTextPx * menuScale) > 0.01f) { if (menuFont != null) menuFont.Dispose(); menuFont = Fluent.Text(MenuTextPx * menuScale, FontStyle.Regular); }
+        fluent.Scale = menuScale;
+        drop.Font = menuFont;
+        drop.ImageScalingSize = new Size((int)Math.Round(16 * menuScale), (int)Math.Round(16 * menuScale));
+        drop.Padding = new Padding(0, (int)Math.Round(4 * menuScale), 0, (int)Math.Round(4 * menuScale));
+    }
+    // Pads each row to exactly MenuRow: WinForms works out a row's height from its text, so measure it bare first.
+    internal static void SizeRow(ToolStripMenuItem item, float scale) {
+        item.Padding = Padding.Empty;
+        int bare = item.GetPreferredSize(Size.Empty).Height, extra = Math.Max(0, MenuRow(scale) - bare);
+        item.Padding = new Padding(0, extra / 2, 0, extra - extra / 2);
+    }
+    // Keyboard in the menu (audit finding 10). The meter never takes the keyboard, so a menu opened from it could not
+    // hear the arrow keys, Enter or Escape. While the menu is open it holds the keyboard; when it closes, the keyboard
+    // goes back to the window that had it, unless the user has clicked into another app in the meantime.
+    IntPtr keyboardBefore;
+    internal static Func<IntPtr, bool> Foreground = Native.SetForegroundWindow;   // a test records the calls instead
+    internal void TakeKeyboard(Control openedFrom) {
+        keyboardBefore = IntPtr.Zero;
+        if (!(openedFrom is Meter)) return;   // the tray icon's menu: Windows already gives it the keyboard
+        keyboardBefore = Native.GetForegroundWindow();
+        if (!Program.TestQuiet) Foreground(menu.Handle);
+    }
+    void GiveKeyboardBack(ToolStripDropDownCloseReason reason) {
+        IntPtr back = keyboardBefore;
+        keyboardBefore = IntPtr.Zero;
+        uint owner = 0;
+        IntPtr now = Native.GetForegroundWindow();
+        if (now != IntPtr.Zero) Native.GetWindowThreadProcessId(now, out owner);
+        if (HandBack(reason, owner == (uint)OwnPid, back != IntPtr.Zero && Native.IsWindow(back))) Foreground(back);
+    }
+    // Self-test helpers: the menu built at a scaling, every row and its font checked; the text colour picked by hand.
+    internal ContextMenuStrip RightClickMenu { get { return menu; } }
+    internal bool MenuFits(float scale) {
+        menuScale = scale; BuildMenu();
+        if (Math.Abs(fluent.Scale - scale) > 0.001f) return false;
+        Func<ToolStripItemCollection, bool> rows = null;
+        rows = delegate(ToolStripItemCollection items) {
+            foreach (ToolStripItem item in items) {
+                ToolStripMenuItem entry = item as ToolStripMenuItem;
+                if (entry == null) continue;
+                if (entry.GetPreferredSize(Size.Empty).Height != (int)Math.Round(32 * scale) || Math.Abs(entry.Font.Size - 14 * scale) > 0.01f || entry.Font.Unit != GraphicsUnit.Pixel || !entry.Font.Name.StartsWith("Segoe UI", StringComparison.Ordinal)) return false;
+                if (entry.DropDownItems.Count > 0 && (entry.DropDown.Font != menuFont || !rows(entry.DropDownItems))) return false;
+            }
+            return true;
+        };
+        return menu.Font == menuFont && rows(menu.Items);
+    }
+    internal void TextColour(bool dark) { settings.AutoTheme = false; settings.Light = dark; lastRenderKey = null; }
+    // Give the keyboard back only if the menu still holds it: not when the user clicked into another app, and not when nothing had it.
+    internal static bool HandBack(ToolStripDropDownCloseReason reason, bool menuHoldsKeyboard, bool hadOne) {
+        return hadOne && menuHoldsKeyboard && reason != ToolStripDropDownCloseReason.AppFocusChange;
     }
     // The overlay never takes focus, so Windows does not close the menu on an outside click. Watch the mouse instead.
     static bool CursorInMenus(ToolStripDropDown drop, Point point) {
@@ -2653,6 +2864,7 @@ public class Meter : Form {
         // Dispose removed items so rebuilding the adapter list does not leak handles.
         while (menu.Items.Count > 0) { ToolStripItem item = menu.Items[0]; menu.Items.RemoveAt(0); item.Dispose(); }
         fluent.Dark = !DarkText();
+        DressMenu(menu);
         ToolStripMenuItem title = new ToolStripMenuItem("TaskbarNet " + Program.Version + "   ↑ " + Format(rate.Up) + "  ↓ " + Format(rate.Down) + " MB/s"); title.Enabled = false; menu.Items.Add(title);
         if (Updates.MenuLine().Length > 0) menu.Items.Add(Updates.MenuLine(), null, delegate { ShowAbout(); });
         if (HiddenReason(placement).Length > 0) { ToolStripMenuItem why = new ToolStripMenuItem(HiddenReason(placement)); why.Enabled = false; menu.Items.Add(why); }
@@ -2709,16 +2921,11 @@ public class Meter : Form {
         menu.Items.Add(new ToolStripSeparator());
 
         ToolStripMenuItem startup = new ToolStripMenuItem("Start with Windows");
-        bool task = startupTask, run = StartupEnabled();
-        ToolStripMenuItem off = Choice("Off", !task && !run, delegate { SetStartup("off"); });
-        ToolStripMenuItem normal = Choice("On", !task && run, delegate { SetStartup("normal"); });
-        AdminStart step = AdminStartFor(Install.Installed, isAdmin);
-        ToolStripMenuItem elevated = Choice(step == AdminStart.NeedsInstall ? "As administrator (installed version only)…" : step == AdminStart.Create ? "As administrator (per-app network)" : "As administrator (restart as administrator first)", task, delegate { SetStartup("admin"); });
-        elevated.Enabled = step != AdminStart.NeedsAdmin;   // a portable copy can still choose it, to be told why and where the installer is
-        if (task && !isAdmin) { off.Enabled = false; normal.Enabled = false; }
-        startup.DropDownItems.Add(off); startup.DropDownItems.Add(normal); startup.DropDownItems.Add(elevated);
+        bool on = startupTask || StartupEnabled();
+        startup.DropDownItems.Add(Choice("Off", !on, delegate { SetStartup("off"); }));
+        startup.DropDownItems.Add(Choice("On", on, delegate { SetStartup("on"); }));
         menu.Items.Add(startup);
-        if (!isAdmin) menu.Items.Add("Restart as administrator…", null, delegate { RestartElevated(); });
+        if (!isAdmin) menu.Items.Add(NetworkMenuText, null, delegate { AskForNetwork(); });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("About TaskbarNet…", null, delegate { ShowAbout(); });
         menu.Items.Add("Exit", null, delegate { Close(); });
@@ -2731,7 +2938,7 @@ public class Meter : Form {
             ToolStripItem current = item;
             ToolStripItemCollection siblings = items;
             ToolStripMenuItem entry = item as ToolStripMenuItem;
-            if (entry != null) entry.Padding = new Padding(0, 3, 0, 3);   // Windows 11 menu rows are taller than WinForms' default
+            if (entry != null) SizeRow(entry, menuScale);   // Windows 11 menu rows are taller than WinForms' default
             current.MouseEnter += delegate {
                 foreach (ToolStripItem other in siblings) {
                     ToolStripMenuItem open = other as ToolStripMenuItem;
@@ -2742,8 +2949,8 @@ public class Meter : Form {
             if (entry != null && entry.DropDownItems.Count > 0) {
                 entry.DropDown.DropShadowEnabled = false;
                 entry.DropDown.Renderer = fluent;
-                entry.DropDown.Padding = new Padding(0, 4, 0, 4);
                 ToolStripDropDown drop = entry.DropDown;
+                DressMenu(drop);
                 drop.Opened += delegate { Fluent.Round(drop.Handle, Fluent.Line(fluent.Dark)); };
                 OpenSubmenusOnHover(entry.DropDownItems);
             }
@@ -2766,7 +2973,7 @@ public class Meter : Form {
         }
     }
     List<DialogRow> AboutRows() {
-        return Say.AboutRows(delegate { Updates.Check(); }, delegate { OpenPage(Updates.Page + "/releases/latest"); }, delegate { RestartToUpdate(); }, delegate { ShowNews(); }, delegate { OpenPage(Updates.Page); }, delegate { OpenFolder(); });
+        return Say.AboutRows(delegate { Updates.Check(); }, delegate { OpenPage(Updates.Page + "/releases/latest"); }, delegate { RestartToUpdate(); }, delegate { ShowNews(); }, delegate { OpenPage(Updates.Page); }, delegate { OpenFolder(); }, delegate { TourAfterAbout(); });
     }
     // Hands over to the downloaded installer and closes, so the installer can replace the app and start it again.
     // If Windows' permission question is declined, nothing changes and "Restart to update" stays where it is.
@@ -2779,9 +2986,91 @@ public class Meter : Form {
     void ShowAbout() {
         if (about != null) return;   // already open: the tray icon's menu still works while a dialog is up
         if (Updates.Now == Updates.Phase.Never) Updates.Check();
+        tourAfterAbout = false;
         try { AppDialog.Show(Say.About(GpuAdapter.Main != null && GpuAdapter.Main.IsAmd, AboutRows()), DarkText(), delegate(AppDialog opened) { about = opened; }); }
         finally { about = null; }
+        if (tourAfterAbout) { tourAfterAbout = false; StartTour(); }
     }
+    // The first-run tour (audit finding 3; look A, "a card by the meter", chosen by Ali on 2026-12-03). It shows once,
+    // on a fresh install only (no settings yet), never after an update and never together with What's new, about two
+    // seconds after the meter first appears. It is marked as seen the moment it opens, so closing it early or quitting
+    // never brings it back; About can replay it. While it is open, the pair it talks about wears the hover highlight.
+    TourCard tour;
+    int tourCell = -1;
+    long tourAt;   // when the first-run tour is due (0 = not due)
+    internal TourCard OpenTour { get { return tour; } }
+    internal int TourCell { get { return tourCell; } }
+    internal bool TourSeen { get { return settings.TourSeen; } }
+    internal bool MenuHas(string text) { return menu.Items.Cast<ToolStripItem>().Any(item => item.Text == text); }
+    internal string[] StartupChoices() { ToolStripMenuItem startup = menu.Items.OfType<ToolStripMenuItem>().FirstOrDefault(item => item.Text == "Start with Windows"); return startup == null ? new string[0] : startup.DropDownItems.Cast<ToolStripItem>().Select(item => item.Text).ToArray(); }
+    internal void StartTour() {
+        if (primary != null) return;
+        if (tour != null && !tour.IsDisposed) tour.Close();
+        settings.TourSeen = true; if (!Program.SelfTest) SaveSettings();
+        if (Program.TestQuiet) { Program.TestLog("tour: start"); return; }   // a quiet live test (test builds only) shows nothing
+        Rectangle icon;
+        TourCard opened = new TourCard(Tour.Steps(startupTask || StartupEnabled(), !TrayIconBounds(out icon)), DarkText(), BarScale());
+        tour = opened;
+        opened.StepShown = delegate(TourStep step) {
+            tourCell = step.Target >= 0 && step.Target < 6 && CellVisible(step.Target) ? step.Target : -1;
+            lastRenderKey = null;
+            if (Visible && IsHandleCreated) RenderLayered();
+            FollowTour();
+        };
+        opened.Finished = delegate(bool start) { if (start) { SetStartup("on"); if (StartupEnabled() || startupTask) ShowNotice("TaskbarNet will start with Windows"); } };
+        opened.FormClosed += delegate {
+            if (tour == opened) tour = null;
+            tourCell = -1; lastRenderKey = null;
+            if (Visible && IsHandleCreated && !IsDisposed) RenderLayered();
+        };
+        opened.Begin();
+    }
+    // Keeps the card over what it points at: the meter moves when dragged, and hides behind full-screen apps.
+    void FollowTour() {
+        if (tour == null || tour.IsDisposed || !tour.Started) return;
+        IntPtr bar = Native.FindWindow("Shell_TrayWnd", null);
+        Native.Rect r;
+        if (!Visible || bar == IntPtr.Zero || !Native.GetWindowRect(bar, out r)) { tour.Away(); return; }
+        Rectangle barBounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+        int target = tour.Current.Target, x;
+        Rectangle icon;
+        if (target == Tour.TrayIcon) x = TrayIconBounds(out icon) ? icon.Left + icon.Width / 2 : ArrowX(bar, barBounds);
+        else if (target >= 0 && target < 6 && CellVisible(target)) x = Left + CellCenterX(target);
+        else x = Left + Width / 2;
+        tour.MoveTo(x, barBounds, Screen.FromHandle(bar).Bounds);
+    }
+    static float BarScale() {
+        float scale = 0;
+        try { IntPtr bar = Native.FindWindow("Shell_TrayWnd", null); if (bar != IntPtr.Zero) scale = Native.GetDpiForWindow(bar) / 96f; } catch (Exception) { }
+        return scale > 0 ? scale : 1f;
+    }
+    // Where the tray icon sits, if it shows on the taskbar itself (not tucked away under the ^ arrow).
+    bool TrayIconBounds(out Rectangle where) {
+        where = Rectangle.Empty;
+        try {
+            object window = typeof(NotifyIcon).GetField("window", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(tray);
+            Native.NotifyIconId id = new Native.NotifyIconId();
+            id.Size = Marshal.SizeOf(typeof(Native.NotifyIconId));
+            id.Window = ((NativeWindow)window).Handle;
+            id.Id = (uint)(int)typeof(NotifyIcon).GetField("id", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(tray);
+            Native.Rect r, b;
+            IntPtr bar = Native.FindWindow("Shell_TrayWnd", null);
+            if (!tray.Visible || id.Window == IntPtr.Zero || Native.Shell_NotifyIconGetRect(ref id, out r) != 0 || !Native.GetWindowRect(bar, out b)) return false;
+            where = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+            return where.Width > 0 && Rectangle.FromLTRB(b.Left, b.Top, b.Right, b.Bottom).Contains(where);
+        } catch (Exception) { return false; }
+    }
+    // The ^ arrow at the left end of the notification area, for when the icon is tucked away under it.
+    static int ArrowX(IntPtr bar, Rectangle barBounds) {
+        IntPtr notify = Native.FindWindowEx(bar, IntPtr.Zero, "TrayNotifyWnd", null);
+        Native.Rect r;
+        float scale = BarScale();
+        if (notify != IntPtr.Zero && Native.GetWindowRect(notify, out r) && r.Left > barBounds.Left) return r.Left + (int)Math.Round(12 * scale);
+        return barBounds.Right - (int)Math.Round(240 * scale);
+    }
+    // "Show the tour again" in About: About closes first, so the tour card is the only thing asking for attention.
+    bool tourAfterAbout;
+    void TourAfterAbout() { tourAfterAbout = true; if (about != null && !about.IsDisposed) about.Close(); }
     // What's new: for a waiting update, the notes GitHub sent (or its page when there are none); otherwise this version's part of CHANGELOG.md.
     void ShowNews() {
         bool waiting = Updates.Now == Updates.Phase.Available || Updates.Now == Updates.Phase.Downloading || Updates.Now == Updates.Phase.Ready;
@@ -2881,6 +3170,26 @@ public class Meter : Form {
         if (column == 1) return (hwLeft + hwRight) / 2;
         return (netLeft + netRight) / 2;
     }
+    // A second copy that was started by hand says where the first one is. It stays silent while the first copy is still
+    // starting (no meter window yet) and in its first 15 seconds, so two startup entries at sign-in never show a message.
+    internal const int QuietStartMs = 15000;
+    internal static bool SayAlreadyRunning(bool meterFound, int startedAt, int now) { return meterFound && unchecked(now - startedAt) >= QuietStartMs; }
+    // Finds the running meter and when it started (Environment.TickCount of that copy).
+    internal static bool RunningSince(out int started) {
+        int found = 0;
+        Native.EnumWindows(delegate(IntPtr window, IntPtr data) {
+            if (Native.GetProp(window, Native.MeterProperty) == IntPtr.Zero) return true;
+            found = Native.GetProp(window, Native.StartedProperty).ToInt32();
+            return found == 0;
+        }, IntPtr.Zero);
+        started = found;
+        return found != 0;
+    }
+    // Whether Windows draws the taskbar light, for a window shown before any meter exists.
+    internal static bool LightTaskbar() {
+        try { using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")) { object v = key == null ? null : key.GetValue("SystemUsesLightTheme"); return v is int && (int)v != 0; } }
+        catch (Exception) { return false; }
+    }
     // Plain words for why the meter is not on the taskbar; empty while it is showing.
     public static string HiddenReason(string placement) {
         switch (placement) {
@@ -2920,7 +3229,8 @@ public class Meter : Form {
             else StartQuery(cell);
         }
     }
-    const string AdminNote = "Needs administrator: right-click ▸ restart as administrator";
+    const string AdminNote = Say.AdminNote;
+    internal const string NetworkMenuText = "Show which apps use the network…";
     // AMD graphics memory is new and has never been run on a real AMD card (Ali, 2026-12-03: label it Experimental).
     public static string VramFootnote(GpuAdapter.Info adapter, string reading) {
         return adapter != null && adapter.IsAmd && reading != "—" ? "Experimental: not yet tested on AMD cards" : "";
@@ -2987,6 +3297,7 @@ public class Meter : Form {
             default: title = CardTitle(CellNames[cell], hardware.Vram, hardware.Vram != "—" && hardware.VramTotal > 0 ? ProcessUsage.Bytes(hardware.VramUsed) + " of " + ProcessUsage.Bytes(hardware.VramTotal) + (hardware.VramShared ? " shared" : "") : null); break;
         }
         float px = meterFont != null ? meterFont.Size : 12f, scale = px / 12f;
+        card.NoteBright = (rows == null || rows.Count == 0) && note == AdminNote;
         card.SetContent(title, rows ?? new List<UsageRow>(), note, cell < 2 ? (rate.Error.Length > 0 ? "" : rate.Name + " · ") + TodayText() : cell == 5 ? VramFootnote(GpuAdapter.Main, hardware.Vram) : "", px + scale, DarkText(), scale);
         Rectangle area = Screen.FromRectangle(Bounds).Bounds;
         int x = Left + CellCenterX(cell) - card.Width / 2;
@@ -3080,7 +3391,7 @@ public class Meter : Form {
         // Redraw only when something visible changed (previously every 250 ms).
         RefreshTheme(Stopwatch.GetTimestamp());
         if (trayDirty && primary == null) UpdateTrayIcon();
-        string renderKey = string.Join("|", new[] { nextBounds.ToString(), DarkText().ToString(), ColumnKey(), upText, downText, hardware.Cpu, hardware.Gpu, hardware.Ram, hardware.Vram });
+        string renderKey = string.Join("|", new[] { nextBounds.ToString(), DarkText().ToString(), ColumnKey(), pointCell.ToString(CultureInfo.InvariantCulture), tourCell.ToString(CultureInfo.InvariantCulture), upText, downText, hardware.Cpu, hardware.Gpu, hardware.Ram, hardware.Vram });
         if (!Visible || renderKey != lastRenderKey) { RenderLayered(); lastRenderKey = renderKey; }
         if (!Visible) Show();
         RaiseMeter();
@@ -3242,6 +3553,23 @@ public class Meter : Form {
         if (value >= 80) return DarkText() ? Solid(255, 150, 80, 0) : Solid(255, 255, 185, 60);   // darker amber on light: 5.3:1 (was 4.2:1)
         return normal;
     }
+    // Hover highlight (audit finding 11): the Windows 11 taskbar's own highlight behind the pair under the mouse, so the
+    // meter shows it can be pointed at. Redrawn only when the pointer moves to another pair.
+    int pointCell = -1;
+    internal void PointAt(int cell) {
+        if (dragging || !Visible) cell = -1;
+        if (cell == pointCell) return;
+        pointCell = cell;
+        if (IsHandleCreated && Width > 0 && Height > 0) { RenderLayered(); lastRenderKey = null; }
+    }
+    // Where the highlight sits: the pair's own column, one row, 4 px beyond the words on each side (half the gap to the next pair).
+    internal Rectangle HighlightBounds(int cell) {
+        int netLeft, netRight, hwLeft, hwRight, memLeft, memRight;
+        ColumnEdges(out netLeft, out netRight, out hwLeft, out hwRight, out memLeft, out memRight);
+        int column = cell / 2, left = column == 0 ? netLeft : column == 1 ? hwLeft : memLeft, right = column == 0 ? netRight : column == 1 ? hwRight : memRight;
+        int side = Math.Max(1, Math.Min(colGapPx / 2 - 1, (int)Math.Round(4 * (meterFont != null ? meterFont.Size / 12f : 1f)))), half = Height / 2;
+        return Rectangle.FromLTRB(Math.Max(0, left - side), cell % 2 == 0 ? 0 : half, Math.Min(Width, right + side), cell % 2 == 0 ? half : Height);
+    }
     void DrawMeter(Media.DrawingContext drawing) {
         Media.Color ink = DarkText() ? Media.Color.FromRgb(20,20,25) : Media.Colors.White;
         Media.Brush brush = Solid(255, ink.R, ink.G, ink.B);
@@ -3252,6 +3580,13 @@ public class Meter : Form {
         // Alpha 1 (out of 255) keeps the whole rectangle interactive while the
         // background remains visually transparent, including between the rows.
         drawing.DrawRectangle(new Media.SolidColorBrush(Media.Color.FromArgb(1,0,0,0)), null, new Wpf.Rect(0,0,Width,Height));
+        int lit = pointCell >= 0 ? pointCell : tourCell;   // the pair under the pointer, or the one the tour is talking about
+        if (lit >= 0 && CellVisible(lit)) {
+            // White at 6% on a dark taskbar, black at 4% on a light one, corners rounded 4 px: as Windows draws it.
+            Rectangle spot = HighlightBounds(lit);
+            double round = 4 * (meterFont != null ? meterFont.Size / 12f : 1f);
+            drawing.DrawRoundedRectangle(DarkText() ? Solid(10, 0, 0, 0) : Solid(15, 255, 255, 255), null, new Wpf.Rect(spot.X, spot.Y, spot.Width, spot.Height), round, round);
+        }
         Font font = meterFont ?? Font;
         int half = Height / 2;
         string up = RateText(rate.Up);
@@ -3286,6 +3621,258 @@ public class Meter : Form {
         var text = new Media.FormattedText(value, CultureInfo.InvariantCulture, Wpf.FlowDirection.LeftToRight, typeface, size, brush, 1.0);
         text.TextAlignment = alignRight ? Wpf.TextAlignment.Right : Wpf.TextAlignment.Left;
         drawing.DrawText(text, new Wpf.Point(Math.Round(x), Math.Round(y + (rowHeight - text.Height) / 2)));
+    }
+}
+// One step of the first-run tour: a sentence and what it points at.
+public sealed class TourStep {
+    public string Text = "";
+    public int Target = Tour.WholeMeter;   // the whole meter, a pair (0 upload ... 5 VRAM), or the tray icon
+    public bool Question;                  // the last step asks whether to start with Windows
+}
+// The first-run tour's steps, when it shows and where its card goes (look A, chosen by Ali on 2026-12-03).
+public static class Tour {
+    public const int WholeMeter = -1, TrayIcon = 6;
+    public const string StartButton = "Start with Windows", NotNow = "Not now";
+    // Four steps, plus a fifth that offers Start with Windows when it is still off. The icon step names the ^ arrow
+    // when Windows has tucked the icon away under it.
+    public static List<TourStep> Steps(bool startsWithWindows, bool iconTuckedAway) {
+        List<TourStep> steps = new List<TourStep>();
+        Action<string, int> add = delegate(string text, int target) { TourStep step = new TourStep(); step.Text = text; step.Target = target; steps.Add(step); };
+        add("This is TaskbarNet. Top row: upload, processor, memory. Bottom row: download, graphics card, graphics memory.", WholeMeter);
+        add("Point at any number to see the top three apps using it.", 1);
+        add("Right-click the meter for settings. Drag it to move it.", WholeMeter);
+        add(iconTuckedAway ? "If the meter ever hides, TaskbarNet's icon under the ^ arrow still shows every number." : "If the meter ever hides, this icon by the clock still shows every number.", TrayIcon);
+        if (!startsWithWindows) { add("Want it here every time you sign in?", WholeMeter); steps[steps.Count - 1].Question = true; }
+        return steps;
+    }
+    // Only on a fresh install: no settings yet, never seen, and not on a start that shows What's new.
+    internal static bool ShouldShow(bool settingsExisted, bool seen, bool whatsNew) { return !settingsExisted && !seen && !whatsNew; }
+    // The card sits centred over its target and inside the screen, with a gap for the pointer between it and the
+    // taskbar; the pointer's tip sits right over the target, or as near as the card's rounded corners allow.
+    internal static Rectangle Place(Size card, int targetX, Rectangle bar, Rectangle screen, float scale, out Point tip, out bool above) {
+        above = bar.Top > screen.Top + screen.Height / 2;
+        int edge = (int)Math.Round(8 * scale), notch = TourNotch.Tall(scale), corner = (int)Math.Round(8 * scale) + TourNotch.Wide(scale) / 2;
+        int x = Math.Max(screen.Left + edge, Math.Min(targetX - card.Width / 2, screen.Right - edge - card.Width));
+        int tipY = above ? bar.Top - (int)Math.Round(2 * scale) : bar.Bottom + (int)Math.Round(2 * scale);
+        int y = above ? tipY - notch - card.Height : tipY + notch;
+        tip = new Point(Math.Max(x + corner, Math.Min(targetX, x + card.Width - corner)), tipY);
+        return new Rectangle(x, y, card.Width, card.Height);
+    }
+}
+// The tour card's pointer: a small triangle in the card's colour, its slanted sides in the card's border colour.
+// A separate see-through window (per-pixel alpha), so the card can keep Windows' rounded corners and border.
+// Clicks pass through it.
+sealed class TourNotch : Form {
+    public static int Wide(float scale) { return (int)Math.Round(18 * scale); }
+    public static int Tall(float scale) { return (int)Math.Round(9 * scale); }
+    public TourNotch() { FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None; }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x00080000 | 0x20 | 0x08000000 | 0x80 | 0x8; return c; } }
+    // The triangle as a picture (also used by the self-test): pointing down when the card is above the taskbar.
+    internal static Bitmap Picture(bool dark, float scale, bool down) {
+        int w = Wide(scale), h = Tall(scale) + 1;   // one extra row overlaps the card's edge, hiding its border there
+        Bitmap picture = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(picture)) {
+            g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.Half;
+            PointF a = new PointF(0, down ? 0 : h), b = new PointF(w, down ? 0 : h), apex = new PointF(w / 2f, down ? h - 1 : 1);
+            using (SolidBrush fill = new SolidBrush(Fluent.Back(dark))) g.FillPolygon(fill, new[] { a, b, apex });
+            using (Pen line = new Pen(Fluent.Line(dark), Math.Max(1f, (float)Math.Round(scale)))) { g.DrawLine(line, a, apex); g.DrawLine(line, b, apex); }
+        }
+        return picture;
+    }
+    public void Draw(Point at, bool dark, float scale, bool down) {
+        using (Bitmap picture = Picture(dark, scale, down)) {
+            Bounds = new Rectangle(at, picture.Size);
+            if (!IsHandleCreated) CreateHandle();
+            IntPtr screen = Native.GetDC(IntPtr.Zero), memory = Native.CreateCompatibleDC(screen), bitmap = picture.GetHbitmap(Color.FromArgb(0)), old = Native.SelectObject(memory, bitmap);
+            try {
+                Native.Position position = new Native.Position(at.X, at.Y), origin = new Native.Position(0, 0);
+                Native.Dimensions size = new Native.Dimensions(picture.Width, picture.Height);
+                Native.Blend blend = new Native.Blend { Operation = 0, Flags = 0, Alpha = (byte)(TourCard.Quiet ? 0 : 255), Format = 1 };
+                Native.UpdateLayeredWindow(Handle, screen, ref position, ref size, memory, ref origin, 0, ref blend, 2);
+            } finally { Native.SelectObject(memory, old); Native.DeleteObject(bitmap); Native.DeleteDC(memory); Native.ReleaseDC(IntPtr.Zero, screen); }
+        }
+    }
+}
+// The tour card: the hover popup's look (Windows 11 surface, rounded corners, 14 px text), a sentence, then "Skip tour",
+// the step dots, Back and Next. On the last step: "Not now" and "Start with Windows". It does not take the keyboard
+// when it appears; once clicked it answers to the arrow keys, Enter and Escape like any window.
+public sealed class TourCard : Form {
+    readonly List<TourStep> steps;
+    readonly bool light;
+    readonly float scale;
+    Font bodyFont, smallFont;
+    internal readonly DialogLabel sentence = new DialogLabel();
+    internal readonly DialogButton skip = new DialogButton(), back = new DialogButton(), next = new DialogButton(), notNow = new DialogButton(), start = new DialogButton();
+    readonly TourNotch notch = new TourNotch();
+    internal Rectangle dots;
+    internal bool keyboardUsed, Started;
+    int index;
+    public Action<TourStep> StepShown;
+    public Action<bool> Finished;   // true: "Start with Windows" was chosen
+    // Test-only: the card really opens and runs, but see-through and off-screen.
+    internal static bool Quiet;
+    public int Index { get { return index; } }
+    public TourStep Current { get { return steps[index]; } }
+    public int Count { get { return steps.Count; } }
+    int S(float v) { return (int)Math.Round(v * scale); }
+    internal TourCard(List<TourStep> tourSteps, bool lightTheme, float fixedScale) {
+        steps = tourSteps; light = lightTheme; scale = fixedScale > 0 ? fixedScale : 1f;
+        bool dark = !light;
+        FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
+        ShowInTaskbar = false; DoubleBuffered = true; Text = "TaskbarNet tour"; BackColor = Fluent.Back(dark);
+        AccessibleRole = AccessibleRole.Dialog; AccessibleName = "TaskbarNet tour";
+        bodyFont = Fluent.Text(14 * scale, FontStyle.Regular); smallFont = Fluent.Text(13 * scale, FontStyle.Regular);
+        sentence.Font = bodyFont; sentence.ForeColor = Fluent.Ink(dark);
+        skip.Text = "Skip tour"; skip.Kind = DialogButton.Look.Link; skip.AccessibleRole = AccessibleRole.Link; skip.Cursor = Cursors.Hand; skip.Font = smallFont;
+        back.Text = "Back"; next.Text = "Next"; notNow.Text = Tour.NotNow; start.Text = Tour.StartButton;
+        next.Kind = start.Kind = DialogButton.Look.Main;
+        foreach (DialogButton button in new[] { back, next, notNow, start }) button.Font = bodyFont;
+        skip.Click += delegate { Finish(false); };
+        back.Click += delegate { Go(index - 1); };
+        next.Click += delegate { if (index < steps.Count - 1) Go(index + 1); else Finish(false); };
+        notNow.Click += delegate { Finish(false); };
+        start.Click += delegate { Finish(true); };
+        int order = 0;
+        foreach (Control control in new Control[] { sentence, skip, back, next, notNow, start }) {
+            control.BackColor = Fluent.Back(dark); control.TabIndex = order++; Controls.Add(control);
+            DialogButton button = control as DialogButton;
+            if (button != null) { button.Light = light; button.Zoom = scale; button.KeyboardUsed = delegate { return keyboardUsed; }; }
+        }
+        if (Quiet) Opacity = 0;
+        Arrange();
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    // Always on top through the window style, not Form.TopMost, which would take the keyboard (see HoverCard).
+    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x80 | 0x8 | (Quiet ? 0x08000000 : 0); return c; } }
+    internal bool TakesKeyboardWhenShown { get { return !ShowWithoutActivation || TopMost; } }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Fluent.Round(Handle, Fluent.Line(!light)); }
+    protected override void Dispose(bool disposing) {
+        if (disposing) { notch.Dispose(); bodyFont.Dispose(); smallFont.Dispose(); }
+        base.Dispose(disposing);
+    }
+    protected override void OnFormClosed(FormClosedEventArgs e) { notch.Hide(); base.OnFormClosed(e); }
+    // Shows the first step. The meter places the card through MoveTo, which also shows it.
+    public void Begin() { Started = true; Go(0); }
+    internal void GoTo(int step) { Go(step); }
+    void Go(int step) {
+        index = Math.Max(0, Math.Min(steps.Count - 1, step));
+        Arrange();
+        AccessibleDescription = "Step " + (index + 1) + " of " + steps.Count + ". " + Current.Text;
+        if (StepShown != null) StepShown(Current);
+        if (ContainsFocus && keyboardUsed) { DialogButton main = Current.Question ? start : next; main.Select(); }
+    }
+    void Finish(bool startWithWindows) {
+        if (IsDisposed) return;
+        Action<bool> done = Finished; Finished = null;
+        Close();
+        if (done != null) done(startWithWindows);
+    }
+    // Places the card over targetX, its pointer touching the taskbar.
+    public void MoveTo(int targetX, Rectangle bar, Rectangle screen) {
+        Point tip; bool above;
+        Rectangle where = Tour.Place(Size, targetX, bar, screen, scale, out tip, out above);
+        if (Quiet) where.Location = new Point(-32000, -32000);
+        if (Bounds != where) Bounds = where;
+        if (!Visible) Show();
+        int w = TourNotch.Wide(scale);
+        Point at = Quiet ? new Point(-32000, -32000) : new Point(tip.X - w / 2, above ? where.Bottom - 1 : tip.Y);
+        // Redrawn only when it moves (the meter calls this four times a second).
+        if (!notch.Visible || at != notchAt || above != NotchAbove) {
+            notch.Draw(at, !light, scale, above);
+            if (!notch.Visible) notch.Show();
+            // The pointer sits on top of the card's lower edge.
+            Native.SetWindowPos(notch.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+            notchAt = at;
+        }
+        NotchTip = tip; NotchAbove = above;
+    }
+    Point notchAt;
+    internal Point NotchTip; internal bool NotchAbove;
+    // Hidden while the meter is hidden (a full-screen app in front), and back with it.
+    public void Away() { if (Visible) Hide(); if (notch.Visible) notch.Hide(); }
+    void Arrange() {
+        int pad = S(16), width = S(380), inner = width - pad * 2, ring = DialogButton.Ring(scale);
+        TourStep step = steps[index];
+        sentence.Text = sentence.AccessibleName = step.Text;
+        sentence.Bounds = new Rectangle(pad, pad, inner, DialogLabel.HeightOf(step.Text, bodyFont, inner));
+        int y = sentence.Bottom + S(16), right = width - pad + ring;
+        bool last = index == steps.Count - 1;
+        next.Text = last ? "Done" : "Next";
+        foreach (DialogButton button in new[] { skip, back, next, notNow, start }) button.Visible = VisibleWanted(button);
+        foreach (DialogButton button in new[] { step.Question ? start : next, step.Question ? notNow : back }) {
+            if (!VisibleWanted(button)) continue;
+            int wide = Math.Max(S(80), TextRenderer.MeasureText(button.Text, bodyFont, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + S(32)) + ring * 2;
+            right -= wide;
+            button.Bounds = new Rectangle(right, y - ring, wide, S(32) + ring * 2);
+            right -= S(8) - ring * 2;
+        }
+        int left = pad;
+        if (VisibleWanted(skip)) {
+            int words = TextRenderer.MeasureText(skip.Text, smallFont, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+            skip.Bounds = new Rectangle(pad - ring - S(4), y, words + ring * 2 + S(8), S(32));
+            left = skip.Right + S(8);
+        }
+        // The step dots: the current one a wider pill in the accent colour, so it differs in shape as well as colour.
+        int dot = S(6), gap = S(6), across = (steps.Count - 1) * (dot + gap) + S(16);
+        int room = right + ring - S(8) - left;
+        int start0 = VisibleWanted(skip) ? left + Math.Max(0, (room - across) / 2) : pad;
+        dots = new Rectangle(start0, y + S(16) - dot / 2, across, dot);
+        ClientSize = new Size(width, y + S(32) + pad);
+        Invalidate(true);
+    }
+    // Self-test: everything inside the card, nothing overlapping, no text cut off, the dots in the free space.
+    internal bool LayoutOk() {
+        int ring = DialogButton.Ring(scale);
+        Rectangle all = new Rectangle(Point.Empty, ClientSize);
+        List<Rectangle> footer = new List<Rectangle> { dots };
+        foreach (DialogButton button in new[] { skip, back, next, notNow, start }) if (VisibleWanted(button)) footer.Add(Rectangle.Inflate(button.Bounds, button.Kind == DialogButton.Look.Link ? 0 : -ring, button.Kind == DialogButton.Look.Link ? 0 : -ring));
+        if (!all.Contains(sentence.Bounds) || footer.Any(r => !all.Contains(r) || r.Top < sentence.Bottom)) return false;
+        for (int i = 0; i < footer.Count; i++) for (int j = i + 1; j < footer.Count; j++) if (footer[i].IntersectsWith(footer[j])) return false;
+        if (sentence.Height < DialogLabel.HeightOf(sentence.Text, sentence.Font, sentence.Width)) return false;
+        foreach (string line in DialogLabel.Lines(sentence.Text, sentence.Font, sentence.Width))
+            if (TextRenderer.MeasureText(line, sentence.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width > sentence.Width) return false;
+        foreach (DialogButton button in new[] { back, next, notNow, start })
+            if (VisibleWanted(button) && TextRenderer.MeasureText(button.Text, button.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width > button.Width - ring * 2 - S(8)) return false;
+        return true;
+    }
+    // Control.Visible reads false for every child of a window never shown, so the self-test asks the layout's own rule.
+    internal bool VisibleWanted(DialogButton button) {
+        TourStep step = steps[index]; bool last = index == steps.Count - 1;
+        if (button == skip) return !step.Question && !last;
+        if (button == back) return !step.Question && index > 0;
+        if (button == next) return !step.Question;
+        return step.Question;
+    }
+    internal void Press(DialogButton button) { button.Press(); }
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {
+        if (keyData == Keys.Tab || keyData == (Keys.Tab | Keys.Shift)) { if (!keyboardUsed) { keyboardUsed = true; Invalidate(true); } return base.ProcessCmdKey(ref msg, keyData); }
+        if (keyData == Keys.Escape) { Finish(false); return true; }
+        if (keyData == Keys.Right && !Current.Question) { keyboardUsed = true; next.Press(); return true; }
+        if (keyData == Keys.Left && index > 0 && !Current.Question) { keyboardUsed = true; back.Press(); return true; }
+        if (keyData == Keys.Enter) { DialogButton focused = ActiveControl as DialogButton; if (focused != null && focused.Visible) focused.Press(); else (Current.Question ? start : next).Press(); return true; }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        bool dark = !light;
+        g.Clear(Fluent.Back(dark));
+        g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.Half;
+        int dot = dots.Height, gap = S(6), x = dots.Left;
+        for (int i = 0; i < steps.Count; i++) {
+            int w = i == index ? S(16) : dot;
+            using (GraphicsPath pill = Fluent.Rounded(new RectangleF(x, dots.Top, w, dot), dot / 2f))
+            using (SolidBrush brush = new SolidBrush(i == index ? Fluent.Accent(dark) : Fluent.Dim(dark))) g.FillPath(brush, pill);
+            x += w + gap;
+        }
+    }
+    // A picture of the card without showing it (self-test and the off-screen picture helper).
+    internal Bitmap Snapshot() {
+        IntPtr own = Handle;
+        foreach (Control control in Controls) { IntPtr h = control.Handle; }
+        Bitmap picture = new Bitmap(ClientSize.Width, ClientSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        DrawToBitmap(picture, new Rectangle(Point.Empty, ClientSize));
+        return picture;
     }
 }
 // The installer's pictures, drawn by the same code as the icon so they always match it. Build.ps1 asks the fresh
@@ -3379,11 +3966,12 @@ public static class InstallerArt {
 }
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.2.0";
+    public const string Version = "1.3.0";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
     public static bool SelfTest;
+    public static bool KeepAdminAsked;   // started with --keep-admin (see Meter.AskForNetwork)
     // The one name Windows knows the app by: the single-copy lock, the startup entries, the settings folder and the
     // installer's record. A test build (Build.ps1 -TestId) gets another name, so it can be installed, updated and
     // removed beside the real app without touching it. The words people read stay "TaskbarNet".
@@ -3407,6 +3995,540 @@ static class Program {
     public static readonly bool TestQuiet = false;
     public static void TestLog(string line) { }
 #endif
+    // The self-test (--self-test <picture.png>): exit code 0 when every check passes, otherwise the number of the check.
+    static int SelfTestRun(string[] args) {
+        SelfTest = true;
+        // An error inside a running test must end the test with its own code (30), never open WinForms' error window,
+        // which would wait for an answer that no one gives. The error goes to <picture file>.error.txt.
+        string errorFile = args[1] + ".error.txt";
+        try { File.Delete(errorFile); } catch (Exception) { }
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e) {
+            try { File.WriteAllText(errorFile, e.Exception.ToString()); } catch (Exception) { }
+            Environment.Exit(30);
+        };
+        if (Sampler.Speed(0, 1000000, 1) != 1 || Sampler.Speed(200,100,1) != 0 || Sampler.Speed(0,100,0) != 0 || Sampler.Speed(0,2000000,2) != 1) return 2;
+        Application.EnableVisualStyles();
+        Rectangle testBar = new Rectangle(0,0,1000,48);
+        Rectangle[] testBlocks = {new Rectangle(300,0,200,48),new Rectangle(800,0,200,48)};
+        if (TaskbarSpace.Fit(testBar,7,34,46,350,testBlocks,null) != 251 || TaskbarSpace.Fit(testBar,7,34,46,950,testBlocks,600) != 751 || TaskbarSpace.Fit(testBar,7,34,46,0,new[]{testBar},null) != int.MinValue) return 5;
+        int shrink = 0, settled = Meter.Settle(50, 0, ref shrink);
+        for (int i = 0; i < 19; i++) settled = Meter.Settle(40, settled, ref shrink);
+        if (settled != 50 || Meter.Settle(40, settled, ref shrink) != 40) return 7;
+        if (ProcessUsage.PidOf("pid_1234_luid_0x00000000_0x0000E5C1_phys_0") != 1234 || ProcessUsage.PidOf("luid_0x0") != -1) return 7;
+        if (GpuAdapter.Format(0, 0xE5C1) != "luid_0x00000000_0x0000E5C1") return 7;
+        // Wording helpers: every hidden state has a reason short enough for the 63-character tooltip; popup titles split lead and detail.
+        foreach (string state in new[] { "No empty taskbar space", "Fullscreen app", "Waiting for taskbar layout", "Taskbar hidden", "Vertical taskbar unsupported", "Taskbar unavailable" })
+            if (Meter.HiddenReason(state).Length == 0 || ("TaskbarNet · " + Meter.HiddenReason(state)).Length > 63) return 14;
+        if (Meter.HiddenReason("Primary taskbar overlay") != "" || Meter.CardTitle("GPU", "93%", "RTX 5080", "") != "GPU · 93%\nRTX 5080" || Meter.CardTitle("CPU", "42%") != "CPU · 42%" || Meter.CardTitle("VRAM", "—", (string)null) != "VRAM · —") return 14;
+        // Code 22: starting a second copy. By hand (the first has run 15 s or more) it says where the meter is; while the
+        // first is still starting, or two startup entries fire together at sign-in, it stays silent. TickCount wraps after 24.9 days.
+        if (Meter.SayAlreadyRunning(false, 0, 100000) || Meter.SayAlreadyRunning(true, 1000, 1000 + Meter.QuietStartMs - 1) || !Meter.SayAlreadyRunning(true, 1000, 1000 + Meter.QuietStartMs) || !Meter.SayAlreadyRunning(true, int.MaxValue - 10, unchecked(int.MaxValue + 20000))) return 22;
+        DialogText running = Say.AlreadyRunning();
+        if (running.Heading != "TaskbarNet is already running" || running.Body.IndexOf("clock", StringComparison.Ordinal) < 0 || running.Body.IndexOf("^ arrow", StringComparison.Ordinal) < 0 || running.Buttons.Length != 1) return 22;
+        foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f })
+            using (AppDialog dialog = new AppDialog(running, lightTheme, scale)) if (!dialog.LayoutOk()) return 22;
+        // Code 25: the first-run tour. Its steps, when it shows (a fresh install only: never after an update, never with
+        // What's new), where its card and pointer go, and that every step fits in dark and light at each scaling.
+        List<TourStep> five = Tour.Steps(false, false), four = Tour.Steps(true, false), tucked = Tour.Steps(false, true);
+        if (five.Count != 5 || four.Count != 4 || !five[4].Question || four.Any(t => t.Question) || five.Take(4).Any(t => t.Question)) return 25;
+        if (!five.Select(t => t.Target).SequenceEqual(new[] { Tour.WholeMeter, 1, Tour.WholeMeter, Tour.TrayIcon, Tour.WholeMeter }) || tucked[3].Text.IndexOf("^ arrow", StringComparison.Ordinal) < 0 || five[3].Text.IndexOf("clock", StringComparison.Ordinal) < 0) return 25;
+        if (five.Concat(tucked).Any(t => t.Text.Length == 0 || t.Text.Length > 120 || !(t.Text.EndsWith(".", StringComparison.Ordinal) || t.Text.EndsWith("?", StringComparison.Ordinal)))) return 25;
+        foreach (bool existed in new[] { false, true }) foreach (bool seen in new[] { false, true }) foreach (bool news in new[] { false, true })
+            if (Tour.ShouldShow(existed, seen, news) != (!existed && !seen && !news)) return 25;
+        Rectangle wide = new Rectangle(0, 0, 2560, 1440);
+        foreach (float scale in new[] { 1f, 1.5f, 2f }) foreach (bool barAtTop in new[] { false, true }) {
+            int barHigh = (int)(48 * scale);
+            Rectangle bar = barAtTop ? new Rectangle(0, 0, 2560, barHigh) : new Rectangle(0, 1440 - barHigh, 2560, barHigh);
+            Size cardSize = new Size((int)(360 * scale), (int)(120 * scale));
+            foreach (int target in new[] { 0, 300, 1280, 2200, 2559 }) {
+                Point tip; bool above;
+                Rectangle placed = Tour.Place(cardSize, target, bar, wide, scale, out tip, out above);
+                int edge = (int)Math.Round(8 * scale), corner = (int)Math.Round(8 * scale) + TourNotch.Wide(scale) / 2;
+                if (above == barAtTop || placed.Size != cardSize || placed.Left < edge || placed.Right > 2560 - edge || placed.IntersectsWith(bar)) return 25;
+                if (above ? placed.Bottom + TourNotch.Tall(scale) != tip.Y || tip.Y >= bar.Top : placed.Top - TourNotch.Tall(scale) != tip.Y || tip.Y <= bar.Bottom) return 25;
+                if (tip.X < placed.Left + corner || tip.X > placed.Right - corner) return 25;
+                if ((target == 300 || target == 1280 || target == 2200) && tip.X != target) return 25;   // within reach: the tip is right over the target
+            }
+        }
+        foreach (bool darkCard in new[] { false, true }) foreach (bool down in new[] { false, true })
+            using (Bitmap pointer = TourNotch.Picture(darkCard, 1f, down)) {
+                int baseRow = down ? 0 : pointer.Height - 1, apexRow = down ? pointer.Height - 2 : 1, mid = pointer.Width / 2;
+                if ((pointer.GetPixel(mid, baseRow).ToArgb() & 0xFFFFFF) != (Fluent.Back(darkCard).ToArgb() & 0xFFFFFF) || pointer.GetPixel(mid, baseRow).A != 255) return 25;
+                if (pointer.GetPixel(mid, apexRow).A == 0 || pointer.GetPixel(0, apexRow).A != 0 || pointer.GetPixel(pointer.Width - 1, apexRow).A != 0) return 25;
+            }
+        foreach (List<TourStep> steps in new[] { five, four, tucked }) foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f })
+            using (TourCard trial = new TourCard(steps, lightTheme, scale)) {
+                for (int i = 0; i < steps.Count; i++) {
+                    trial.GoTo(i);
+                    if (trial.Index != i || !trial.LayoutOk() || trial.VisibleWanted(trial.skip) == (steps[i].Question || i == steps.Count - 1) || trial.VisibleWanted(trial.back) != (i > 0 && !steps[i].Question)) return 25;
+                    if (trial.VisibleWanted(trial.start) != steps[i].Question || trial.start.Text != Tour.StartButton || trial.notNow.Text != Tour.NotNow) return 25;
+                }
+                if (trial.TakesKeyboardWhenShown || trial.TopMost) return 18;
+                if (scale == 1f) {
+                    trial.GoTo(1);
+                    using (Bitmap picture = trial.Snapshot()) {
+                        Rectangle words = trial.sentence.Bounds;
+                        bool inked = false;
+                        for (int y = words.Top; y < words.Bottom && !inked; y++) for (int x = words.Left; x < words.Right && !inked; x++) inked = (picture.GetPixel(x, y).ToArgb() & 0xFFFFFF) == (Fluent.Ink(!lightTheme).ToArgb() & 0xFFFFFF);
+                        Rectangle main = trial.next.Bounds;
+                        if (!inked || (picture.GetPixel(main.Left + main.Width / 2, main.Top + DialogButton.Ring(scale) + 2).ToArgb() & 0xFFFFFF) != (Fluent.Accent(!lightTheme).ToArgb() & 0xFFFFFF)) return 25;
+                    }
+                }
+            }
+        // Code 26: seeing which apps use the network, in one step. The installed copy offers to keep it at every sign-in
+        // (ticked), a portable copy explains and offers the installer; the restarted copy only makes the sign-in task
+        // when asked, installed and really an administrator; "On" in the menu means as administrator only for such a copy.
+        Action nothing = delegate { };
+        DialogText installedAsk = Say.NetworkAccess(true, nothing), portableAsk = Say.NetworkAccess(false, nothing);
+        if (installedAsk.Buttons.Length != 2 || installedAsk.Buttons[0] != "Restart as administrator" || installedAsk.Buttons[1] != "Cancel" || installedAsk.Heading.Length > 48) return 26;
+        if (installedAsk.Rows.Count(r => r.Kind == DialogRow.Sort.Check) != 1 || !installedAsk.Rows.First(r => r.Kind == DialogRow.Sort.Check).Checked || installedAsk.Rows.First(r => r.Kind == DialogRow.Sort.Check).Text != Say.KeepAdmin) return 26;
+        if (portableAsk.Rows.Any(r => r.Kind == DialogRow.Sort.Check) || !portableAsk.Rows.Any(r => r.Kind == DialogRow.Sort.Link && r.Text == "Get the installer") || !portableAsk.Rows.Any(r => r.Kind == DialogRow.Sort.Text && r.Text.IndexOf("installed", StringComparison.Ordinal) >= 0)) return 26;
+        foreach (bool asked in new[] { false, true }) foreach (bool installed in new[] { false, true }) foreach (bool admin in new[] { false, true }) {
+            if (Meter.MakeTaskOnStart(asked, installed, admin) != (asked && installed && admin)) return 26;
+            if (Meter.StartupMode("on", installed, admin) != (installed && admin ? "admin" : "on") || Meter.StartupMode("off", installed, admin) != "off") return 26;
+        }
+        foreach (DialogText ask in new[] { installedAsk, portableAsk, Say.StartupNeedsAdmin() }) foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f })
+            using (AppDialog dialog = new AppDialog(ask, lightTheme, scale)) {
+                if (!dialog.LayoutOk() || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 1) return 26;
+                DialogCheck tick = dialog.rowControls.OfType<DialogCheck>().FirstOrDefault();
+                if ((tick != null) != (ask == installedAsk)) return 26;
+                if (tick == null || scale != 1f) continue;
+                DialogRow row = ask.Rows.First(r => r.Kind == DialogRow.Sort.Check);
+                Func<Color> boxMiddle = delegate { using (Bitmap picture = dialog.Snapshot()) return picture.GetPixel(tick.Left + DialogButton.Ring(scale) + 6, tick.Top + (tick.Height - 20) / 2 + 5); };   // inside the box, clear of the tick mark
+                Func<Color, Color, bool> same = (x, y) => (x.ToArgb() & 0xFFFFFF) == (y.ToArgb() & 0xFFFFFF);
+                if (!tick.Checked || !tick.TabStop || !same(boxMiddle(), Fluent.Accent(!lightTheme))) return 26;
+                tick.Toggle();
+                if (tick.Checked || row.Checked || !same(boxMiddle(), Fluent.Back(!lightTheme))) return 26;
+                tick.Toggle();
+                if (!row.Checked) return 26;
+            }
+        string[] adminLines = Say.AdminNote.Split('\n');
+        if (adminLines.Length != 2 || adminLines.Any(line => line.Length == 0 || line.Length > 48) || Meter.NetworkMenuText != "Show which apps use the network…") return 26;
+        using (HoverCard popup = new HoverCard()) {
+            popup.SetContent("Upload · 0.02 MB/s", new List<UsageRow>(), Say.AdminNote, "Wi-Fi · Today: 3.8 GB down, 410 MB up", 13f, false, 1f);
+            if (popup.Width > 320 || popup.Height < 5 * 26) return 26;   // two plain lines, no longer stretched to about 380 px
+        }
+        // Graphics memory on any brand: which adapter is the main one, shared or own memory, counter matching, names.
+        GpuAdapter.Info integrated = new GpuAdapter.Info { Name = "i", Vendor = 0x8086, Dedicated = 128UL << 20, Shared = 16UL << 30 };
+        GpuAdapter.Info card = new GpuAdapter.Info { Name = "c", Vendor = 0x1002, Dedicated = 8UL << 30, Shared = 16UL << 30 };
+        GpuAdapter.Info bare = new GpuAdapter.Info { Name = "b", Vendor = 0x8086, Dedicated = 0, Shared = 32UL << 30 };
+        if (!integrated.UsesShared || integrated.Total != (128UL << 20) + (16UL << 30) || card.UsesShared || card.Total != 8UL << 30 || !card.IsAmd || card.IsNvidia || integrated.IsAmd) return 11;
+        if (GpuAdapter.Pick(new[] { integrated, card, bare }) != card || GpuAdapter.Pick(new[] { integrated, bare }) != integrated || GpuAdapter.Pick(new[] { bare }) != bare || GpuAdapter.Pick(new GpuAdapter.Info[0]) != null) return 11;
+        if (GpuAdapter.CleanName("Intel(R) Arc(TM) A770 Graphics") != "Intel Arc A770 Graphics" || GpuAdapter.CleanName("AMD Radeon(TM) Graphics") != "Radeon Graphics" || GpuAdapter.CleanName("AMD Radeon RX 7900 XT") != "Radeon RX 7900 XT" || GpuAdapter.CleanName("NVIDIA GeForce RTX 5080 Laptop GPU") != "RTX 5080 Laptop GPU" || GpuAdapter.CleanName(null) != "") return 11;
+        var counters = new Dictionary<string, double> { { "luid_0x00000000_0x0000E5C1_phys_0", 5 }, { "LUID_0x00000000_0x0000e5c1_phys_1", 2 }, { "luid_0x00000000_0x0000AAAA_phys_0", 9 } };
+        bool matched;
+        if (HardwareUsage.SumFor(counters, "luid_0x00000000_0x0000E5C1", out matched) != 7 || !matched || HardwareUsage.SumFor(counters, "luid_0x00000000_0x0000BBBB", out matched) != 0 || matched) return 11;
+        if (Meter.VramFootnote(card, "34%") == "" || Meter.VramFootnote(card, "—") != "" || Meter.VramFootnote(integrated, "34%") != "" || Meter.VramFootnote(null, "34%") != "") return 11;
+        // Every real graphics card in this PC must give a reading through Windows, whatever its brand.
+        GpuAdapter.Info realMain = GpuAdapter.Main;
+        foreach (GpuAdapter.Info adapter in GpuAdapter.All) {
+            if (adapter.Total == 0) continue;
+            GpuAdapter.Use(adapter);
+            HardwareUsage reader = new HardwareUsage();
+            if (reader.ReadVramNow(true) == "—" || reader.VramTotal != adapter.Total || reader.VramUsed > reader.VramTotal || reader.VramShared != adapter.UsesShared) return 12;
+        }
+        GpuAdapter.Use(realMain);
+        // A stale card id (as after a graphics driver restart) must heal itself: five misses, then the cards are found again.
+        if (realMain != null && realMain.Total > 0) {
+            GpuAdapter.Use(new GpuAdapter.Info { Key = "luid_0x7FFFFFFF_0x7FFFFFFF", Name = "gone", Dedicated = 4UL << 30 });
+            HardwareUsage healer = new HardwareUsage();
+            for (int i = 0; i < 5; i++) if (healer.ReadVramNow(true) != "—") return 13;
+            if (GpuAdapter.Main == null || GpuAdapter.Main.Key != realMain.Key || healer.ReadVramNow(true) == "—") return 13;
+        }
+        var groups = new Dictionary<string, ProcessUsage.Group>();
+        ProcessUsage.Add(groups, "chrome", 10); ProcessUsage.Add(groups, "chrome", 5); ProcessUsage.Add(groups, "code", 3); ProcessUsage.Add(groups, "x", 20); ProcessUsage.Add(groups, "y", 1);
+        List<UsageRow> top = ProcessUsage.Top(groups, ProcessUsage.Percent1, 100, 0);
+        if (top.Count != 3 || top[0].Name != "x" || top[1].Name != "chrome ×2" || top[1].Value != "15.0%" || top[2].Name != "code") return 7;
+        using (Icon trayIcon = Meter.MakeTrayIcon(24, false)) if (trayIcon.Width != 24) return 9;
+        // The app icon (code 15): every size Windows asks for, segments on whole pixels and fat at the small sizes,
+        // the three colours present, a well-formed .ico, and that icon plus the author's name built into this very file.
+        foreach (int size in AppIcon.Sizes) {
+            AppIcon.Grid grid = AppIcon.Layout(size, true);
+            int across = grid.Count * grid.W + (grid.Count - 1) * grid.Gap;
+            if (grid.X < 1 || grid.X + across > size - 1 || grid.Y < 1 || grid.W < grid.H || (size <= 24 && (grid.Count > 4 || grid.W < 4))) return 15;
+            using (Bitmap picture = AppIcon.Draw(size)) {
+                if (picture.Width != size || picture.Height != size || picture.GetPixel(0, 0).A != 0 || picture.GetPixel(size / 2, 1).A != 255) return 15;
+                bool ice = false, coral = false, unlit = false;
+                for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) { int c = picture.GetPixel(x, y).ToArgb(); ice |= c == AppIcon.Ice.ToArgb(); coral |= c == AppIcon.Coral.ToArgb(); unlit |= c == AppIcon.Unlit.ToArgb(); }
+                if (!ice || !coral || !unlit) return 15;
+            }
+        }
+        if (!AppIcon.SizesIn(AppIcon.Ico()).SequenceEqual(AppIcon.Sizes)) return 15;
+        List<int> builtIn = AppIcon.SizesInFile(Application.ExecutablePath); builtIn.Sort();
+        if (!builtIn.SequenceEqual(AppIcon.Sizes)) return 15;
+        FileVersionInfo about = FileVersionInfo.GetVersionInfo(Application.ExecutablePath);
+        if (about.CompanyName != Program.Author || (about.LegalCopyright ?? "").IndexOf(Program.Author, StringComparison.Ordinal) < 0) return 15;
+        // The tray mark: one colour only, white or near-black with the taskbar, at each scaling.
+        foreach (int size in new[] { 16, 20, 24, 32 }) foreach (bool lightBar in new[] { false, true }) {
+            Color ink = lightBar ? Color.FromArgb(28, 28, 30) : Color.White;
+            using (Bitmap mark = AppIcon.DrawMark(size, ink)) {
+                int solid = 0;
+                for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) {
+                    Color c = mark.GetPixel(x, y);
+                    if (c.A < 128) continue;
+                    if (Math.Abs(c.R - ink.R) > 2 || Math.Abs(c.G - ink.G) > 2 || Math.Abs(c.B - ink.B) > 2) return 15;
+                    if (c.A == 255) solid++;
+                }
+                if (solid < size) return 15;
+            }
+            using (Icon trayIcon = Meter.MakeTrayIcon(size, lightBar)) if (trayIcon.Width != size) return 15;
+        }
+        // The app's own dialog (code 16): nothing cut off or overlapping in dark and light at each scaling, details open
+        // and close, Enter and Escape choose the right button, and the picture has the surface, accent and focus colours.
+        DialogText sample = new DialogText("Couldn't set TaskbarNet to start with Windows", "A long sentence that has to wrap on to a second line whatever the scaling, so the layout is tested with it.", "ERROR: Access is denied.\r\nA second line of raw text.");
+        sample.Note = "A quieter note."; sample.Buttons = new[] { "Restart as administrator", "Cancel" };
+        foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f }) {
+            using (AppDialog dialog = new AppDialog(sample, lightTheme, scale)) {
+                if (!dialog.LayoutOk()) return 16;
+                int closed = dialog.Height;
+                if (!dialog.HandleKey(Keys.Enter, dialog.link) || !dialog.detailsOpen || dialog.Result != -1 || dialog.Height <= closed || !dialog.LayoutOk()) return 16;
+                dialog.buttons[1].PictureFocus = true;
+                Rectangle well = dialog.panel;
+                using (Bitmap picture = dialog.Snapshot()) {
+                    DialogButton main = dialog.buttons[0], other = dialog.buttons[1];
+                    Func<int, int, Color, bool> shows = (x, y, colour) => (picture.GetPixel(x, y).ToArgb() & 0xFFFFFF) == (colour.ToArgb() & 0xFFFFFF);
+                    if (!shows(2, 2, Fluent.Back(!lightTheme)) || !shows(main.Left + main.Width / 2, main.Top + DialogButton.Ring(scale) + 2, Fluent.Accent(!lightTheme))) return 16;
+                    if (!shows(other.Left + other.Width / 2, other.Top, Fluent.Ink(!lightTheme)) || !shows(well.Left + well.Width / 2, well.Top + 2, Fluent.Well(!lightTheme))) return 16;
+                }
+                // Code 18: a dialog made only for a test or a picture must never come to the front (it would take the keyboard from whoever is working).
+                if (Native.GetForegroundWindow() == dialog.Handle || dialog.TopMost) return 18;
+                dialog.ToggleDetails();
+                if (dialog.Height != closed || dialog.detailsOpen) return 16;
+                DialogButton tried = dialog.buttons[0];
+                if (!tried.WouldPress(MouseButtons.Left, new Point(tried.Width / 2, tried.Height / 2)) || tried.WouldPress(MouseButtons.Right, new Point(tried.Width / 2, tried.Height / 2)) || tried.WouldPress(MouseButtons.Left, new Point(-5, -5))) return 16;
+                if (!dialog.HandleKey(Keys.Enter, null) || dialog.Result != 0 || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 1) return 16;
+                dialog.Result = -1;
+                if (!dialog.HandleKey(Keys.Enter, dialog.buttons[1]) || dialog.Result != 1 || dialog.HandleKey(Keys.Tab, null) || !dialog.keyboardUsed) return 16;
+            }
+        }
+        // Every real message: a short heading without a full stop, a body, a layout that fits, and no window in a test run.
+        foreach (DialogText said in new[] { Say.SaveFailed("x"), Say.AdminFirst(), Say.AlreadyRunning(), Say.StartupFailed(false, "x"), Say.StartupFailed(true, "x"), Say.StartupLocked("x"), Say.WhatsNew("1.2.0", new List<string> { "Easier to read: every label now sits right next to its own number, with clear gaps between the groups.", "Plainer menu: simpler words." }), Say.WhatsNew("1.1.1", new List<string>()) }) {
+            if (said.Heading.Length == 0 || said.Heading.Length > 48 || said.Heading.EndsWith(".", StringComparison.Ordinal) || said.Body.Length == 0 || said.Buttons.Length != 1) return 16;
+            using (AppDialog dialog = new AppDialog(said, false, 1f)) {
+                if (!dialog.LayoutOk()) return 16;
+                dialog.ToggleDetails();
+                Rectangle opened = dialog.panel;
+                if ((said.Details.Length > 0) != (opened.Height > 0) || !dialog.LayoutOk() || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 0) return 16;
+            }
+            if (AppDialog.Show(said, false) != 0) return 16;
+        }
+        // Where the app runs from decides what it may do (code 20). Only the copy the installer put inside a folder that
+        // Windows protects counts as installed: look-alike folders, a record that points somewhere else, a protected
+        // place with no record and paths with tricks in them do not. Only that copy may be set to start as
+        // administrator; a portable copy is told why, and nothing about its folder changes.
+        string programFiles = @"C:\Program Files", home = @"C:\Program Files\TaskbarNet";
+        string[] safe = { programFiles, @"C:\Program Files (x86)" };
+        if (!Install.Within(home, programFiles) || !Install.Within(@"c:\program files\TaskbarNet\", programFiles + "\\") || !Install.Within("C:/Program Files/TaskbarNet/update", programFiles)) return 20;
+        if (Install.Within(programFiles, programFiles) || Install.Within(@"C:\Program Files Extra\TaskbarNet", programFiles) || Install.Within(@"C:\Program Files\..\Users\Sam\Downloads", programFiles) || Install.Within(@"C:\Users\Sam\Desktop", programFiles)) return 20;
+        if (Install.Within(home, @"C:\") || Install.Within(home, "") || Install.Within("", programFiles) || Install.Within(null, programFiles) || Install.Within(@"\\server\Program Files\TaskbarNet", programFiles) || Install.Within(@"Program Files\TaskbarNet", programFiles)) return 20;
+        if (!Install.IsInstalled(home, home, safe) || !Install.IsInstalled(home + "\\", @"c:\PROGRAM FILES\taskbarnet", safe)) return 20;
+        foreach (string elsewhere in new[] { @"C:\Users\Sam\Downloads", @"C:\Users\Sam\Desktop\TaskbarNet", @"D:\Portable\TaskbarNet", @"C:\Program Files Extra\TaskbarNet", @"C:\Program Files\..\Users\Sam\Downloads" })
+            if (Install.IsInstalled(elsewhere, elsewhere, safe) || Install.IsInstalled(elsewhere, home, safe) || Install.IsInstalled(home, elsewhere, safe)) return 20;
+        if (Install.IsInstalled(home, "", safe) || Install.IsInstalled(home, null, safe) || Install.IsInstalled(home, home, new string[0]) || Install.IsInstalled(home, home, null) || Install.IsInstalled(programFiles, programFiles, safe)) return 20;
+        // This very copy: outside Program Files it never counts as installed, whatever any record says.
+        if (Install.Installed && (Install.Folder.Length == 0 || !Install.ProtectedRoots().Any(root => Install.Within(Install.Folder, root)))) return 20;
+        // Where settings are saved: a copy running as administrator never saves into the user's own folders
+        // (which other programs control), and a portable copy keeps them beside itself when it can.
+        string roamingFile = @"C:\Users\Sam\AppData\Roaming\TaskbarNet\settings.xml";
+        if (Meter.SettingsFile(true, true, home, roamingFile, false) != home + @"\settings.xml" || Meter.SettingsFile(true, false, home, roamingFile, true) != roamingFile) return 20;
+        if (Meter.SettingsFile(false, false, @"D:\Portable\TaskbarNet", roamingFile, true) != @"D:\Portable\TaskbarNet\settings.xml" || Meter.SettingsFile(false, true, @"D:\Portable\TaskbarNet", roamingFile, true) != @"D:\Portable\TaskbarNet\settings.xml" || Meter.SettingsFile(false, false, @"D:\Portable\TaskbarNet", roamingFile, false) != roamingFile) return 20;
+        if (Meter.AdminStartFor(false, true) != Meter.AdminStart.NeedsInstall || Meter.AdminStartFor(false, false) != Meter.AdminStart.NeedsInstall || Meter.AdminStartFor(true, false) != Meter.AdminStart.NeedsAdmin || Meter.AdminStartFor(true, true) != Meter.AdminStart.Create) return 20;
+        // What a portable copy says instead: a short heading, the installer first, the way out last, and it fits.
+        DialogText needsInstall = Say.AdminNeedsInstall();
+        if (needsInstall.Heading.Length == 0 || needsInstall.Heading.Length > 48 || needsInstall.Heading.EndsWith(".", StringComparison.Ordinal) || needsInstall.Body.IndexOf("installed", StringComparison.Ordinal) < 0 || needsInstall.Buttons.Length != 2 || needsInstall.Buttons[1] != "Cancel") return 20;
+        foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f })
+            using (AppDialog dialog = new AppDialog(needsInstall, lightTheme, scale)) if (!dialog.LayoutOk() || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 1) return 20;
+        if (AppDialog.Show(needsInstall, false) != 1) return 20;   // in a test nothing is shown and nothing is opened
+        // A startup entry left by a copy somewhere else is recognised (the installed copy takes it over), and nothing else is.
+        string installedExe = home + @"\TaskbarNet.exe";
+        if (Install.TaskCommand("<Task><Actions Context=\"Author\"><Exec><Command>C:\\Portable Apps\\TaskbarNet\\TaskbarNet.exe</Command><WorkingDirectory>x</WorkingDirectory></Exec></Actions></Task>") != @"C:\Portable Apps\TaskbarNet\TaskbarNet.exe") return 20;
+        if (Install.TaskCommand("<Command>\"C:\\A &amp; B\\TaskbarNet.exe\"</Command>") != @"C:\A & B\TaskbarNet.exe" || Install.TaskCommand("ERROR: The system cannot find the file specified.") != "" || Install.TaskCommand(null) != "") return 20;
+        if (!Install.ShouldAdopt(@"C:\Portable Apps\TaskbarNet\TaskbarNet.exe", installedExe) || !Install.ShouldAdopt("\"D:\\Old\\taskbarnet.exe\"", installedExe)) return 20;
+        if (Install.ShouldAdopt(installedExe, installedExe) || Install.ShouldAdopt(installedExe.ToUpperInvariant(), installedExe) || Install.ShouldAdopt("", installedExe) || Install.ShouldAdopt(null, installedExe) || Install.ShouldAdopt(@"C:\Windows\System32\cmd.exe", installedExe)) return 20;
+        Updates.SelfUpdating = false;   // the checks of code 19 are those of a portable copy; code 21 covers the installed one
+        // Updates, What's new and About (code 19): version numbers compare as numbers, GitHub's answer is read without
+        // tripping over nested parts, CHANGELOG.md is inside this file, a check ends in the right state without going
+        // online, and About fits and says the right thing in every state.
+        if (!Updates.Newer("1.10.0", "1.9.9") || !Updates.Newer("v2.0", "1.9.9") || Updates.Newer("1.2.0", "1.2.0") || Updates.Newer("1.2", "1.2.0") || Updates.Newer("soon", "1.0.0") || Updates.Newer("1.1.9", "1.2.0")) return 19;
+        string answer = "{ \"url\": \"x\", \"author\": { \"login\": \"someone\", \"tag_name\": \"v0.0.1\", \"list\": [1, {\"body\": \"no\"}] }, \"prerelease\": false, \"tag_name\": \"v9.9.9\", \"assets\": [], \"body\": \"## What's new\\r\\n- Faster: opens \\\"at once\\\".\\n- **Tidier:** less clutter.\\n\\nThanks \\u00e9\" }";
+        Dictionary<string, string> release = Json.Strings(answer);
+        if (release["tag_name"] != "v9.9.9" || !release["body"].Contains("opens \"at once\".") || !release["body"].EndsWith("Thanks \u00e9", StringComparison.Ordinal) || release.ContainsKey("author") || release.ContainsKey("login")) return 19;
+        if (Changelog.Bullets(release["body"]).Count != 2 || Changelog.Bullets(release["body"])[1] != "Tidier: less clutter.") return 19;
+        if (Changelog.Text.Length == 0 || Changelog.Items(Changelog.Text, "1.1.0").Count != 5 || Changelog.Items(Changelog.Text, Program.Version).Count == 0 || Changelog.Items("## 1.0\n- a\n## 1.0.1 (today)\n- b\n- c\n", "1.0").Count != 1) return 19;
+        if (Meter.ShouldAnnounce("", false) || Meter.ShouldAnnounce(Program.Version, true) || !Meter.ShouldAnnounce("", true) || !Meter.ShouldAnnounce("1.0.0", true)) return 19;
+        int raised = 0, pressed = 0;
+        Action counted = delegate { Interlocked.Increment(ref raised); }, tap = delegate { pressed++; };
+        Updates.Changed += counted;
+        foreach (string fake in new[] { answer, "{ \"tag_name\": \"v" + Program.Version + "\", \"body\": \"\" }", "not json" }) {
+            string served = fake;
+            Updates.Fetch = delegate { return served; };
+            Updates.Check();
+            Stopwatch patience = Stopwatch.StartNew();
+            while (Updates.Now == Updates.Phase.Checking && patience.ElapsedMilliseconds < 3000) Thread.Sleep(5);
+            Updates.Phase wanted = fake == answer ? Updates.Phase.Available : fake == "not json" ? Updates.Phase.Failed : Updates.Phase.Current;
+            if (Updates.Now != wanted || (wanted == Updates.Phase.Available && Updates.Latest != "9.9.9")) return 19;
+            List<DialogRow> shown = Say.AboutRows(tap, tap, tap, tap, tap, tap, tap);
+            if (shown[0].Kind != DialogRow.Sort.Text || shown[0].Text != Updates.StatusText() || shown[0].Text.Length == 0) return 19;
+            if (shown.Any(r => r.Kind == DialogRow.Sort.MainButton) != (wanted == Updates.Phase.Available) || shown.Count(r => r.Kind == DialogRow.Sort.Link) != 4 || shown[1].Busy) return 19;
+            foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f }) {
+                using (AppDialog box = new AppDialog(Say.About(true, shown), lightTheme, scale)) {
+                    if (!box.LayoutOk() || box.rowControls.Count != shown.Count) return 19;
+                    // A row's button does its job and leaves the dialog open; the Close button below is quiet but still answers Enter.
+                    int before = pressed;
+                    ((DialogButton)box.rowControls[1]).Press();
+                    if (pressed != before + 1 || box.Result != -1 || box.buttons[0].Kind != DialogButton.Look.Plain) return 19;
+                    // While a check runs the button cannot be pressed, and swapping the rows keeps everything in place.
+                    Updates.Phase real = Updates.Now; Updates.Now = Updates.Phase.Checking;
+                    box.SetRows(Say.AboutRows(tap, tap, tap, tap, tap, tap, tap));
+                    Updates.Now = real;
+                    if (!box.LayoutOk() || box.rowControls[1].Enabled || box.rowControls[0].Text != "Checking for updates…") return 19;
+                    if (scale == 1f) using (Bitmap picture = box.Snapshot()) {
+                        if ((picture.GetPixel(48, 26).ToArgb() & 0xFFFFFF) == (Fluent.Back(!lightTheme).ToArgb() & 0xFFFFFF)) return 19;   // the large icon is drawn
+                        if (Native.GetForegroundWindow() == box.Handle) return 18;
+                    }
+                    if (!box.HandleKey(Keys.Enter, null) || box.Result != 0) return 19;
+                }
+            }
+        }
+        Stopwatch settle = Stopwatch.StartNew();
+        while (raised < 6 && settle.ElapsedMilliseconds < 1000) Thread.Sleep(5);
+        Updates.Changed -= counted;
+        if (raised != 6) return 19;
+        Updates.Now = Updates.Phase.Never;
+        // Downloading an update and "Restart to update" (code 21), with a made-up answer and download, never online and
+        // never starting an installer. A portable copy only points to the download page. The installed copy fetches
+        // the new version by itself, shows the percentage, checks that the file is TaskbarNet's installer for exactly
+        // that version, keeps it from being swapped, and only then offers "Restart to update". A download that fails
+        // or brings the wrong file says so and offers "Try again".
+        string updateFolder = Path.Combine(Path.GetTempPath(), "TaskbarNet-selftest-" + Process.GetCurrentProcess().Id);
+        string newer = "{ \"tag_name\": \"v" + Program.Version + "\", \"body\": \"- Faster: opens at once.\" }", askedFor = "";
+        int downloads = 0;
+        ManualResetEvent midway = new ManualResetEvent(false), carryOn = new ManualResetEvent(false);
+        Func<bool> finished = delegate {
+            Stopwatch limit = Stopwatch.StartNew();
+            while ((Updates.Now == Updates.Phase.Checking || Updates.Now == Updates.Phase.Downloading) && limit.ElapsedMilliseconds < 5000) Thread.Sleep(5);
+            return Updates.Now != Updates.Phase.Checking && Updates.Now != Updates.Phase.Downloading;
+        };
+        try {
+            Updates.Reset();
+            Updates.Running = "0.0.1"; Updates.SetupFolder = delegate { return updateFolder; }; Updates.Fetch = delegate { return newer; };
+            byte[] standIn = File.ReadAllBytes(Application.ExecutablePath);   // a real Windows program named TaskbarNet with this version stands in for the installer
+            Updates.Download = delegate(string address, Stream to, Action<int> progress) {
+                downloads++; askedFor = address;
+                progress(0); progress(42);
+                midway.Set(); carryOn.WaitOne(30000);
+                to.Write(standIn, 0, standIn.Length);
+                progress(100);
+            };
+            // A portable copy: told about the version, sent to the download page, nothing fetched, nothing to restart into.
+            Updates.SelfUpdating = false; carryOn.Set();
+            Updates.Check();
+            List<DialogRow> offer = finished() ? Say.AboutRows(tap, tap, tap, tap, tap, tap, tap) : null;
+            if (offer == null || Updates.Now != Updates.Phase.Available || downloads != 0 || offer[1].Text != "Get the update" || offer[1].Kind != DialogRow.Sort.MainButton || Updates.RunSetup()) return 21;
+            if (Say.About(false, offer).Note.IndexOf("doesn't update itself", StringComparison.Ordinal) < 0 || Updates.MenuLine().IndexOf("is available", StringComparison.Ordinal) < 0) return 21;
+            // The installed copy, halfway through the download: the percentage shows, and the button is there but cannot be pressed yet.
+            Updates.Reset(); Updates.SelfUpdating = true; carryOn.Reset(); midway.Reset();
+            Updates.Check();
+            if (!midway.WaitOne(5000) || Updates.Now != Updates.Phase.Downloading || Updates.Percent != 42 || Updates.StatusText() != "Downloading version " + Program.Version + "… 42%") return 21;
+            offer = Say.AboutRows(tap, tap, tap, tap, tap, tap, tap);
+            if (offer[1].Text != "Restart to update" || !offer[1].Busy || offer[1].Kind != DialogRow.Sort.MainButton || offer[2].Kind != DialogRow.Sort.Link || offer.Count != 6 || Updates.RunSetup()) return 21;
+            if (Say.About(false, offer).Note.IndexOf("doesn't update itself", StringComparison.Ordinal) >= 0) return 21;
+            List<AppDialog> open = new List<AppDialog>();
+            try {
+                foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f }) {
+                    AppDialog box = new AppDialog(Say.About(true, offer), lightTheme, scale); open.Add(box);
+                    if (!box.LayoutOk() || box.rowControls[1].Enabled || box.rowControls[0].Text.IndexOf("42%", StringComparison.Ordinal) < 0) return 21;
+                }
+                // The download completes: the same About windows change in place to "ready" and the button wakes up.
+                carryOn.Set();
+                if (!finished() || Updates.Now != Updates.Phase.Ready || Updates.Percent != 100 || downloads != 1 || Updates.StatusText() != "Version " + Program.Version + " is ready to install.") return 21;
+                offer = Say.AboutRows(tap, tap, tap, tap, tap, tap, tap);
+                if (offer[1].Text != "Restart to update" || offer[1].Busy || offer[1].Kind != DialogRow.Sort.MainButton || offer[2].Text != "See what's new in " + Program.Version) return 21;
+                foreach (AppDialog box in open) {
+                    Control button = box.rowControls[1];
+                    box.SetRows(offer);
+                    int before = pressed;
+                    if (box.rowControls[1] != button || !button.Enabled || !box.LayoutOk() || box.rowControls[0].Text != Updates.StatusText()) return 21;
+                    ((DialogButton)button).Press();
+                    if (pressed != before + 1 || box.Result != -1) return 21;
+                }
+            } finally { foreach (AppDialog box in open) box.Dispose(); }
+            if (Updates.MenuLine().IndexOf("restart to update", StringComparison.Ordinal) < 0) return 21;
+            // It was asked for at the release's own address, it is the checked file, and while it waits nobody can swap or change it.
+            if (askedFor != "https://github.com/" + Program.Repo + "/releases/download/v" + Program.Version + "/TaskbarNet-Setup.exe") return 21;
+            if (Path.GetFileName(Updates.SetupPath) != "TaskbarNet-Setup-" + Program.Version + ".exe" || !File.Exists(Path.Combine(updateFolder, Path.GetFileName(Updates.SetupPath))) || !File.ReadAllBytes(Updates.SetupPath).SequenceEqual(standIn) || !Updates.IsSetup(Updates.SetupPath, Program.Version)) return 21;
+            bool swapped = true;
+            try { File.Delete(Updates.SetupPath); } catch (IOException) { swapped = false; } catch (UnauthorizedAccessException) { swapped = false; }
+            if (!swapped) { swapped = true; try { File.WriteAllText(Updates.SetupPath, "something else"); } catch (IOException) { swapped = false; } catch (UnauthorizedAccessException) { swapped = false; } }
+            if (swapped) return 21;
+            // Checking again, or a check that cannot reach GitHub, keeps the waiting update and does not fetch it twice.
+            Updates.Check();
+            if (!finished() || Updates.Now != Updates.Phase.Ready || downloads != 1) return 21;
+            Updates.Fetch = delegate { throw new System.Net.WebException("offline"); };
+            Updates.Check();
+            if (!finished() || Updates.Now != Updates.Phase.Ready || downloads != 1) return 21;
+            // A download that breaks off: said plainly, with "Try again", and no half file is left to run.
+            Updates.Reset(); Updates.Fetch = delegate { return newer; };
+            Updates.Download = delegate(string address, Stream to, Action<int> progress) { to.Write(standIn, 0, 5000); progress(30); throw new IOException("The connection was lost."); };
+            Updates.Check();
+            offer = finished() ? Say.AboutRows(tap, tap, tap, tap, tap, tap, tap) : null;
+            if (offer == null || Updates.Now != Updates.Phase.Available || !Updates.DownloadFailed || Updates.StatusText().IndexOf("didn't finish", StringComparison.Ordinal) < 0 || offer[1].Text != "Try again" || offer[1].Kind != DialogRow.Sort.MainButton || Updates.RunSetup() || Updates.SetupPath.Length != 0 || Directory.GetFiles(updateFolder).Length != 0) return 21;
+            using (AppDialog box = new AppDialog(Say.About(true, offer), false, 2f)) if (!box.LayoutOk()) return 21;
+            // The wrong file (a web page, or TaskbarNet in another version) is refused and removed.
+            Updates.Download = delegate(string address, Stream to, Action<int> progress) { byte[] page = System.Text.Encoding.ASCII.GetBytes("<html>" + new string('x', 40000) + "</html>"); to.Write(page, 0, page.Length); progress(100); };
+            Updates.Check();
+            if (!finished() || Updates.Now != Updates.Phase.Available || !Updates.DownloadFailed || Directory.GetFiles(updateFolder).Length != 0) return 21;
+            // What runs must be what was sent. Another program that changes the file at the one moment it can, or
+            // that keeps it open for writing, gets the download refused and removed.
+            Updates.Download = delegate(string address, Stream to, Action<int> progress) { to.Write(standIn, 0, standIn.Length); progress(100); };
+            Updates.Between = delegate(string file) { using (FileStream meddler = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) { meddler.Seek(-1, SeekOrigin.End); meddler.WriteByte((byte)(standIn[standIn.Length - 1] ^ 1)); } };
+            Updates.Check();
+            if (!finished() || Updates.Now != Updates.Phase.Available || !Updates.DownloadFailed || Directory.GetFiles(updateFolder).Length != 0) return 21;
+            FileStream lurker = null;
+            Updates.Between = delegate(string file) { lurker = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete); };
+            Updates.Check();
+            bool refused = finished() && Updates.Now == Updates.Phase.Available && Updates.DownloadFailed;
+            if (lurker != null) lurker.Dispose();
+            Updates.Between = null;
+            if (!refused) return 21;
+            // And with nobody meddling, the same download is accepted.
+            Updates.Check();
+            if (!finished() || Updates.Now != Updates.Phase.Ready) return 21;
+            if (!Updates.IsSetup(Application.ExecutablePath, Program.Version) || Updates.IsSetup(Application.ExecutablePath, "9.9.9") || Updates.IsSetup(Application.ExecutablePath, "soon") || Updates.IsSetup(Path.Combine(updateFolder, "missing.exe"), Program.Version)) return 21;
+            // Only GitHub's own servers, and only encrypted.
+            if (!Updates.Trusted(new Uri("https://github.com/x/y/releases/download/v1/TaskbarNet-Setup.exe")) || !Updates.Trusted(new Uri("https://release-assets.githubusercontent.com/a")) || !Updates.Trusted(new Uri("https://api.github.com/repos/x/y"))) return 21;
+            if (Updates.Trusted(new Uri("http://github.com/x")) || Updates.Trusted(new Uri("https://github.com.example.net/x")) || Updates.Trusted(new Uri("https://notgithub.com/x")) || Updates.Trusted(new Uri("https://example.net/github.com/x")) || Updates.Trusted(null)) return 21;
+        } finally {
+            carryOn.Set(); finished();   // let a download that is still under way end before its folder is removed
+            Updates.Between = null;
+            Updates.Reset(); Updates.Running = Program.Version; Updates.SelfUpdating = false;
+            try { if (Directory.Exists(updateFolder)) Directory.Delete(updateFolder, true); } catch (Exception) { }
+        }
+        // The dialog really running (code 17), quietly: a key press sent to it travels through the real message loop,
+        // Enter answers with the main button, Escape with the last one, and the dialog closes by itself.
+        AppDialog.Quiet = true;
+        foreach (Keys key in new[] { Keys.Enter, Keys.Escape }) {
+            using (AppDialog live = new AppDialog(sample, false, 1f))
+            using (System.Windows.Forms.Timer guard = new System.Windows.Forms.Timer()) {
+                Keys press = key;
+                bool late = false, inFront = false;
+                live.Activated += delegate { inFront = true; };
+                int tries = 0;
+                live.Shown += delegate { inFront |= Native.GetForegroundWindow() == live.Handle; Native.PostMessage(live.buttons[0].Handle, 0x0100, new IntPtr((int)press), IntPtr.Zero); };
+                // A key only counts without Shift, Ctrl or Alt held, and whoever is at the PC may be typing right now:
+                // send it again every 100 ms, and give up after 3 s so a test run can never hang.
+                guard.Interval = 100;
+                guard.Tick += delegate {
+                    if (++tries >= 30) { guard.Stop(); late = true; live.Close(); }
+                    else if (live.Visible) Native.PostMessage(live.buttons[0].Handle, 0x0100, new IntPtr((int)press), IntPtr.Zero);
+                };
+                guard.Start(); live.ShowDialog(); guard.Stop();
+                if (late || live.Result != (key == Keys.Enter ? 0 : 1) || live.Visible) return 17;
+                if (inFront) return 18;
+            }
+        }
+        AppDialog.Quiet = false;
+        using (Meter m = new Meter(null)) { m.Show(); Stopwatch wait = Stopwatch.StartNew();
+            // Code 18 again: the test meter stays on top of the taskbar but never comes to the front or takes the keyboard.
+            while(wait.ElapsedMilliseconds < 900) { Application.DoEvents(); Thread.Sleep(10); if (Native.GetForegroundWindow() == m.Handle) return 18; }
+            if ((Native.GetWindowLong(m.Handle, -20) & 0x8) == 0 || m.TopMost) return 18;
+            foreach(int offset in new[]{-10000,-1150,-1050,-950,0,10000}) if(!m.VerifyLayout(offset)) return 6;
+            // Each visible value must be hit by the pointer at its own centre.
+            for (int cell = 0; cell < 6; cell++) {
+                if (!m.CellVisible(cell)) continue;
+                Point centre = new Point(m.Left + m.CellCenterX(cell), m.Top + (cell % 2 == 0 ? m.Height / 4 : m.Height * 3 / 4));
+                if (m.HitCell(centre) != cell) return 8;
+            }
+            if (!m.SurfaceMatches()) return 10;
+            // Code 22: a second copy finds this one and when it started (to stay silent at sign-in, speak when started by hand).
+            int since;
+            IntPtr ownStart = Native.GetProp(m.Handle, Native.StartedProperty);
+            if (!Meter.RunningSince(out since) || ownStart == IntPtr.Zero || unchecked(Environment.TickCount - ownStart.ToInt32()) > 60000) return 22;
+            // Code 24: the hover highlight sits behind the pair under the pointer, and only there, in both taskbar colours.
+            foreach (bool darkText in new[] { false, true }) {
+                m.TextColour(darkText);
+                for (int cell = 0; cell < 6; cell++) {
+                    if (!m.CellVisible(cell)) continue;
+                    Rectangle spot = m.HighlightBounds(cell);
+                    Point centre = new Point(m.CellCenterX(cell), cell % 2 == 0 ? m.Height / 4 : m.Height * 3 / 4);
+                    int other = cell % 2 == 0 ? cell + 1 : cell - 1;   // the pair above or below it
+                    Rectangle otherSpot = m.HighlightBounds(other);
+                    Point inSpot = new Point(spot.Left + 1, spot.Top + spot.Height / 2), inOther = new Point(otherSpot.Left + 1, otherSpot.Top + otherSpot.Height / 2);
+                    if (!spot.Contains(centre) || spot.IntersectsWith(otherSpot)) return 24;
+                    m.PointAt(-1);
+                    using (Bitmap plain = m.RenderBitmap()) {
+                        m.PointAt(cell);
+                        using (Bitmap lit = m.RenderBitmap()) {
+                            int glow = lit.GetPixel(inSpot.X, inSpot.Y).A, low = darkText ? 8 : 12, high = darkText ? 14 : 20;
+                            if (plain.GetPixel(inSpot.X, inSpot.Y).A != 1 || glow < low || glow > high || lit.GetPixel(inOther.X, inOther.Y).A != 1) return 24;
+                            Color shade = lit.GetPixel(inSpot.X, inSpot.Y);
+                            if (darkText ? shade.R > 40 : shade.R < 200) return 24;   // black on a light taskbar, white on a dark one
+                        }
+                    }
+                }
+                m.PointAt(-1);
+            }
+            m.TextColour(false);
+            // Code 23: the menu at Windows 11's size (14 px text, 32 px rows) at each scaling, and the keyboard while it is open.
+            foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f }) if (!m.MenuFits(scale)) return 23;
+            foreach (ToolStripDropDownCloseReason reason in Enum.GetValues(typeof(ToolStripDropDownCloseReason)))
+                if (Meter.HandBack(reason, true, true) != (reason != ToolStripDropDownCloseReason.AppFocusChange) || Meter.HandBack(reason, false, true) || Meter.HandBack(reason, true, false)) return 23;
+            List<IntPtr> handed = new List<IntPtr>();
+            Func<IntPtr, bool> realForeground = Meter.Foreground;
+            Meter.Foreground = delegate(IntPtr window) { handed.Add(window); return true; };   // recorded, never done: a test never takes the keyboard
+            // Opened from the meter, the menu asks for the keyboard with its own window; opened from the tray icon it does
+            // not (Windows gives it the keyboard there). The menu is not really opened here: a test opening it made
+            // WinForms watch the thread in ways that outlived the test, and the real keyboard is on Ali's checklist.
+            try {
+                m.TakeKeyboard(m);
+                if (handed.Count != 1 || handed[0] != m.RightClickMenu.Handle) return 23;
+                m.TakeKeyboard(null);
+                if (handed.Count != 1) return 23;
+            } finally { Meter.Foreground = realForeground; }
+            // Code 26 again: the menu offers the one-step item (to a copy without administrator rights) and Start with Windows has only Off and On.
+            m.MenuFits(1f);
+            if (m.MenuHas("Restart as administrator…") || m.MenuHas(Meter.NetworkMenuText) == Meter.IsAdmin() || !m.StartupChoices().SequenceEqual(new[] { "Off", "On" })) return 26;
+            // Code 25 again: the tour really running, see-through and off-screen. It marks itself seen, follows its steps
+            // with the highlight and the pointer, answers Next, Back, the arrow keys and Escape, and can be skipped.
+            TourCard.Quiet = true;
+            try {
+                Action<int> pump = delegate(int times) { for (int i = 0; i < times; i++) { Application.DoEvents(); Thread.Sleep(10); } };
+                m.StartTour(); pump(5);
+                TourCard open = m.OpenTour;
+                if (open == null || !m.TourSeen || open.Index != 0 || m.TourCell != -1 || !open.Visible) return 25;
+                if (Native.GetForegroundWindow() == open.Handle || open.TakesKeyboardWhenShown) return 18;
+                open.Press(open.next); pump(3);
+                Point downloadAt = new Point(m.Left + m.CellCenterX(1), 0);
+                if (open.Index != 1 || m.TourCell != (m.CellVisible(1) ? 1 : -1) || (m.CellVisible(1) && Math.Abs(open.NotchTip.X - downloadAt.X) > 1)) return 25;
+                if (m.CellVisible(1)) {
+                    Rectangle spot = m.HighlightBounds(1);
+                    using (Bitmap lit = m.RenderBitmap()) if (lit.GetPixel(spot.Left + 1, spot.Top + spot.Height / 2).A < 8) return 25;
+                }
+                open.Press(open.back); pump(3);
+                if (open.Index != 0) return 25;
+                Stopwatch keys = Stopwatch.StartNew();
+                while (open.Index == 0 && keys.ElapsedMilliseconds < 3000) { Native.PostMessage(open.Handle, 0x0100, new IntPtr((int)Keys.Right), IntPtr.Zero); pump(10); }
+                if (open.Index != 1) return 25;
+                while (!open.IsDisposed && keys.ElapsedMilliseconds < 6000) { Native.PostMessage(open.Handle, 0x0100, new IntPtr((int)Keys.Escape), IntPtr.Zero); pump(10); }
+                if (!open.IsDisposed || m.OpenTour != null || m.TourCell != -1) return 25;
+                // Again, through to the last step, then "Skip tour" on the way: it closes at once.
+                m.StartTour(); pump(3);
+                open = m.OpenTour;
+                if (open == null) return 25;
+                open.GoTo(open.Count - 2); pump(2);
+                if (!open.VisibleWanted(open.next) || open.next.Text != "Next") return 25;
+                open.Press(open.skip); pump(3);
+                if (!open.IsDisposed || m.OpenTour != null) return 25;
+            } finally { TourCard.Quiet = false; if (m.OpenTour != null) m.OpenTour.Close(); }
+            using (Bitmap b = m.RenderBitmap()) {
+            bool transparent=false, smooth=false;
+            for (int y=0;y<b.Height;y++) for(int x=0;x<b.Width;x++) { int alpha=b.GetPixel(x,y).A; if(alpha==0) return 4; if(alpha==1) transparent=true; if(alpha>1 && alpha<255) smooth=true; }
+            if (!transparent || !smooth) return 3;
+            b.Save(args[1]);
+        } m.Close(); }
+        return 0;
+    }
     [STAThread] static int Main(string[] args) {
         try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
         TestLog("main: " + string.Join(" ", args));
@@ -3464,364 +4586,17 @@ static class Program {
             File.WriteAllLines(args[1], lines.ToArray()); return 0;
         }
         if (args.Length >= 2 && args[0] == "--self-test") {
-            SelfTest = true;
-            if (Sampler.Speed(0, 1000000, 1) != 1 || Sampler.Speed(200,100,1) != 0 || Sampler.Speed(0,100,0) != 0 || Sampler.Speed(0,2000000,2) != 1) return 2;
-            Application.EnableVisualStyles();
-            Rectangle testBar = new Rectangle(0,0,1000,48);
-            Rectangle[] testBlocks = {new Rectangle(300,0,200,48),new Rectangle(800,0,200,48)};
-            if (TaskbarSpace.Fit(testBar,7,34,46,350,testBlocks,null) != 251 || TaskbarSpace.Fit(testBar,7,34,46,950,testBlocks,600) != 751 || TaskbarSpace.Fit(testBar,7,34,46,0,new[]{testBar},null) != int.MinValue) return 5;
-            int shrink = 0, settled = Meter.Settle(50, 0, ref shrink);
-            for (int i = 0; i < 19; i++) settled = Meter.Settle(40, settled, ref shrink);
-            if (settled != 50 || Meter.Settle(40, settled, ref shrink) != 40) return 7;
-            if (ProcessUsage.PidOf("pid_1234_luid_0x00000000_0x0000E5C1_phys_0") != 1234 || ProcessUsage.PidOf("luid_0x0") != -1) return 7;
-            if (GpuAdapter.Format(0, 0xE5C1) != "luid_0x00000000_0x0000E5C1") return 7;
-            // Wording helpers: every hidden state has a reason short enough for the 63-character tooltip; popup titles split lead and detail.
-            foreach (string state in new[] { "No empty taskbar space", "Fullscreen app", "Waiting for taskbar layout", "Taskbar hidden", "Vertical taskbar unsupported", "Taskbar unavailable" })
-                if (Meter.HiddenReason(state).Length == 0 || ("TaskbarNet · " + Meter.HiddenReason(state)).Length > 63) return 14;
-            if (Meter.HiddenReason("Primary taskbar overlay") != "" || Meter.CardTitle("GPU", "93%", "RTX 5080", "") != "GPU · 93%\nRTX 5080" || Meter.CardTitle("CPU", "42%") != "CPU · 42%" || Meter.CardTitle("VRAM", "—", (string)null) != "VRAM · —") return 14;
-            // Graphics memory on any brand: which adapter is the main one, shared or own memory, counter matching, names.
-            GpuAdapter.Info integrated = new GpuAdapter.Info { Name = "i", Vendor = 0x8086, Dedicated = 128UL << 20, Shared = 16UL << 30 };
-            GpuAdapter.Info card = new GpuAdapter.Info { Name = "c", Vendor = 0x1002, Dedicated = 8UL << 30, Shared = 16UL << 30 };
-            GpuAdapter.Info bare = new GpuAdapter.Info { Name = "b", Vendor = 0x8086, Dedicated = 0, Shared = 32UL << 30 };
-            if (!integrated.UsesShared || integrated.Total != (128UL << 20) + (16UL << 30) || card.UsesShared || card.Total != 8UL << 30 || !card.IsAmd || card.IsNvidia || integrated.IsAmd) return 11;
-            if (GpuAdapter.Pick(new[] { integrated, card, bare }) != card || GpuAdapter.Pick(new[] { integrated, bare }) != integrated || GpuAdapter.Pick(new[] { bare }) != bare || GpuAdapter.Pick(new GpuAdapter.Info[0]) != null) return 11;
-            if (GpuAdapter.CleanName("Intel(R) Arc(TM) A770 Graphics") != "Intel Arc A770 Graphics" || GpuAdapter.CleanName("AMD Radeon(TM) Graphics") != "Radeon Graphics" || GpuAdapter.CleanName("AMD Radeon RX 7900 XT") != "Radeon RX 7900 XT" || GpuAdapter.CleanName("NVIDIA GeForce RTX 5080 Laptop GPU") != "RTX 5080 Laptop GPU" || GpuAdapter.CleanName(null) != "") return 11;
-            var counters = new Dictionary<string, double> { { "luid_0x00000000_0x0000E5C1_phys_0", 5 }, { "LUID_0x00000000_0x0000e5c1_phys_1", 2 }, { "luid_0x00000000_0x0000AAAA_phys_0", 9 } };
-            bool matched;
-            if (HardwareUsage.SumFor(counters, "luid_0x00000000_0x0000E5C1", out matched) != 7 || !matched || HardwareUsage.SumFor(counters, "luid_0x00000000_0x0000BBBB", out matched) != 0 || matched) return 11;
-            if (Meter.VramFootnote(card, "34%") == "" || Meter.VramFootnote(card, "—") != "" || Meter.VramFootnote(integrated, "34%") != "" || Meter.VramFootnote(null, "34%") != "") return 11;
-            // Every real graphics card in this PC must give a reading through Windows, whatever its brand.
-            GpuAdapter.Info realMain = GpuAdapter.Main;
-            foreach (GpuAdapter.Info adapter in GpuAdapter.All) {
-                if (adapter.Total == 0) continue;
-                GpuAdapter.Use(adapter);
-                HardwareUsage reader = new HardwareUsage();
-                if (reader.ReadVramNow(true) == "—" || reader.VramTotal != adapter.Total || reader.VramUsed > reader.VramTotal || reader.VramShared != adapter.UsesShared) return 12;
-            }
-            GpuAdapter.Use(realMain);
-            // A stale card id (as after a graphics driver restart) must heal itself: five misses, then the cards are found again.
-            if (realMain != null && realMain.Total > 0) {
-                GpuAdapter.Use(new GpuAdapter.Info { Key = "luid_0x7FFFFFFF_0x7FFFFFFF", Name = "gone", Dedicated = 4UL << 30 });
-                HardwareUsage healer = new HardwareUsage();
-                for (int i = 0; i < 5; i++) if (healer.ReadVramNow(true) != "—") return 13;
-                if (GpuAdapter.Main == null || GpuAdapter.Main.Key != realMain.Key || healer.ReadVramNow(true) == "—") return 13;
-            }
-            var groups = new Dictionary<string, ProcessUsage.Group>();
-            ProcessUsage.Add(groups, "chrome", 10); ProcessUsage.Add(groups, "chrome", 5); ProcessUsage.Add(groups, "code", 3); ProcessUsage.Add(groups, "x", 20); ProcessUsage.Add(groups, "y", 1);
-            List<UsageRow> top = ProcessUsage.Top(groups, ProcessUsage.Percent1, 100, 0);
-            if (top.Count != 3 || top[0].Name != "x" || top[1].Name != "chrome ×2" || top[1].Value != "15.0%" || top[2].Name != "code") return 7;
-            using (Icon trayIcon = Meter.MakeTrayIcon(24, false)) if (trayIcon.Width != 24) return 9;
-            // The app icon (code 15): every size Windows asks for, segments on whole pixels and fat at the small sizes,
-            // the three colours present, a well-formed .ico, and that icon plus the author's name built into this very file.
-            foreach (int size in AppIcon.Sizes) {
-                AppIcon.Grid grid = AppIcon.Layout(size, true);
-                int across = grid.Count * grid.W + (grid.Count - 1) * grid.Gap;
-                if (grid.X < 1 || grid.X + across > size - 1 || grid.Y < 1 || grid.W < grid.H || (size <= 24 && (grid.Count > 4 || grid.W < 4))) return 15;
-                using (Bitmap picture = AppIcon.Draw(size)) {
-                    if (picture.Width != size || picture.Height != size || picture.GetPixel(0, 0).A != 0 || picture.GetPixel(size / 2, 1).A != 255) return 15;
-                    bool ice = false, coral = false, unlit = false;
-                    for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) { int c = picture.GetPixel(x, y).ToArgb(); ice |= c == AppIcon.Ice.ToArgb(); coral |= c == AppIcon.Coral.ToArgb(); unlit |= c == AppIcon.Unlit.ToArgb(); }
-                    if (!ice || !coral || !unlit) return 15;
-                }
-            }
-            if (!AppIcon.SizesIn(AppIcon.Ico()).SequenceEqual(AppIcon.Sizes)) return 15;
-            List<int> builtIn = AppIcon.SizesInFile(Application.ExecutablePath); builtIn.Sort();
-            if (!builtIn.SequenceEqual(AppIcon.Sizes)) return 15;
-            FileVersionInfo about = FileVersionInfo.GetVersionInfo(Application.ExecutablePath);
-            if (about.CompanyName != Program.Author || (about.LegalCopyright ?? "").IndexOf(Program.Author, StringComparison.Ordinal) < 0) return 15;
-            // The tray mark: one colour only, white or near-black with the taskbar, at each scaling.
-            foreach (int size in new[] { 16, 20, 24, 32 }) foreach (bool lightBar in new[] { false, true }) {
-                Color ink = lightBar ? Color.FromArgb(28, 28, 30) : Color.White;
-                using (Bitmap mark = AppIcon.DrawMark(size, ink)) {
-                    int solid = 0;
-                    for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) {
-                        Color c = mark.GetPixel(x, y);
-                        if (c.A < 128) continue;
-                        if (Math.Abs(c.R - ink.R) > 2 || Math.Abs(c.G - ink.G) > 2 || Math.Abs(c.B - ink.B) > 2) return 15;
-                        if (c.A == 255) solid++;
-                    }
-                    if (solid < size) return 15;
-                }
-                using (Icon trayIcon = Meter.MakeTrayIcon(size, lightBar)) if (trayIcon.Width != size) return 15;
-            }
-            // The app's own dialog (code 16): nothing cut off or overlapping in dark and light at each scaling, details open
-            // and close, Enter and Escape choose the right button, and the picture has the surface, accent and focus colours.
-            DialogText sample = new DialogText("Couldn't set TaskbarNet to start with Windows", "A long sentence that has to wrap on to a second line whatever the scaling, so the layout is tested with it.", "ERROR: Access is denied.\r\nA second line of raw text.");
-            sample.Note = "A quieter note."; sample.Buttons = new[] { "Restart as administrator", "Cancel" };
-            foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f }) {
-                using (AppDialog dialog = new AppDialog(sample, lightTheme, scale)) {
-                    if (!dialog.LayoutOk()) return 16;
-                    int closed = dialog.Height;
-                    if (!dialog.HandleKey(Keys.Enter, dialog.link) || !dialog.detailsOpen || dialog.Result != -1 || dialog.Height <= closed || !dialog.LayoutOk()) return 16;
-                    dialog.buttons[1].PictureFocus = true;
-                    Rectangle well = dialog.panel;
-                    using (Bitmap picture = dialog.Snapshot()) {
-                        DialogButton main = dialog.buttons[0], other = dialog.buttons[1];
-                        Func<int, int, Color, bool> shows = (x, y, colour) => (picture.GetPixel(x, y).ToArgb() & 0xFFFFFF) == (colour.ToArgb() & 0xFFFFFF);
-                        if (!shows(2, 2, Fluent.Back(!lightTheme)) || !shows(main.Left + main.Width / 2, main.Top + DialogButton.Ring(scale) + 2, Fluent.Accent(!lightTheme))) return 16;
-                        if (!shows(other.Left + other.Width / 2, other.Top, Fluent.Ink(!lightTheme)) || !shows(well.Left + well.Width / 2, well.Top + 2, Fluent.Well(!lightTheme))) return 16;
-                    }
-                    // Code 18: a dialog made only for a test or a picture must never come to the front (it would take the keyboard from whoever is working).
-                    if (Native.GetForegroundWindow() == dialog.Handle || dialog.TopMost) return 18;
-                    dialog.ToggleDetails();
-                    if (dialog.Height != closed || dialog.detailsOpen) return 16;
-                    DialogButton tried = dialog.buttons[0];
-                    if (!tried.WouldPress(MouseButtons.Left, new Point(tried.Width / 2, tried.Height / 2)) || tried.WouldPress(MouseButtons.Right, new Point(tried.Width / 2, tried.Height / 2)) || tried.WouldPress(MouseButtons.Left, new Point(-5, -5))) return 16;
-                    if (!dialog.HandleKey(Keys.Enter, null) || dialog.Result != 0 || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 1) return 16;
-                    dialog.Result = -1;
-                    if (!dialog.HandleKey(Keys.Enter, dialog.buttons[1]) || dialog.Result != 1 || dialog.HandleKey(Keys.Tab, null) || !dialog.keyboardUsed) return 16;
-                }
-            }
-            // Every real message: a short heading without a full stop, a body, a layout that fits, and no window in a test run.
-            foreach (DialogText said in new[] { Say.SaveFailed("x"), Say.AdminFirst(), Say.StartupFailed(false, "x"), Say.StartupFailed(true, "x"), Say.StartupLocked("x"), Say.WhatsNew("1.2.0", new List<string> { "Easier to read: every label now sits right next to its own number, with clear gaps between the groups.", "Plainer menu: simpler words." }), Say.WhatsNew("1.1.1", new List<string>()) }) {
-                if (said.Heading.Length == 0 || said.Heading.Length > 48 || said.Heading.EndsWith(".", StringComparison.Ordinal) || said.Body.Length == 0 || said.Buttons.Length != 1) return 16;
-                using (AppDialog dialog = new AppDialog(said, false, 1f)) {
-                    if (!dialog.LayoutOk()) return 16;
-                    dialog.ToggleDetails();
-                    Rectangle opened = dialog.panel;
-                    if ((said.Details.Length > 0) != (opened.Height > 0) || !dialog.LayoutOk() || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 0) return 16;
-                }
-                if (AppDialog.Show(said, false) != 0) return 16;
-            }
-            // Where the app runs from decides what it may do (code 20). Only the copy the installer put inside a folder that
-            // Windows protects counts as installed: look-alike folders, a record that points somewhere else, a protected
-            // place with no record and paths with tricks in them do not. Only that copy may be set to start as
-            // administrator; a portable copy is told why, and nothing about its folder changes.
-            string programFiles = @"C:\Program Files", home = @"C:\Program Files\TaskbarNet";
-            string[] safe = { programFiles, @"C:\Program Files (x86)" };
-            if (!Install.Within(home, programFiles) || !Install.Within(@"c:\program files\TaskbarNet\", programFiles + "\\") || !Install.Within("C:/Program Files/TaskbarNet/update", programFiles)) return 20;
-            if (Install.Within(programFiles, programFiles) || Install.Within(@"C:\Program Files Extra\TaskbarNet", programFiles) || Install.Within(@"C:\Program Files\..\Users\Sam\Downloads", programFiles) || Install.Within(@"C:\Users\Sam\Desktop", programFiles)) return 20;
-            if (Install.Within(home, @"C:\") || Install.Within(home, "") || Install.Within("", programFiles) || Install.Within(null, programFiles) || Install.Within(@"\\server\Program Files\TaskbarNet", programFiles) || Install.Within(@"Program Files\TaskbarNet", programFiles)) return 20;
-            if (!Install.IsInstalled(home, home, safe) || !Install.IsInstalled(home + "\\", @"c:\PROGRAM FILES\taskbarnet", safe)) return 20;
-            foreach (string elsewhere in new[] { @"C:\Users\Sam\Downloads", @"C:\Users\Sam\Desktop\TaskbarNet", @"D:\Portable\TaskbarNet", @"C:\Program Files Extra\TaskbarNet", @"C:\Program Files\..\Users\Sam\Downloads" })
-                if (Install.IsInstalled(elsewhere, elsewhere, safe) || Install.IsInstalled(elsewhere, home, safe) || Install.IsInstalled(home, elsewhere, safe)) return 20;
-            if (Install.IsInstalled(home, "", safe) || Install.IsInstalled(home, null, safe) || Install.IsInstalled(home, home, new string[0]) || Install.IsInstalled(home, home, null) || Install.IsInstalled(programFiles, programFiles, safe)) return 20;
-            // This very copy: outside Program Files it never counts as installed, whatever any record says.
-            if (Install.Installed && (Install.Folder.Length == 0 || !Install.ProtectedRoots().Any(root => Install.Within(Install.Folder, root)))) return 20;
-            // Where settings are saved: a copy running as administrator never saves into the user's own folders
-            // (which other programs control), and a portable copy keeps them beside itself when it can.
-            string roamingFile = @"C:\Users\Sam\AppData\Roaming\TaskbarNet\settings.xml";
-            if (Meter.SettingsFile(true, true, home, roamingFile, false) != home + @"\settings.xml" || Meter.SettingsFile(true, false, home, roamingFile, true) != roamingFile) return 20;
-            if (Meter.SettingsFile(false, false, @"D:\Portable\TaskbarNet", roamingFile, true) != @"D:\Portable\TaskbarNet\settings.xml" || Meter.SettingsFile(false, true, @"D:\Portable\TaskbarNet", roamingFile, true) != @"D:\Portable\TaskbarNet\settings.xml" || Meter.SettingsFile(false, false, @"D:\Portable\TaskbarNet", roamingFile, false) != roamingFile) return 20;
-            if (Meter.AdminStartFor(false, true) != Meter.AdminStart.NeedsInstall || Meter.AdminStartFor(false, false) != Meter.AdminStart.NeedsInstall || Meter.AdminStartFor(true, false) != Meter.AdminStart.NeedsAdmin || Meter.AdminStartFor(true, true) != Meter.AdminStart.Create) return 20;
-            // What a portable copy says instead: a short heading, the installer first, the way out last, and it fits.
-            DialogText needsInstall = Say.AdminNeedsInstall();
-            if (needsInstall.Heading.Length == 0 || needsInstall.Heading.Length > 48 || needsInstall.Heading.EndsWith(".", StringComparison.Ordinal) || needsInstall.Body.IndexOf("installed", StringComparison.Ordinal) < 0 || needsInstall.Buttons.Length != 2 || needsInstall.Buttons[1] != "Cancel") return 20;
-            foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f })
-                using (AppDialog dialog = new AppDialog(needsInstall, lightTheme, scale)) if (!dialog.LayoutOk() || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 1) return 20;
-            if (AppDialog.Show(needsInstall, false) != 1) return 20;   // in a test nothing is shown and nothing is opened
-            // A startup entry left by a copy somewhere else is recognised (the installed copy takes it over), and nothing else is.
-            string installedExe = home + @"\TaskbarNet.exe";
-            if (Install.TaskCommand("<Task><Actions Context=\"Author\"><Exec><Command>C:\\Portable Apps\\TaskbarNet\\TaskbarNet.exe</Command><WorkingDirectory>x</WorkingDirectory></Exec></Actions></Task>") != @"C:\Portable Apps\TaskbarNet\TaskbarNet.exe") return 20;
-            if (Install.TaskCommand("<Command>\"C:\\A &amp; B\\TaskbarNet.exe\"</Command>") != @"C:\A & B\TaskbarNet.exe" || Install.TaskCommand("ERROR: The system cannot find the file specified.") != "" || Install.TaskCommand(null) != "") return 20;
-            if (!Install.ShouldAdopt(@"C:\Portable Apps\TaskbarNet\TaskbarNet.exe", installedExe) || !Install.ShouldAdopt("\"D:\\Old\\taskbarnet.exe\"", installedExe)) return 20;
-            if (Install.ShouldAdopt(installedExe, installedExe) || Install.ShouldAdopt(installedExe.ToUpperInvariant(), installedExe) || Install.ShouldAdopt("", installedExe) || Install.ShouldAdopt(null, installedExe) || Install.ShouldAdopt(@"C:\Windows\System32\cmd.exe", installedExe)) return 20;
-            Updates.SelfUpdating = false;   // the checks of code 19 are those of a portable copy; code 21 covers the installed one
-            // Updates, What's new and About (code 19): version numbers compare as numbers, GitHub's answer is read without
-            // tripping over nested parts, CHANGELOG.md is inside this file, a check ends in the right state without going
-            // online, and About fits and says the right thing in every state.
-            if (!Updates.Newer("1.10.0", "1.9.9") || !Updates.Newer("v2.0", "1.9.9") || Updates.Newer("1.2.0", "1.2.0") || Updates.Newer("1.2", "1.2.0") || Updates.Newer("soon", "1.0.0") || Updates.Newer("1.1.9", "1.2.0")) return 19;
-            string answer = "{ \"url\": \"x\", \"author\": { \"login\": \"someone\", \"tag_name\": \"v0.0.1\", \"list\": [1, {\"body\": \"no\"}] }, \"prerelease\": false, \"tag_name\": \"v9.9.9\", \"assets\": [], \"body\": \"## What's new\\r\\n- Faster: opens \\\"at once\\\".\\n- **Tidier:** less clutter.\\n\\nThanks \\u00e9\" }";
-            Dictionary<string, string> release = Json.Strings(answer);
-            if (release["tag_name"] != "v9.9.9" || !release["body"].Contains("opens \"at once\".") || !release["body"].EndsWith("Thanks \u00e9", StringComparison.Ordinal) || release.ContainsKey("author") || release.ContainsKey("login")) return 19;
-            if (Changelog.Bullets(release["body"]).Count != 2 || Changelog.Bullets(release["body"])[1] != "Tidier: less clutter.") return 19;
-            if (Changelog.Text.Length == 0 || Changelog.Items(Changelog.Text, "1.1.0").Count != 5 || Changelog.Items(Changelog.Text, Program.Version).Count == 0 || Changelog.Items("## 1.0\n- a\n## 1.0.1 (today)\n- b\n- c\n", "1.0").Count != 1) return 19;
-            if (Meter.ShouldAnnounce("", false) || Meter.ShouldAnnounce(Program.Version, true) || !Meter.ShouldAnnounce("", true) || !Meter.ShouldAnnounce("1.0.0", true)) return 19;
-            int raised = 0, pressed = 0;
-            Action counted = delegate { Interlocked.Increment(ref raised); }, tap = delegate { pressed++; };
-            Updates.Changed += counted;
-            foreach (string fake in new[] { answer, "{ \"tag_name\": \"v" + Program.Version + "\", \"body\": \"\" }", "not json" }) {
-                string served = fake;
-                Updates.Fetch = delegate { return served; };
-                Updates.Check();
-                Stopwatch patience = Stopwatch.StartNew();
-                while (Updates.Now == Updates.Phase.Checking && patience.ElapsedMilliseconds < 3000) Thread.Sleep(5);
-                Updates.Phase wanted = fake == answer ? Updates.Phase.Available : fake == "not json" ? Updates.Phase.Failed : Updates.Phase.Current;
-                if (Updates.Now != wanted || (wanted == Updates.Phase.Available && Updates.Latest != "9.9.9")) return 19;
-                List<DialogRow> shown = Say.AboutRows(tap, tap, tap, tap, tap, tap);
-                if (shown[0].Kind != DialogRow.Sort.Text || shown[0].Text != Updates.StatusText() || shown[0].Text.Length == 0) return 19;
-                if (shown.Any(r => r.Kind == DialogRow.Sort.MainButton) != (wanted == Updates.Phase.Available) || shown.Count(r => r.Kind == DialogRow.Sort.Link) != 3 || shown[1].Busy) return 19;
-                foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f }) {
-                    using (AppDialog box = new AppDialog(Say.About(true, shown), lightTheme, scale)) {
-                        if (!box.LayoutOk() || box.rowControls.Count != shown.Count) return 19;
-                        // A row's button does its job and leaves the dialog open; the Close button below is quiet but still answers Enter.
-                        int before = pressed;
-                        ((DialogButton)box.rowControls[1]).Press();
-                        if (pressed != before + 1 || box.Result != -1 || box.buttons[0].Kind != DialogButton.Look.Plain) return 19;
-                        // While a check runs the button cannot be pressed, and swapping the rows keeps everything in place.
-                        Updates.Phase real = Updates.Now; Updates.Now = Updates.Phase.Checking;
-                        box.SetRows(Say.AboutRows(tap, tap, tap, tap, tap, tap));
-                        Updates.Now = real;
-                        if (!box.LayoutOk() || box.rowControls[1].Enabled || box.rowControls[0].Text != "Checking for updates…") return 19;
-                        if (scale == 1f) using (Bitmap picture = box.Snapshot()) {
-                            if ((picture.GetPixel(48, 26).ToArgb() & 0xFFFFFF) == (Fluent.Back(!lightTheme).ToArgb() & 0xFFFFFF)) return 19;   // the large icon is drawn
-                            if (Native.GetForegroundWindow() == box.Handle) return 18;
-                        }
-                        if (!box.HandleKey(Keys.Enter, null) || box.Result != 0) return 19;
-                    }
-                }
-            }
-            Stopwatch settle = Stopwatch.StartNew();
-            while (raised < 6 && settle.ElapsedMilliseconds < 1000) Thread.Sleep(5);
-            Updates.Changed -= counted;
-            if (raised != 6) return 19;
-            Updates.Now = Updates.Phase.Never;
-            // Downloading an update and "Restart to update" (code 21), with a made-up answer and download, never online and
-            // never starting an installer. A portable copy only points to the download page. The installed copy fetches
-            // the new version by itself, shows the percentage, checks that the file is TaskbarNet's installer for exactly
-            // that version, keeps it from being swapped, and only then offers "Restart to update". A download that fails
-            // or brings the wrong file says so and offers "Try again".
-            string updateFolder = Path.Combine(Path.GetTempPath(), "TaskbarNet-selftest-" + Process.GetCurrentProcess().Id);
-            string newer = "{ \"tag_name\": \"v" + Program.Version + "\", \"body\": \"- Faster: opens at once.\" }", askedFor = "";
-            int downloads = 0;
-            ManualResetEvent midway = new ManualResetEvent(false), carryOn = new ManualResetEvent(false);
-            Func<bool> finished = delegate {
-                Stopwatch limit = Stopwatch.StartNew();
-                while ((Updates.Now == Updates.Phase.Checking || Updates.Now == Updates.Phase.Downloading) && limit.ElapsedMilliseconds < 5000) Thread.Sleep(5);
-                return Updates.Now != Updates.Phase.Checking && Updates.Now != Updates.Phase.Downloading;
-            };
-            try {
-                Updates.Reset();
-                Updates.Running = "0.0.1"; Updates.SetupFolder = delegate { return updateFolder; }; Updates.Fetch = delegate { return newer; };
-                byte[] standIn = File.ReadAllBytes(Application.ExecutablePath);   // a real Windows program named TaskbarNet with this version stands in for the installer
-                Updates.Download = delegate(string address, Stream to, Action<int> progress) {
-                    downloads++; askedFor = address;
-                    progress(0); progress(42);
-                    midway.Set(); carryOn.WaitOne(30000);
-                    to.Write(standIn, 0, standIn.Length);
-                    progress(100);
-                };
-                // A portable copy: told about the version, sent to the download page, nothing fetched, nothing to restart into.
-                Updates.SelfUpdating = false; carryOn.Set();
-                Updates.Check();
-                List<DialogRow> offer = finished() ? Say.AboutRows(tap, tap, tap, tap, tap, tap) : null;
-                if (offer == null || Updates.Now != Updates.Phase.Available || downloads != 0 || offer[1].Text != "Get the update" || offer[1].Kind != DialogRow.Sort.MainButton || Updates.RunSetup()) return 21;
-                if (Say.About(false, offer).Note.IndexOf("doesn't update itself", StringComparison.Ordinal) < 0 || Updates.MenuLine().IndexOf("is available", StringComparison.Ordinal) < 0) return 21;
-                // The installed copy, halfway through the download: the percentage shows, and the button is there but cannot be pressed yet.
-                Updates.Reset(); Updates.SelfUpdating = true; carryOn.Reset(); midway.Reset();
-                Updates.Check();
-                if (!midway.WaitOne(5000) || Updates.Now != Updates.Phase.Downloading || Updates.Percent != 42 || Updates.StatusText() != "Downloading version " + Program.Version + "… 42%") return 21;
-                offer = Say.AboutRows(tap, tap, tap, tap, tap, tap);
-                if (offer[1].Text != "Restart to update" || !offer[1].Busy || offer[1].Kind != DialogRow.Sort.MainButton || offer[2].Kind != DialogRow.Sort.Link || offer.Count != 5 || Updates.RunSetup()) return 21;
-                if (Say.About(false, offer).Note.IndexOf("doesn't update itself", StringComparison.Ordinal) >= 0) return 21;
-                List<AppDialog> open = new List<AppDialog>();
-                try {
-                    foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f }) {
-                        AppDialog box = new AppDialog(Say.About(true, offer), lightTheme, scale); open.Add(box);
-                        if (!box.LayoutOk() || box.rowControls[1].Enabled || box.rowControls[0].Text.IndexOf("42%", StringComparison.Ordinal) < 0) return 21;
-                    }
-                    // The download completes: the same About windows change in place to "ready" and the button wakes up.
-                    carryOn.Set();
-                    if (!finished() || Updates.Now != Updates.Phase.Ready || Updates.Percent != 100 || downloads != 1 || Updates.StatusText() != "Version " + Program.Version + " is ready to install.") return 21;
-                    offer = Say.AboutRows(tap, tap, tap, tap, tap, tap);
-                    if (offer[1].Text != "Restart to update" || offer[1].Busy || offer[1].Kind != DialogRow.Sort.MainButton || offer[2].Text != "See what's new in " + Program.Version) return 21;
-                    foreach (AppDialog box in open) {
-                        Control button = box.rowControls[1];
-                        box.SetRows(offer);
-                        int before = pressed;
-                        if (box.rowControls[1] != button || !button.Enabled || !box.LayoutOk() || box.rowControls[0].Text != Updates.StatusText()) return 21;
-                        ((DialogButton)button).Press();
-                        if (pressed != before + 1 || box.Result != -1) return 21;
-                    }
-                } finally { foreach (AppDialog box in open) box.Dispose(); }
-                if (Updates.MenuLine().IndexOf("restart to update", StringComparison.Ordinal) < 0) return 21;
-                // It was asked for at the release's own address, it is the checked file, and while it waits nobody can swap or change it.
-                if (askedFor != "https://github.com/" + Program.Repo + "/releases/download/v" + Program.Version + "/TaskbarNet-Setup.exe") return 21;
-                if (Path.GetFileName(Updates.SetupPath) != "TaskbarNet-Setup-" + Program.Version + ".exe" || !File.Exists(Path.Combine(updateFolder, Path.GetFileName(Updates.SetupPath))) || !File.ReadAllBytes(Updates.SetupPath).SequenceEqual(standIn) || !Updates.IsSetup(Updates.SetupPath, Program.Version)) return 21;
-                bool swapped = true;
-                try { File.Delete(Updates.SetupPath); } catch (IOException) { swapped = false; } catch (UnauthorizedAccessException) { swapped = false; }
-                if (!swapped) { swapped = true; try { File.WriteAllText(Updates.SetupPath, "something else"); } catch (IOException) { swapped = false; } catch (UnauthorizedAccessException) { swapped = false; } }
-                if (swapped) return 21;
-                // Checking again, or a check that cannot reach GitHub, keeps the waiting update and does not fetch it twice.
-                Updates.Check();
-                if (!finished() || Updates.Now != Updates.Phase.Ready || downloads != 1) return 21;
-                Updates.Fetch = delegate { throw new System.Net.WebException("offline"); };
-                Updates.Check();
-                if (!finished() || Updates.Now != Updates.Phase.Ready || downloads != 1) return 21;
-                // A download that breaks off: said plainly, with "Try again", and no half file is left to run.
-                Updates.Reset(); Updates.Fetch = delegate { return newer; };
-                Updates.Download = delegate(string address, Stream to, Action<int> progress) { to.Write(standIn, 0, 5000); progress(30); throw new IOException("The connection was lost."); };
-                Updates.Check();
-                offer = finished() ? Say.AboutRows(tap, tap, tap, tap, tap, tap) : null;
-                if (offer == null || Updates.Now != Updates.Phase.Available || !Updates.DownloadFailed || Updates.StatusText().IndexOf("didn't finish", StringComparison.Ordinal) < 0 || offer[1].Text != "Try again" || offer[1].Kind != DialogRow.Sort.MainButton || Updates.RunSetup() || Updates.SetupPath.Length != 0 || Directory.GetFiles(updateFolder).Length != 0) return 21;
-                using (AppDialog box = new AppDialog(Say.About(true, offer), false, 2f)) if (!box.LayoutOk()) return 21;
-                // The wrong file (a web page, or TaskbarNet in another version) is refused and removed.
-                Updates.Download = delegate(string address, Stream to, Action<int> progress) { byte[] page = System.Text.Encoding.ASCII.GetBytes("<html>" + new string('x', 40000) + "</html>"); to.Write(page, 0, page.Length); progress(100); };
-                Updates.Check();
-                if (!finished() || Updates.Now != Updates.Phase.Available || !Updates.DownloadFailed || Directory.GetFiles(updateFolder).Length != 0) return 21;
-                // What runs must be what was sent. Another program that changes the file at the one moment it can, or
-                // that keeps it open for writing, gets the download refused and removed.
-                Updates.Download = delegate(string address, Stream to, Action<int> progress) { to.Write(standIn, 0, standIn.Length); progress(100); };
-                Updates.Between = delegate(string file) { using (FileStream meddler = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) { meddler.Seek(-1, SeekOrigin.End); meddler.WriteByte((byte)(standIn[standIn.Length - 1] ^ 1)); } };
-                Updates.Check();
-                if (!finished() || Updates.Now != Updates.Phase.Available || !Updates.DownloadFailed || Directory.GetFiles(updateFolder).Length != 0) return 21;
-                FileStream lurker = null;
-                Updates.Between = delegate(string file) { lurker = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete); };
-                Updates.Check();
-                bool refused = finished() && Updates.Now == Updates.Phase.Available && Updates.DownloadFailed;
-                if (lurker != null) lurker.Dispose();
-                Updates.Between = null;
-                if (!refused) return 21;
-                // And with nobody meddling, the same download is accepted.
-                Updates.Check();
-                if (!finished() || Updates.Now != Updates.Phase.Ready) return 21;
-                if (!Updates.IsSetup(Application.ExecutablePath, Program.Version) || Updates.IsSetup(Application.ExecutablePath, "9.9.9") || Updates.IsSetup(Application.ExecutablePath, "soon") || Updates.IsSetup(Path.Combine(updateFolder, "missing.exe"), Program.Version)) return 21;
-                // Only GitHub's own servers, and only encrypted.
-                if (!Updates.Trusted(new Uri("https://github.com/x/y/releases/download/v1/TaskbarNet-Setup.exe")) || !Updates.Trusted(new Uri("https://release-assets.githubusercontent.com/a")) || !Updates.Trusted(new Uri("https://api.github.com/repos/x/y"))) return 21;
-                if (Updates.Trusted(new Uri("http://github.com/x")) || Updates.Trusted(new Uri("https://github.com.example.net/x")) || Updates.Trusted(new Uri("https://notgithub.com/x")) || Updates.Trusted(new Uri("https://example.net/github.com/x")) || Updates.Trusted(null)) return 21;
-            } finally {
-                carryOn.Set(); finished();   // let a download that is still under way end before its folder is removed
-                Updates.Between = null;
-                Updates.Reset(); Updates.Running = Program.Version; Updates.SelfUpdating = false;
-                try { if (Directory.Exists(updateFolder)) Directory.Delete(updateFolder, true); } catch (Exception) { }
-            }
-            // The dialog really running (code 17), quietly: a key press sent to it travels through the real message loop,
-            // Enter answers with the main button, Escape with the last one, and the dialog closes by itself.
-            AppDialog.Quiet = true;
-            foreach (Keys key in new[] { Keys.Enter, Keys.Escape }) {
-                using (AppDialog live = new AppDialog(sample, false, 1f))
-                using (System.Windows.Forms.Timer guard = new System.Windows.Forms.Timer()) {
-                    Keys press = key;
-                    bool late = false, inFront = false;
-                    live.Activated += delegate { inFront = true; };
-                    int tries = 0;
-                    live.Shown += delegate { inFront |= Native.GetForegroundWindow() == live.Handle; Native.PostMessage(live.buttons[0].Handle, 0x0100, new IntPtr((int)press), IntPtr.Zero); };
-                    // A key only counts without Shift, Ctrl or Alt held, and whoever is at the PC may be typing right now:
-                    // send it again every 100 ms, and give up after 3 s so a test run can never hang.
-                    guard.Interval = 100;
-                    guard.Tick += delegate {
-                        if (++tries >= 30) { guard.Stop(); late = true; live.Close(); }
-                        else if (live.Visible) Native.PostMessage(live.buttons[0].Handle, 0x0100, new IntPtr((int)press), IntPtr.Zero);
-                    };
-                    guard.Start(); live.ShowDialog(); guard.Stop();
-                    if (late || live.Result != (key == Keys.Enter ? 0 : 1) || live.Visible) return 17;
-                    if (inFront) return 18;
-                }
-            }
-            AppDialog.Quiet = false;
-            using (Meter m = new Meter(null)) { m.Show(); Stopwatch wait = Stopwatch.StartNew();
-                // Code 18 again: the test meter stays on top of the taskbar but never comes to the front or takes the keyboard.
-                while(wait.ElapsedMilliseconds < 900) { Application.DoEvents(); Thread.Sleep(10); if (Native.GetForegroundWindow() == m.Handle) return 18; }
-                if ((Native.GetWindowLong(m.Handle, -20) & 0x8) == 0 || m.TopMost) return 18;
-                foreach(int offset in new[]{-10000,-1150,-1050,-950,0,10000}) if(!m.VerifyLayout(offset)) return 6;
-                // Each visible value must be hit by the pointer at its own centre.
-                for (int cell = 0; cell < 6; cell++) {
-                    if (!m.CellVisible(cell)) continue;
-                    Point centre = new Point(m.Left + m.CellCenterX(cell), m.Top + (cell % 2 == 0 ? m.Height / 4 : m.Height * 3 / 4));
-                    if (m.HitCell(centre) != cell) return 8;
-                }
-                if (!m.SurfaceMatches()) return 10;
-                using (Bitmap b = m.RenderBitmap()) {
-                bool transparent=false, smooth=false;
-                for (int y=0;y<b.Height;y++) for(int x=0;x<b.Width;x++) { int alpha=b.GetPixel(x,y).A; if(alpha==0) return 4; if(alpha==1) transparent=true; if(alpha>1 && alpha<255) smooth=true; }
-                if (!transparent || !smooth) return 3;
-                b.Save(args[1]);
-            } m.Close(); }
-            return 0;
+            int result = SelfTestRun(args);
+            // End the test program at once with its result. Closing normally let Windows deliver a message to a window
+            // that was half closed, and the test program crashed then and then (0xC000041D, a few runs in a hundred)
+            // after every check had passed. Everything the test writes is written by now.
+            Native.TerminateProcess(Native.GetCurrentProcess(), unchecked((uint)result));
+            return result;
         }
         // Run once by the installer, after it has copied the app: startup entries left by a copy elsewhere now start this one. No window.
         if (args.Length > 0 && args[0] == "--installed") return Install.AfterInstall();
         if (TestQuiet) AppDialog.Quiet = true;
+        KeepAdminAsked = args.Contains(Meter.KeepAdminSwitch);
         bool first;
         using (Mutex mutex = new Mutex(true, @"Local\" + Id + ".AliFarhat.v1", out first)) {
             if (!first) {
@@ -3829,11 +4604,19 @@ static class Program {
                 if (args.Length > 0 && args[0] == "--relaunch") {
                     try { first = mutex.WaitOne(10000); } catch (AbandonedMutexException) { first = true; }
                 }
-                if (!first) return 0;
+                if (!first) {
+                    int started;
+                    if (args.Length == 0 && Meter.SayAlreadyRunning(Meter.RunningSince(out started), started, Environment.TickCount)) {
+                        Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+                        AppDialog.Show(Say.AlreadyRunning(), Meter.LightTaskbar());
+                    }
+                    return 0;
+                }
             }
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new Meter(args.Length >= 2 && args[0] == "--status" ? args[1] : null));
             TestLog("main: the meter closed");
+            System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown();   // see the end of the self-test
             mutex.ReleaseMutex();
         }
         return 0;

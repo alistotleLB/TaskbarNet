@@ -75,7 +75,7 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
   <br><sub>The popups you get when you point at a number.</sub>
 </p>
 
-- **Find the app eating your internet.** Point at upload or download to see the top three apps by speed. Windows only shares this with administrators, so the popup asks you to choose **Restart as administrator...** from the menu first.
+- **Find the app eating your internet.** Point at upload or download to see the top three apps by speed. Windows only shares this with administrators, so right-click the meter and choose **Show which apps use the network...** once. Tick the box to keep it that way every time you sign in.
 - **See today's data.** The same popup shows how much you have downloaded and uploaded today.
 - **Check your graphics card.** Point at GPU to see the card's name and, on NVIDIA cards, how hot it is.
 - **Works with any graphics card.** VRAM (graphics memory) shows on NVIDIA, Intel and AMD. AMD is experimental: it has not been tried on a real AMD card yet, and the popup says so.
@@ -93,7 +93,7 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
     <td width="50%" align="center"><img src="docs/images/meter-light.png" alt="The same meter with dark text on a light taskbar"><br><sub><b>Light taskbar.</b> The text follows your Windows colours.</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/images/menu.png" alt="The right-click menu: Network connection, Display, Position, Copy readings, Start with Windows, Restart as administrator, About TaskbarNet, Exit. Beside it, the Display list with its tick boxes"><br><sub><b>Right-click menu.</b> Everything you can change, in plain words.</sub></td>
+    <td width="50%" align="center"><img src="docs/images/menu.png" alt="The right-click menu: Network connection, Display, Position, Copy readings, Start with Windows, Show which apps use the network, About TaskbarNet, Exit. Beside it, the Display list with its tick boxes"><br><sub><b>Right-click menu.</b> Everything you can change, in plain words.</sub></td>
     <td width="50%" align="center"><img src="docs/images/about.png" alt="The About window: the icon, TaskbarNet, the version, Created by Ali Chehade Farhat, the line You have the latest version, and a Check for updates button"><br><sub><b>About.</b> Your version, updates and what's new.</sub></td>
   </tr>
 </table>

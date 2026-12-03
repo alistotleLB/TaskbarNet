@@ -1,4 +1,4 @@
-# Proves that the new self-test checks (20, 21) and the build guard can fail: each case is a copy of the source
+# Proves that the newer self-test checks (18, 20 to 26) and the build guard can fail: each case is a copy of the source
 # with one deliberate mistake, built in a work folder, which must end with the expected code.
 param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'))
 . (Join-Path $PSScriptRoot 'Foreground.ps1')
@@ -24,7 +24,25 @@ $cases = @(
     @{ want = 21; name = 'the wrong file is accepted as the installer'; old = 'if (!sent.SequenceEqual(kept) || !IsSetup(real, Latest)) throw'; new = 'if (!sent.SequenceEqual(kept)) throw' },
     @{ want = 21; name = 'an unencrypted address is trusted'; old = '|| address.Scheme != "https") return false;'; new = ') return false;' },
     @{ want = 21; name = 'a failed later check throws the waiting update away'; old = 'else if (result == Phase.Failed && Fetched()) result = Phase.Ready;'; new = '' },
-    @{ want = 21; name = 'a portable copy does not say that it does not update itself'; old = " This is a portable copy: it tells you about a new version but doesn't update itself."; new = '' }
+    @{ want = 21; name = 'a portable copy does not say that it does not update itself'; old = " This is a portable copy: it tells you about a new version but doesn't update itself."; new = '' },
+    @{ want = 22; name = 'a second copy at sign-in shows "already running"'; old = 'return meterFound && unchecked(now - startedAt) >= QuietStartMs;'; new = 'return meterFound;' },
+    @{ want = 22; name = 'the meter does not say when it started'; old = 'Native.SetProp(Handle, Native.StartedProperty, new IntPtr(Environment.TickCount | 1));'; new = '' },
+    @{ want = 23; name = 'menu rows stay at the old WinForms height'; old = 'extra = Math.Max(0, MenuRow(scale) - bare);'; new = 'extra = 6;' },
+    @{ want = 23; name = 'menu text stays small'; old = 'menuFont = Fluent.Text(MenuTextPx * menuScale, FontStyle.Regular); }'; new = 'menuFont = Fluent.Text(12 * menuScale, FontStyle.Regular); }' },
+    @{ want = 23; name = 'the menu opened from the meter does not take the keyboard'; old = 'if (!Program.TestQuiet) Foreground(menu.Handle);'; new = '' },
+    @{ want = 23; name = 'the keyboard is pulled back after clicking into another app'; old = 'return hadOne && menuHoldsKeyboard && reason != ToolStripDropDownCloseReason.AppFocusChange;'; new = 'return hadOne && menuHoldsKeyboard;' },
+    @{ want = 24; name = 'the highlight sits on the wrong row'; old = 'cell % 2 == 0 ? 0 : half, Math.Min(Width, right + side), cell % 2 == 0 ? half : Height);'; new = 'cell % 2 == 0 ? half : 0, Math.Min(Width, right + side), cell % 2 == 0 ? Height : half);' },
+    @{ want = 24; name = 'the highlight is far stronger than Windows'' own'; old = 'Solid(15, 255, 255, 255)'; new = 'Solid(60, 255, 255, 255)' },
+    @{ want = 25; name = 'the tour shows again after an update'; old = 'return !settingsExisted && !seen && !whatsNew;'; new = 'return !seen && !whatsNew;' },
+    @{ want = 25; name = 'the tour pointer is not aimed at its target'; old = 'tip = new Point(Math.Max(x + corner, Math.Min(targetX, x + card.Width - corner)), tipY);'; new = 'tip = new Point(x + card.Width / 2, tipY);' },
+    @{ want = 25; name = '"Skip tour" does nothing'; old = 'skip.Click += delegate { Finish(false); };'; new = 'skip.Click += delegate { };' },
+    @{ want = 25; name = 'the tour does not mark itself seen'; old = 'settings.TourSeen = true; if (!Program.SelfTest) SaveSettings();'; new = 'if (!Program.SelfTest) SaveSettings();' },
+    @{ want = 18; name = 'the tour card takes the keyboard when it appears'; old = 'if (Quiet) Opacity = 0;'; new = 'if (Quiet) Opacity = 0; TopMost = true;' },
+    @{ want = 26; name = '"Keep it this way" is not ticked to begin with'; old = 'if (installed) text.Rows.Add(DialogRow.Tick(KeepAdmin, true));'; new = 'if (installed) text.Rows.Add(DialogRow.Tick(KeepAdmin, false));' },
+    @{ want = 26; name = 'a portable copy offers to start as administrator at sign-in'; old = 'if (installed) text.Rows.Add(DialogRow.Tick(KeepAdmin, true));'; new = 'text.Rows.Add(DialogRow.Tick(KeepAdmin, true)); if (installed) { }' },
+    @{ want = 26; name = 'the restarted copy makes the sign-in task without the rights'; old = 'return asked && installed && admin; }'; new = 'return asked && installed; }' },
+    @{ want = 26; name = 'the tick box does not change when clicked'; old = 'public void Toggle() { Checked = !Checked;'; new = 'public void Toggle() {' },
+    @{ want = 26; name = 'the old "Restart as administrator" menu item comes back'; old = 'if (!isAdmin) menu.Items.Add(NetworkMenuText, null, delegate { AskForNetwork(); });'; new = 'if (!isAdmin) menu.Items.Add("Restart as administrator", null, delegate { AskForNetwork(); });' }
 )
 Start-Fg
 $ok = 0; $n = 0

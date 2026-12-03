@@ -2,6 +2,15 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.3.0
+
+- A quick tour: the first time you start TaskbarNet, a few short steps show you around. Replay it from About.
+- Network apps in one step: "Show which apps use the network" restarts it with the rights it needs, and can keep it that way.
+- Easier to point at: the number under your mouse lights up, like the rest of the taskbar.
+- A Windows 11-sized menu: larger text and rows on every screen, and it works with the arrow keys.
+- Never lost: starting TaskbarNet again tells you where it already is.
+- General performance and stability improvements.
+
 ## 1.2.0 (3 December 2026)
 
 - Installer and one-click updates: install in one step, then update from About with one click.

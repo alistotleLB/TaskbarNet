@@ -124,6 +124,7 @@ try {
     Check 'update: What''s new shown once after updating' (Wait-Until { (LogText) -match ([regex]::Escape($newVersion) + ' dialog: What''s new in TaskbarNet ' + [regex]::Escape($newVersion)) } 10)
     Check 'update: the record says the new version' ((Get-ItemProperty $uninstKey).DisplayVersion -eq $newVersion)
     Check 'update: the new version checks again and is up to date' (Wait-Until { (LogText) -match ([regex]::Escape($newVersion) + ' update: Current') } 40)
+    Check 'tour: not shown for settings that came from an older copy, nor after the update' (-not ((LogText) -match 'tour: start'))
     Check 'update: the downloaded installer was tidied away' (Wait-Until { @(Get-ChildItem (Join-Path $local 'update') -ErrorAction SilentlyContinue).Count -eq 0 } 5) "$((Get-ChildItem (Join-Path $local 'update') -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
 
     # ---- 3. A portable copy (from the zip): says so, and does not update itself ----------------------------------
@@ -133,12 +134,23 @@ try {
     Expand-Archive (Join-Path $S 'new\dist\TaskbarNet-Portable.zip') $portable
     Check 'portable: the zip holds the app, the licence and the note' ((@(Get-ChildItem $portable).Count -eq 3) -and (Test-Path (Join-Path $portable 'TaskbarNet.exe')) -and (Test-Path (Join-Path $portable 'Portable - read me.txt')) -and (Get-FileHash (Join-Path $portable 'TaskbarNet.exe')).Hash -eq (Get-FileHash (Join-Path $S 'new\TaskbarNet.exe')).Hash)
     $state.tag = 'v9.9.9'
+    # A PC that never had TaskbarNet: no settings anywhere (the installed copy's are in the test's own user folder), so the tour is due.
+    Remove-Item (Join-Path $roaming 'settings.xml') -Force -ErrorAction SilentlyContinue
     $mark = (LogText).Length
     Start-Process (Join-Path $portable 'TaskbarNet.exe')
-    Check 'portable: starts as not installed, not self-updating, settings beside it' (Wait-Until { (LogText).Substring($mark) -match ('start: installed=False admin=False selfUpdating=False settings=' + [regex]::Escape((Join-Path $portable 'settings.xml'))) } 15)
+    Check 'portable: starts as not installed, not self-updating, settings beside it' (Wait-Until { (LogText).Substring($mark) -match ('start: installed=False admin=False selfUpdating=False settings=' + [regex]::Escape((Join-Path $portable 'settings.xml')) + ' existed=False') } 15)
+    # Started again at once (as two startup entries would at sign-in): the second copy leaves quietly.
+    Start-Process (Join-Path $portable 'TaskbarNet.exe')
+    Check 'second copy in the first seconds: leaves without a message' ((Wait-Until { ((LogText).Substring($mark) -split 'another copy is already running').Count -eq 2 } 10) -and -not ((LogText).Substring($mark) -match 'dialog: TaskbarNet is already running'))
+    Check 'tour: a fresh copy shows the first-run tour once, without What''s new' ((Wait-Until { (LogText).Substring($mark) -match 'tour: start' } 15) -and -not ((LogText).Substring($mark) -match 'dialog: What''s new'))
     Check 'portable: told about the newer version' (Wait-Until { (LogText).Substring($mark) -match 'update: Available 0% \| Version 9\.9\.9 is available\.' } 40)
     Start-Sleep -Seconds 2
     Check 'portable: downloaded nothing and did not restart' (-not ((LogText).Substring($mark) -match 'Downloading|restart to update') -and -not (Test-Path (Join-Path $local 'update\*')))
+    # Started again by hand later: the second copy says where the first one is, and leaves.
+    Start-Process (Join-Path $portable 'TaskbarNet.exe')
+    Check 'second copy started by hand: says TaskbarNet is already running' (Wait-Until { (LogText).Substring($mark) -match 'dialog: TaskbarNet is already running' } 10)
+    Check 'second copy: still exactly one test meter' (Wait-Until { (TestMeters).Count -eq 1 } 10) "$((TestMeters).Count)"
+    Check 'tour: shown only once' ([regex]::Matches((LogText).Substring($mark), 'tour: start').Count -eq 1)
     $null = Run-Hidden (Join-Path $portable 'TaskbarNet.exe') '--exit' 20
     Check 'portable: closes' (Wait-Until { (TestMeters).Count -eq 0 } 10)
 

@@ -42,7 +42,7 @@ Useful switches of Build.ps1:
 - `-NoPackage` builds only the app.
 - `-TestId` makes a test build (see [Trying an install without touching the real one](#trying-an-install-without-touching-the-real-one)).
 
-The self-test opens no window you can see and takes a few seconds. Exit code `0` means every check passed; any other number names the check that failed (search the source for `return <number>` in the self-test). It also saves a picture of the meter to the path you give it. Code `20` is the installed-or-portable rule, code `21` is downloading an update and "Restart to update".
+The self-test opens no window you can see and takes a few seconds. Exit code `0` means every check passed; any other number names the check that failed (search the source for `return <number>` in the self-test). It also saves a picture of the meter to the path you give it. Code `20` is the installed-or-portable rule, code `21` is downloading an update and "Restart to update". Added in 1.3.0: `22` starting a second copy, `23` the menu (Windows 11 size at each scaling, the keyboard), `24` the hover highlight, `25` the first-run tour, `26` the one-step network window and its tick box, `30` an error inside the test itself (written to `<picture>.error.txt`; the test never opens WinForms' error window).
 
 Build.ps1 also guards two rules and stops the build if either is broken:
 
@@ -118,11 +118,11 @@ The same `TaskbarNet.exe` is in the installer and in the portable zip. Where it 
 | | Installed | Portable |
 |---|---|---|
 | Start with Windows ▸ On | yes | yes |
-| Start with Windows ▸ As administrator | yes | no: it explains why and offers the installer |
+| Show which apps use the network ▸ "Keep it this way each time I sign in" | yes (ticked to begin with) | no: it explains why and offers the installer |
 | Updates | downloads the new version and offers "Restart to update" | says a new version exists and opens the download page |
 | Settings | `%APPDATA%\TaskbarNet` (the install folder while running as administrator) | next to the app |
 
-**Why the administrator option is for the installed copy only.** That option creates a scheduled task that starts the app with full rights at every sign-in, which is what makes per-app network speed work from the moment you sign in. A program that starts with full rights must not be replaceable by other programs. Windows already guarantees that for Program Files: ordinary programs cannot change files there, and cannot swap the folder for another one either.
+**Why the administrator start is for the installed copy only.** Since 1.3.0 it is set up in one step: "Show which apps use the network..." restarts the app as administrator with `--relaunch --keep-admin`, and the new copy (which has the rights) makes the startup task, but only when it is the installed copy and really runs as administrator (`Meter.MakeTaskOnStart`). "Start with Windows" offers only Off and On; On keeps the administrator start for an installed copy that runs as administrator. The scheduled task starts the app with full rights at every sign-in, which is what makes per-app network speed work from the moment you sign in. A program that starts with full rights must not be replaceable by other programs. Windows already guarantees that for Program Files: ordinary programs cannot change files there, and cannot swap the folder for another one either.
 
 **The app never changes the permissions of any folder.** Until 1.1.1 it protected whatever folder it was started from, which could have locked somebody's Downloads or Desktop. That code is gone, and Build.ps1 stops the build if such a call comes back.
 
