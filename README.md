@@ -58,7 +58,7 @@ TaskbarNet puts the six numbers that answer most of those questions where you ca
 
 ## How to use it
 
-1. **Start TaskbarNet.** Two rows of numbers appear in the empty part of the taskbar, next to the clock.
+1. **Start TaskbarNet.** Two rows of numbers appear in the empty part of the taskbar, next to the clock. The first time, a short tour shows you around.
 2. **Read the numbers.** Top row: upload speed, CPU, RAM. Bottom row: download speed, GPU, VRAM. A number turns amber when it is high (80% or more) and red when it is very high (92% or more).
 3. **Point at a number** and wait half a second. A small popup shows the three apps using the most of it.
 4. **Drag the meter** left or right to move it. It will not cover your taskbar buttons.
@@ -83,7 +83,7 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
 - **Show only what you want.** Turn the network, CPU and GPU, or RAM and VRAM columns on or off, and pick how often the numbers update (every 0.5, 1 or 2 seconds).
 - **Start it with Windows,** so it is always there.
 - **Copy the readings** to paste into a message or a note.
-- **Stay up to date.** **About TaskbarNet...** shows which version you have, checks for a newer one, and shows what's new.
+- **Stay up to date.** **About TaskbarNet...** shows which version you have, checks for a newer one, and shows what's new. It can also show the tour again.
 
 ### Screenshots
 
@@ -94,7 +94,11 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
   </tr>
   <tr>
     <td width="50%" align="center"><img src="docs/images/menu.png" alt="The right-click menu: Network connection, Display, Position, Copy readings, Start with Windows, Show which apps use the network, About TaskbarNet, Exit. Beside it, the Display list with its tick boxes"><br><sub><b>Right-click menu.</b> Everything you can change, in plain words.</sub></td>
-    <td width="50%" align="center"><img src="docs/images/about.png" alt="The About window: the icon, TaskbarNet, the version, Created by Ali Chehade Farhat, the line You have the latest version, and a Check for updates button"><br><sub><b>About.</b> Your version, updates and what's new.</sub></td>
+    <td width="50%" align="center"><img src="docs/images/about.png" alt="The About window: the icon, TaskbarNet, the version, Created by Ali Chehade Farhat, the line You have the latest version, a Check for updates button, and links to what's new and the tour"><br><sub><b>About.</b> Your version, updates, what's new and the tour.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/tour.png" alt="A small card above the taskbar: Point at any number to see the top three apps using it. Skip tour, five step dots, Back and Next"><br><sub><b>First-run tour.</b> A few short steps the first time you start it.</sub></td>
+    <td width="50%" align="center"><img src="docs/images/network.png" alt="The window Show which apps use the network, with a ticked box Keep it this way each time I sign in, and the buttons Restart as administrator and Cancel"><br><sub><b>Network apps in one step.</b> One window, one permission question.</sub></td>
   </tr>
 </table>
 
@@ -143,7 +147,7 @@ If you used the installer: open Windows **Settings**, then **Apps**, then **Inst
 - GPU temperature shows on NVIDIA cards only.
 - AMD graphics memory is experimental until someone has tried it on an AMD card. If you have one, [tell me how it goes](https://github.com/alistotleLB/TaskbarNet/issues).
 - When the Start menu opens, its animation can cover the meter for a moment.
-- **Start with Windows ▸ As administrator** is only offered by the installed version, which lives in a folder that Windows protects. A copy without an installer (the portable one, or one you built yourself) offers **On** and **Off**, and does not update itself.
+- Keeping administrator rights each time you sign in (the tick box under **Show which apps use the network...**) is only offered by the installed version, which lives in a folder that Windows protects. A copy without an installer (the portable one, or one you built yourself) can still restart as administrator until you sign out, and does not update itself.
 
 ## Build it yourself
 

@@ -2,7 +2,7 @@
 
 Only what you would notice. The newest version is first.
 
-## 1.3.0
+## 1.3.0 (3 December 2026)
 
 - A quick tour: the first time you start TaskbarNet, a few short steps show you around. Replay it from About.
 - Network apps in one step: "Show which apps use the network" restarts it with the rights it needs, and can keep it that way.
