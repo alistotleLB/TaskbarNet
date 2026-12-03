@@ -269,9 +269,38 @@ static class Native {
     [DllImport("gdi32.dll")] public static extern bool GdiFlush();
     [DllImport("user32.dll", SetLastError=true)] public static extern bool UpdateLayeredWindow(IntPtr window, IntPtr dst, ref Position position, ref Dimensions size, IntPtr src, ref Position origin, uint key, ref Blend blend, uint flags);
 }
-// Finds the graphics adapter with the most dedicated memory (the same one NVML reports VRAM for),
-// so GPU and VRAM figures can ignore an integrated GPU.
+// Lists the PC's graphics adapters and picks the main one: the adapter with the most memory of its own
+// (the same one NVML reports VRAM for), so GPU and VRAM figures can ignore an integrated GPU beside a real card.
 public static class GpuAdapter {
+    public sealed class Info {
+        public string Key, Name;
+        public uint Vendor;
+        public ulong Dedicated, Shared;
+        public bool IsNvidia { get { return Vendor == 0x10DE; } }
+        public bool IsAmd { get { return Vendor == 0x1002 || Vendor == 0x1022; } }
+        // Integrated graphics have little or no memory of their own and borrow system RAM, so their "VRAM"
+        // is everything they hold against everything they may take (Task Manager's "GPU memory" line).
+        public bool UsesShared { get { return Dedicated < SharedBelow; } }
+        public ulong Total { get { return UsesShared ? Dedicated + Shared : Dedicated; } }
+    }
+    public const ulong SharedBelow = 1UL << 30;   // under 1 GB of its own memory = integrated graphics
+    static List<Info> all = new List<Info>();
+    static Info main;
+    public static Info Main { get { Detect(); return main; } }
+    public static Info[] All { get { Detect(); return all.ToArray(); } }
+    // Test hook (--vram-probe and the screenshot helper): read another adapter through the meter's own code.
+    public static void Use(Info adapter) { Detect(); main = adapter; }
+    public static Info Pick(IEnumerable<Info> adapters) {
+        Info best = null;
+        foreach (Info a in adapters)
+            if (best == null || a.Dedicated > best.Dedicated || (a.Dedicated == best.Dedicated && a.Shared > best.Shared)) best = a;
+        return best;
+    }
+    public static string CleanName(string description) {
+        string text = (description ?? "").Replace("(R)", "").Replace("(TM)", "").Replace("(tm)", "").Replace("NVIDIA GeForce ", "").Replace("NVIDIA ", "").Replace("AMD Radeon", "Radeon");
+        while (text.Contains("  ")) text = text.Replace("  ", " ");
+        return text.Trim();
+    }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Desc1 {
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
         public uint VendorId, DeviceId, SubSysId, Revision;
@@ -295,15 +324,17 @@ public static class GpuAdapter {
     [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid id, out IntPtr factory);
     static readonly object gate = new object();
     static bool detected;
-    static string key, name;
     // Performance-counter instance names identify adapters as "luid_0xHIGH_0xLOW".
     public static string Format(int high, uint low) { return "luid_0x" + high.ToString("X8", CultureInfo.InvariantCulture) + "_0x" + low.ToString("X8", CultureInfo.InvariantCulture); }
-    public static string Key { get { Detect(); return key; } }
-    public static string ShortName { get { Detect(); return name; } }
-    static void Detect() {
-        lock (gate) {
-            if (detected) return;
-            detected = true;
+    public static string Key { get { Info adapter = Main; return adapter != null ? adapter.Key : null; } }
+    public static string ShortName { get { Info adapter = Main; return adapter != null && adapter.Name.Length > 0 ? adapter.Name : null; } }
+    static void Detect() { lock (gate) { if (detected) return; detected = true; Enumerate(); } }
+    // A graphics driver restart or update gives the adapters new ids, so the list can be read again.
+    public static void Redetect() { lock (gate) { detected = true; Enumerate(); } }
+    // Leaves the previous list in place if Windows cannot be asked.
+    static void Enumerate() {
+        {
+            List<Info> found = new List<Info>();
             IFactory1 factory = null;
             try {
                 Guid id = typeof(IFactory1).GUID;
@@ -311,21 +342,27 @@ public static class GpuAdapter {
                 if (CreateDXGIFactory1(ref id, out raw) != 0 || raw == IntPtr.Zero) return;
                 factory = (IFactory1)Marshal.GetObjectForIUnknown(raw);
                 Marshal.Release(raw);
-                ulong best = 0;
                 for (uint index = 0; index < 16; index++) {
                     IAdapter1 adapter;
                     if (factory.EnumAdapters1(index, out adapter) != 0 || adapter == null) break;
                     try {
                         Desc1 desc;
-                        if (adapter.GetDesc1(out desc) == 0 && (desc.Flags & 2) == 0 && desc.DedicatedVideoMemory.ToUInt64() > best) {
-                            best = desc.DedicatedVideoMemory.ToUInt64();
-                            key = Format(desc.LuidHigh, desc.LuidLow);
-                            name = (desc.Description ?? "").Replace("NVIDIA GeForce ", "").Replace("NVIDIA ", "").Replace("AMD Radeon ", "Radeon ").Trim();
+                        // Flag 2 marks a software adapter (Microsoft Basic Render Driver), which is not a graphics card.
+                        if (adapter.GetDesc1(out desc) == 0 && (desc.Flags & 2) == 0) {
+                            Info info = new Info();
+                            info.Key = Format(desc.LuidHigh, desc.LuidLow);
+                            info.Name = CleanName(desc.Description);
+                            info.Vendor = desc.VendorId;
+                            // Memory that is the card's alone: its own chips plus any RAM set aside for it at start-up.
+                            info.Dedicated = desc.DedicatedVideoMemory.ToUInt64() + desc.DedicatedSystemMemory.ToUInt64();
+                            info.Shared = desc.SharedSystemMemory.ToUInt64();
+                            found.Add(info);
                         }
                     } finally { Marshal.ReleaseComObject(adapter); }
                 }
-            } catch (Exception) { key = null; name = null; }
+            } catch (Exception) { return; }
             finally { if (factory != null) Marshal.ReleaseComObject(factory); }
+            all = found; main = Pick(found);
         }
     }
 }
@@ -407,6 +444,7 @@ public sealed class HardwareUsage {
             engines.TryGetValue(engine, out usage);
             engines[engine] = usage + entry.Value;
         }
+        if (engines.Count == 0 && adapterKey != null) AdapterMissed();
         return engines.Count == 0 ? "—" : Percent(engines.Values.Max());
     }
     [DllImport("kernel32.dll")]
@@ -425,7 +463,69 @@ public sealed class HardwareUsage {
         RamTotal = status.TotalPhysical; RamUsed = status.TotalPhysical - status.AvailablePhysical;
         return Percent(100.0 * RamUsed / RamTotal);
     }
-    string ReadVram() {
+    IntPtr memoryQuery, memoryDedicated, memoryShared;
+    long memoryRetryAt, redetectAt;
+    int adapterMisses;
+    // Five readings in a row found nothing for the main card: its id has probably changed (driver restarted
+    // or updated), so find the cards again. At most once a minute.
+    void AdapterMissed() {
+        if (++adapterMisses < 5 || Stopwatch.GetTimestamp() < redetectAt) return;
+        adapterMisses = 0; redetectAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60;
+        GpuAdapter.Redetect();
+    }
+    // Adds up the counter instances that belong to one adapter ("luid_0x…_0x…_phys_N").
+    public static double SumFor(Dictionary<string, double> values, string adapterKey, out bool found) {
+        double sum = 0; found = false;
+        foreach (KeyValuePair<string, double> entry in values)
+            if (entry.Key.IndexOf(adapterKey, StringComparison.OrdinalIgnoreCase) >= 0) { sum += entry.Value; found = true; }
+        return sum;
+    }
+    // Graphics memory for any brand, from Windows' own "GPU Adapter Memory" counters (what Task Manager shows).
+    bool ReadVramWindows(GpuAdapter.Info adapter, out ulong used, out ulong total) {
+        used = 0; total = 0;
+        if (adapter == null || adapter.Key == null || adapter.Total == 0) return false;
+        if (memoryQuery == IntPtr.Zero) {
+            // The counters can be missing right after sign-in; try again once a minute, not every second.
+            if (memoryRetryAt != 0 && Stopwatch.GetTimestamp() < memoryRetryAt) return false;
+            memoryRetryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60;
+            IntPtr query, dedicated, shared;
+            if (PdhOpenQueryW(null, IntPtr.Zero, out query) != 0) return false;
+            if (PdhAddEnglishCounterW(query, @"\GPU Adapter Memory(*)\Dedicated Usage", IntPtr.Zero, out dedicated) != 0 ||
+                PdhAddEnglishCounterW(query, @"\GPU Adapter Memory(*)\Shared Usage", IntPtr.Zero, out shared) != 0) { PdhCloseQuery(query); return false; }
+            memoryQuery = query; memoryDedicated = dedicated; memoryShared = shared;
+        }
+        if (PdhCollectQueryData(memoryQuery) != 0) return false;
+        bool found, foundShared = false;
+        double own = SumFor(ReadCounterArray(memoryDedicated), adapter.Key, out found);
+        double borrowed = adapter.UsesShared ? SumFor(ReadCounterArray(memoryShared), adapter.Key, out foundShared) : 0;
+        if (!found && !foundShared) { AdapterMissed(); return false; }
+        adapterMisses = 0;
+        total = adapter.Total;
+        used = Math.Min((ulong)Math.Max(0, own + borrowed), total);
+        return true;
+    }
+    public volatile bool VramShared;   // the VRAM figures are memory shared with RAM (integrated graphics)
+    public string ReadVramNow(bool windowsOnly) { return ReadVram(windowsOnly); }
+    // NVIDIA cards keep their own driver's figures (and temperature); every other card, and an NVIDIA
+    // card whose driver library cannot be used, goes through Windows.
+    string ReadVram(bool windowsOnly) {
+        GpuAdapter.Info adapter = GpuAdapter.Main;
+        if (!windowsOnly && !nvmlMissing && (adapter == null || adapter.IsNvidia)) {
+            string value = "—";
+            try { value = ReadVramNvidia(); }
+            catch (DllNotFoundException) { nvmlMissing = true; }
+            catch (EntryPointNotFoundException) { nvmlMissing = true; }
+            catch (BadImageFormatException) { nvmlMissing = true; }
+            catch (Exception) { }
+            if (value != "—") { VramShared = false; return value; }
+        }
+        GpuTemperature = -1;
+        ulong used, total;
+        if (!ReadVramWindows(adapter, out used, out total)) return "—";
+        VramUsed = used; VramTotal = total; VramShared = adapter.UsesShared;
+        return Percent(100.0 * used / total);
+    }
+    string ReadVramNvidia() {
         if (!nvmlReady) {
             if (!nvmlLoaded) {
                 if (!LoadNvml()) { nvmlMissing = true; return "—"; }
@@ -498,14 +598,7 @@ public sealed class HardwareUsage {
             try {
                 try { Cpu = ReadCpu(); } catch (Exception) { Cpu = "—"; lastTotal = 0; }
                 try { Ram = ReadRam(); } catch (Exception) { Ram = "—"; }
-                if (nvmlMissing) Vram = "—";
-                else {
-                    try { Vram = ReadVram(); }
-                    catch (DllNotFoundException) { nvmlMissing = true; Vram = "—"; }
-                    catch (EntryPointNotFoundException) { nvmlMissing = true; Vram = "—"; }
-                    catch (BadImageFormatException) { nvmlMissing = true; Vram = "—"; }
-                    catch (Exception) { Vram = "—"; }
-                }
+                try { Vram = ReadVram(false); } catch (Exception) { Vram = "—"; }
                 try { Gpu = ReadGpu(); } catch (Exception) { Gpu = "—"; lastGpu.Clear(); }
             } catch (Exception) { }
             finally { Interlocked.Exchange(ref busy, 0); }
@@ -598,10 +691,10 @@ public sealed class NetworkTrace {
                 result = StartTraceW(out session, SessionName, properties);
             }
             Marshal.FreeHGlobal(properties);
-            if (result != 0) { session = 0; return result == 5 ? "Per-app network needs administrator rights" : "Network tracing failed (code " + result.ToString(CultureInfo.InvariantCulture) + ")"; }
+            if (result != 0) { session = 0; return result == 5 ? "Per-app network needs administrator rights" : "Couldn't start per-app tracking (Windows error " + result.ToString(CultureInfo.InvariantCulture) + ")."; }
             Guid provider = Provider;
             result = EnableTraceEx2(session, ref provider, 1, 4, ulong.MaxValue, 0, 0, IntPtr.Zero);
-            if (result != 0) { StopLocked(); return "Network tracing failed (code " + result.ToString(CultureInfo.InvariantCulture) + ")"; }
+            if (result != 0) { StopLocked(); return "Couldn't start per-app tracking (Windows error " + result.ToString(CultureInfo.InvariantCulture) + ")."; }
             logfile = Marshal.AllocHGlobal(448);
             Zero(logfile, 448);
             namePtr = Marshal.StringToHGlobalUni(SessionName);
@@ -714,7 +807,8 @@ public sealed class ProcessUsage {
         List<UsageRow> rows = new List<UsageRow>();
         foreach (KeyValuePair<string, Group> entry in groups.Where(g => g.Value.Sum >= minimum).OrderByDescending(g => g.Value.Sum).Take(3)) {
             UsageRow row = new UsageRow();
-            row.Name = entry.Value.Count > 1 ? entry.Key + " (" + entry.Value.Count.ToString(CultureInfo.InvariantCulture) + ")" : entry.Key;
+            // "chrome ×18" = 18 processes; "chrome (18)" was read as 18%.
+            row.Name = entry.Value.Count > 1 ? entry.Key + " ×" + entry.Value.Count.ToString(CultureInfo.InvariantCulture) : entry.Key;
             row.Value = format(entry.Value.Sum);
             row.Fraction = fullScale > 0 ? Math.Max(0, Math.Min(1, entry.Value.Sum / fullScale)) : 0;
             rows.Add(row);
@@ -790,13 +884,14 @@ public sealed class ProcessUsage {
         }
     }
     static string MegabytesPerSecond(double value) { return value.ToString("0.00", CultureInfo.InvariantCulture) + " MB/s"; }
-    public List<UsageRow> Network(NetworkTrace trace, bool upload) {
+    public List<UsageRow> Network(NetworkTrace trace, bool upload, double totalMegabytes) {
         Dictionary<int, double> rates = trace.Rate(upload);
         Dictionary<int, string> cache = new Dictionary<int, string>();
         Dictionary<string, Group> groups = new Dictionary<string, Group>();
         foreach (KeyValuePair<int, double> entry in rates) Add(groups, PidName(entry.Key, cache), entry.Value / 1000000.0);
-        double largest = groups.Count > 0 ? groups.Values.Max(g => g.Sum) : 0;
-        return Top(groups, MegabytesPerSecond, largest, 0.005);
+        // Bars are each app's share of the whole speed shown in the title (never less than the apps add up to).
+        double whole = Math.Max(totalMegabytes, groups.Values.Sum(g => g.Sum));
+        return Top(groups, MegabytesPerSecond, whole, 0.005);
     }
     public List<UsageRow> Vram(double totalBytes, double usedBytes) {
         Dictionary<int, double> perProcess = new Dictionary<int, double>();
@@ -896,6 +991,11 @@ sealed class FluentMenuRenderer : ToolStripRenderer {
     protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) {
         Rectangle r = e.ImageRectangle;
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        if (Meter.PickOne.Equals(e.Item.Tag)) {
+            float d = r.Height * 0.38f;
+            using (SolidBrush dot = new SolidBrush(Fluent.Accent(Dark))) e.Graphics.FillEllipse(dot, r.X + (r.Width - d) / 2f, r.Y + (r.Height - d) / 2f, d, d);
+            return;
+        }
         using (Pen pen = new Pen(Fluent.Accent(Dark), Math.Max(1.5f, r.Height / 9f))) {
             pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
             e.Graphics.DrawLines(pen, new[] { new PointF(r.X + r.Width * 0.2f, r.Y + r.Height * 0.52f), new PointF(r.X + r.Width * 0.42f, r.Y + r.Height * 0.74f), new PointF(r.X + r.Width * 0.82f, r.Y + r.Height * 0.3f) });
@@ -904,7 +1004,8 @@ sealed class FluentMenuRenderer : ToolStripRenderer {
 }
 // Small non-activating popup that lists the top applications for the hovered meter value.
 public sealed class HoverCard : Form {
-    string title = "", note = "", footer = "";
+    string title = "", detail = "", note = "", footer = "";
+    bool notice;
     List<UsageRow> rows = new List<UsageRow>();
     Font font, bold;
     float fontPx;
@@ -927,7 +1028,9 @@ public sealed class HoverCard : Form {
         base.Dispose(disposing);
     }
     public void SetContent(string titleText, List<UsageRow> usageRows, string noteText, string footerText, float px, bool lightTheme, float scale) {
-        title = titleText; rows = usageRows; note = noteText; footer = footerText ?? ""; light = lightTheme;
+        int cut = titleText.IndexOf('\n');
+        title = cut < 0 ? titleText : titleText.Substring(0, cut); detail = cut < 0 ? "" : " · " + titleText.Substring(cut + 1);
+        notice = false; rows = usageRows; note = noteText; footer = footerText ?? ""; light = lightTheme;
         ApplyCorners();
         if (font == null || Math.Abs(px - fontPx) > 0.1f) {
             if (font != null) { font.Dispose(); bold.Dispose(); }
@@ -944,13 +1047,19 @@ public sealed class HoverCard : Form {
         }
         nameW = Math.Min(nameW, (int)(220 * scale));
         valueWidth = valueW;
-        int titleW = TextRenderer.MeasureText(title, bold, Size.Empty, flags).Width;
+        int titleW = TextRenderer.MeasureText(title, bold, Size.Empty, flags).Width + (detail.Length > 0 ? TextRenderer.MeasureText(detail, font, Size.Empty, flags).Width : 0);
         int noteW = rows.Count == 0 ? TextRenderer.MeasureText(note, font, Size.Empty, flags).Width : 0;
         if (footer.Length > 0) noteW = Math.Max(noteW, TextRenderer.MeasureText(footer, font, Size.Empty, flags).Width);
         int content = Math.Max(Math.Max(titleW, nameW + (int)(18 * scale) + valueW), Math.Max(noteW, (int)(170 * scale)));
         int lines = rows.Count > 0 ? rows.Count : 1;
         int width = content + pad * 2, height = pad + rowHeight + headGap + lines * rowHeight + (footer.Length > 0 ? headGap + rowHeight : 0) + pad;
         if (width != Width || height != Height) Size = new Size(width, height);
+    }
+    // One short line and nothing else, for a confirmation such as "Copied".
+    public void SetNotice(string text, float px, bool lightTheme, float scale) {
+        SetContent(text, new List<UsageRow>(), "", "", px, lightTheme, scale);
+        notice = true;
+        Size = new Size(TextRenderer.MeasureText(title, bold, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + pad * 2, rowHeight + pad);
     }
     protected override void OnPaint(PaintEventArgs e) {
         if (font == null) return;
@@ -962,7 +1071,12 @@ public sealed class HoverCard : Form {
         TextFormatFlags left = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
         TextFormatFlags right = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.Right;
         int inner = Width - pad * 2;
+        if (notice) { TextRenderer.DrawText(g, title, bold, ClientRectangle, ink, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter); return; }
         TextRenderer.DrawText(g, title, bold, new Rectangle(pad, pad, inner, rowHeight), ink, left);
+        if (detail.Length > 0) {
+            int lead = TextRenderer.MeasureText(g, title, bold, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+            TextRenderer.DrawText(g, detail, font, new Rectangle(pad + lead, pad, Math.Max(0, inner - lead), rowHeight), dim, left);
+        }
         int top = pad + rowHeight + headGap;
         using (Pen line = new Pen(Fluent.Line(dark))) g.DrawLine(line, pad, top - headGap / 2, Width - pad, top - headGap / 2);
         if (rows.Count == 0) TextRenderer.DrawText(g, note, font, new Rectangle(pad, top, inner, rowHeight), dim, left);
@@ -1010,7 +1124,8 @@ public class Meter : Form {
     readonly HardwareUsage hardware;
     int hardwareWidth, memoryWidth, valueWidthCache, arrowWidthCache;
     int neededValue, neededHardware, neededMemory, shrinkValue, shrinkHardware, shrinkMemory;
-    int gapPx = 2, outerPx = 2, colGapPx = 4;
+    // innerPx: label to its own number. colGapPx: between the three groups. Labels end on one line (labelHardware / labelMemory wide).
+    int innerPx = 4, outerPx = 2, colGapPx = 12, labelHardware, labelMemory;
     // Widen immediately, but only narrow after the smaller size has lasted (~5 s), so the meter does not jitter.
     internal static int Settle(int needed, int current, ref int shrink) {
         if (needed > current || current == 0) { shrink = 0; return needed; }
@@ -1421,15 +1536,20 @@ public class Meter : Form {
         SaveSettings(); lastSync = 0;
         foreach (Meter m in new[] { this }.Concat(secondaries)) { m.lastRenderKey = null; m.lastMeasureKey = null; m.Place(); }
     }
-    ToolStripMenuItem Choice(string text, bool on, Action choose) { return Toggle(text, on, choose); }
+    // Pick-one lists are marked with a dot, on/off switches with a tick, as Windows does.
+    internal const string PickOne = "pick-one";
+    ToolStripMenuItem Choice(string text, bool on, Action choose) { ToolStripMenuItem item = Toggle(text, on, choose); item.Tag = PickOne; return item; }
     void AddInterval(ToolStripMenuItem parent, string text, int milliseconds) {
         parent.DropDownItems.Add(Choice(text, settings.Interval == milliseconds, delegate { settings.Interval = milliseconds; timer.Interval = milliseconds; sampler.Reset(); }));
     }
     void CopyStats() {
-        string vram = hardware.Vram + (hardware.VramTotal > 0 ? " (" + ProcessUsage.Bytes(hardware.VramUsed) + " of " + ProcessUsage.Bytes(hardware.VramTotal) + ")" : "");
-        string text = "TaskbarNet " + Program.Version + "\r\nAdapter: " + rate.Name + "\r\nUpload: " + Format(rate.Up) + " MB/s\r\nDownload: " + Format(rate.Down) + " MB/s\r\nCPU: " + hardware.Cpu + "\r\nGPU: " + hardware.Gpu +
+        string vram = hardware.Vram + (hardware.VramTotal > 0 ? " (" + ProcessUsage.Bytes(hardware.VramUsed) + " of " + ProcessUsage.Bytes(hardware.VramTotal) + (hardware.VramShared ? " shared" : "") + ")" : "");
+        string text = "TaskbarNet " + Program.Version + "\r\nConnection: " + rate.Name + "\r\nUpload: " + Format(rate.Up) + " MB/s\r\nDownload: " + Format(rate.Down) + " MB/s\r\nCPU: " + hardware.Cpu + "\r\nGPU: " + hardware.Gpu +
             "\r\nGPU name: " + (GpuAdapter.ShortName ?? hardware.MainGpu) + (GpuTemperatureText().Length > 0 ? "\r\nGPU temperature: " + GpuTemperatureText() : "") + "\r\n" + TodayText() + "\r\nRAM: " + hardware.Ram + " (" + ProcessUsage.Bytes(hardware.RamUsed) + " of " + ProcessUsage.Bytes(hardware.RamTotal) + ")\r\nVRAM: " + vram;
-        try { Clipboard.SetText(text); } catch (Exception) { }
+        // Say what happened: the menu has closed by now and nothing else shows that the copy worked.
+        bool copied = false;
+        try { Clipboard.SetText(text); copied = true; } catch (Exception) { }
+        ShowNotice(copied ? "Copied" : "Couldn't copy");
     }
     void OpenFolder() {
         try { Process opened = Process.Start("explorer.exe", "\"" + AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\') + "\""); if (opened != null) opened.Dispose(); }
@@ -1440,26 +1560,26 @@ public class Meter : Form {
         while (menu.Items.Count > 0) { ToolStripItem item = menu.Items[0]; menu.Items.RemoveAt(0); item.Dispose(); }
         fluent.Dark = !DarkText();
         ToolStripMenuItem title = new ToolStripMenuItem("TaskbarNet " + Program.Version + "   ↑ " + Format(rate.Up) + "  ↓ " + Format(rate.Down) + " MB/s"); title.Enabled = false; menu.Items.Add(title);
+        if (HiddenReason(placement).Length > 0) { ToolStripMenuItem why = new ToolStripMenuItem(HiddenReason(placement)); why.Enabled = false; menu.Items.Add(why); }
         ToolStripMenuItem current = new ToolStripMenuItem(rate.Name + (isAdmin ? "  ·  administrator" : "")); current.Enabled = false; menu.Items.Add(current);
         menu.Items.Add(new ToolStripSeparator());
 
-        ToolStripMenuItem adapters = new ToolStripMenuItem("Network adapter");
-        AddAdapter(adapters, "Automatic (one physical adapter)", "auto");
-        AddAdapter(adapters, "All physical adapters (combined)", "physical");
+        ToolStripMenuItem adapters = new ToolStripMenuItem("Network connection");
+        AddAdapter(adapters, "Automatic (recommended)", "auto");
+        AddAdapter(adapters, "All connections added together", "physical");
         adapters.DropDownItems.Add(new ToolStripSeparator());
         foreach (NetworkInterface n in adapterCache.OrderBy(n => n.OperationalStatus == OperationalStatus.Up ? 0 : 1).ThenBy(n => n.Name))
             AddAdapter(adapters, n.Name + (n.OperationalStatus == OperationalStatus.Up ? "" : " (disconnected)"), n.Id);
         menu.Items.Add(adapters);
 
         ToolStripMenuItem display = new ToolStripMenuItem("Display");
-        ToolStripMenuItem columns = new ToolStripMenuItem("Show");
         int visible = ColumnCount();
-        ToolStripMenuItem showNet = Toggle("Upload / download", settings.ShowNetwork, delegate { settings.ShowNetwork = !settings.ShowNetwork; });
-        ToolStripMenuItem showHw = Toggle("CPU / GPU", settings.ShowCpuGpu, delegate { settings.ShowCpuGpu = !settings.ShowCpuGpu; });
-        ToolStripMenuItem showMem = Toggle("RAM / VRAM", settings.ShowMemory, delegate { settings.ShowMemory = !settings.ShowMemory; });
+        ToolStripMenuItem showNet = Toggle("Show upload and download", settings.ShowNetwork, delegate { settings.ShowNetwork = !settings.ShowNetwork; });
+        ToolStripMenuItem showHw = Toggle("Show CPU and GPU", settings.ShowCpuGpu, delegate { settings.ShowCpuGpu = !settings.ShowCpuGpu; });
+        ToolStripMenuItem showMem = Toggle("Show RAM and VRAM", settings.ShowMemory, delegate { settings.ShowMemory = !settings.ShowMemory; });
         if (visible <= 1) { foreach (ToolStripMenuItem one in new[] { showNet, showHw, showMem }) if (one.Checked) one.Enabled = false; }
-        columns.DropDownItems.Add(showNet); columns.DropDownItems.Add(showHw); columns.DropDownItems.Add(showMem);
-        display.DropDownItems.Add(columns);
+        display.DropDownItems.Add(showNet); display.DropDownItems.Add(showHw); display.DropDownItems.Add(showMem);
+        display.DropDownItems.Add(new ToolStripSeparator());
         ToolStripMenuItem speed = new ToolStripMenuItem("Update speed");
         AddInterval(speed, "Fast (0.5 s)", 500); AddInterval(speed, "Normal (1 s)", 1000); AddInterval(speed, "Slow (2 s)", 2000);
         display.DropDownItems.Add(speed);
@@ -1468,9 +1588,9 @@ public class Meter : Form {
         colour.DropDownItems.Add(Choice("Light text (dark taskbar)", !settings.AutoTheme && !settings.Light, delegate { settings.AutoTheme = false; settings.Light = false; }));
         colour.DropDownItems.Add(Choice("Dark text (light taskbar)", !settings.AutoTheme && settings.Light, delegate { settings.AutoTheme = false; settings.Light = true; }));
         display.DropDownItems.Add(colour);
-        display.DropDownItems.Add(Toggle("Amber / red warnings at high load", settings.ColorAlerts, delegate { settings.ColorAlerts = !settings.ColorAlerts; }));
-        display.DropDownItems.Add(Toggle("Hover details (top 3 apps)", settings.HoverDetails, delegate { settings.HoverDetails = !settings.HoverDetails; }));
-        display.DropDownItems.Add(Toggle("Show on all monitors' taskbars", settings.AllTaskbars, delegate { settings.AllTaskbars = !settings.AllTaskbars; }));
+        display.DropDownItems.Add(Toggle("Colour high readings amber and red", settings.ColorAlerts, delegate { settings.ColorAlerts = !settings.ColorAlerts; }));
+        display.DropDownItems.Add(Toggle("Show top 3 apps when I point at a number", settings.HoverDetails, delegate { settings.HoverDetails = !settings.HoverDetails; }));
+        display.DropDownItems.Add(Toggle("Show on every screen's taskbar", settings.AllTaskbars, delegate { settings.AllTaskbars = !settings.AllTaskbars; }));
         display.DropDownItems.Add(new ToolStripSeparator());
         ToolStripMenuItem defaults = new ToolStripMenuItem("Restore display defaults");
         defaults.Click += delegate {
@@ -1491,14 +1611,14 @@ public class Meter : Form {
         menu.Items.Add(new ToolStripSeparator());
 
         menu.Items.Add("Connection details…", null, delegate { Details(); });
-        menu.Items.Add("Copy current stats", null, delegate { CopyStats(); });
+        menu.Items.Add("Copy readings", null, delegate { CopyStats(); });
         menu.Items.Add("Open app folder", null, delegate { OpenFolder(); });
         menu.Items.Add(new ToolStripSeparator());
 
         ToolStripMenuItem startup = new ToolStripMenuItem("Start with Windows");
         bool task = startupTask, run = StartupEnabled();
         ToolStripMenuItem off = Choice("Off", !task && !run, delegate { SetStartup("off"); });
-        ToolStripMenuItem normal = Choice("Normal", !task && run, delegate { SetStartup("normal"); });
+        ToolStripMenuItem normal = Choice("On", !task && run, delegate { SetStartup("normal"); });
         ToolStripMenuItem elevated = Choice(isAdmin ? "As administrator (per-app network)" : "As administrator (restart as administrator first)", task, delegate { SetStartup("admin"); });
         elevated.Enabled = isAdmin;
         if (task && !isAdmin) { off.Enabled = false; normal.Enabled = false; }
@@ -1535,7 +1655,7 @@ public class Meter : Form {
         }
     }
     void AddAdapter(ToolStripMenuItem parent, string name, string id) {
-        ToolStripMenuItem item = new ToolStripMenuItem(name); item.Checked = settings.Adapter == id;
+        ToolStripMenuItem item = new ToolStripMenuItem(name); item.Checked = settings.Adapter == id; item.Tag = PickOne;
         item.Click += delegate { ChooseAdapter(id); }; parent.DropDownItems.Add(item);
     }
     void Details() {
@@ -1561,9 +1681,14 @@ public class Meter : Form {
         }
         if (lastUsageSave == 0) lastUsageSave = nowStamp;
         else if (nowStamp - lastUsageSave > Stopwatch.Frequency * 300) { lastUsageSave = nowStamp; SaveSettings(); }
-        string trayText = "Upload: " + Format(rate.Up) + " MB/s  Download: " + Format(rate.Down) + " MB/s";
-        tray.Text = trayText.Substring(0, Math.Min(63, trayText.Length));
         Place();
+        // Windows cuts tooltips at 63 characters. A screen reader reads this, so it carries every reading;
+        // when the meter cannot be shown it says why instead, because otherwise the app just looks dead.
+        string hidden = HiddenReason(placement);
+        string trayText = hidden.Length > 0 ? "TaskbarNet · " + hidden
+            : "↑" + RateText(rate.Up) + " ↓" + RateText(rate.Down) + " MB/s, CPU " + hardware.Cpu + ", GPU " + hardware.Gpu + ", RAM " + hardware.Ram + ", VRAM " + hardware.Vram;
+        trayText = trayText.Substring(0, Math.Min(63, trayText.Length));
+        if (tray.Text != trayText) tray.Text = trayText;
         if (statusPath != null && ++tick % 2 == 0) {
             try { File.WriteAllText(statusPath, "time=" + DateTime.Now.ToString("o") + "\nadapter=" + rate.Name + "\nuploadMBps=" + Format(rate.Up) + "\ndownloadMBps=" + Format(rate.Down) + "\nvisible=" + Visible + "\nbounds=" + Bounds + "\nplacement=" + placement + "\nerror=" + rate.Error); } catch { }
         }
@@ -1622,8 +1747,25 @@ public class Meter : Form {
         if (column == 1) return (hwLeft + hwRight) / 2;
         return (netLeft + netRight) / 2;
     }
+    // Plain words for why the meter is not on the taskbar; empty while it is showing.
+    public static string HiddenReason(string placement) {
+        switch (placement) {
+            case "No empty taskbar space": return "Hidden: no free space on the taskbar";
+            case "Fullscreen app": return "Hidden while a full-screen app is in front";
+            case "Waiting for taskbar layout": return "Waiting for Windows to report the taskbar";
+            case "Taskbar hidden": return "Hidden while the taskbar is hidden";
+            case "Vertical taskbar unsupported": return "Hidden: side taskbars aren't supported";
+            case "Taskbar unavailable": return "Hidden: Windows has no taskbar right now";
+            default: return "";
+        }
+    }
     void HoverTick() {
         long now = Stopwatch.GetTimestamp();
+        if (noticeUntil != 0) {
+            if (now < noticeUntil) return;
+            noticeUntil = 0; hoverCell = -1;
+            if (card.Visible) card.Hide();
+        }
         int cell = -1;
         if (Visible && IsHandleCreated && !menuOpen && !dragging && settings.HoverDetails && Bounds.Contains(Cursor.Position)) cell = HitCell(Cursor.Position);
         if (cell != hoverCell) {
@@ -1645,6 +1787,10 @@ public class Meter : Form {
         }
     }
     const string AdminNote = "Needs administrator: right-click ▸ restart as administrator";
+    // AMD graphics memory is new and has never been run on a real AMD card (Ali, 2026-12-03: label it Experimental).
+    public static string VramFootnote(GpuAdapter.Info adapter, string reading) {
+        return adapter != null && adapter.IsAmd && reading != "—" ? "Experimental: not yet tested on AMD cards" : "";
+    }
     void StartQuery(int cell) {
         querying = true;
         int generation = hoverGeneration;
@@ -1655,14 +1801,15 @@ public class Meter : Form {
                 if (cell < 2) {
                     string error = network.Start();
                     if (error != null) note = error;
-                    else rows = usage.Network(network, cell == 0);
+                    else rows = usage.Network(network, cell == 0, cell == 0 ? rate.Up : rate.Down);
                 }
                 else if (cell == 2) rows = usage.Cpu();
                 else if (cell == 3) rows = usage.Gpu();
                 else if (cell == 4) rows = usage.Memory(ramTotal);
+                else if (hardware.Vram == "—") { rows = new List<UsageRow>(); note = "Windows isn't reporting graphics memory for this card."; }
                 else rows = usage.Vram(vramTotal, vramUsed);
-                if (rows != null && rows.Count == 0) note = "No significant activity";
-            } catch (Exception) { rows = null; note = "Usage data is unavailable"; }
+                if (rows != null && rows.Count == 0 && note.Length == 0) note = "No significant activity";
+            } catch (Exception) { rows = null; note = "Couldn't read this just now."; }
             try {
                 BeginInvoke(new Action(delegate {
                     if (generation != hoverGeneration) return;
@@ -1672,27 +1819,81 @@ public class Meter : Form {
             } catch (InvalidOperationException) { } // also covers ObjectDisposedException
         });
     }
+    // Popup title: "GPU · 93%" leads in bold; anything after the line break (card name, temperature, amounts)
+    // is drawn after it in grey, joined with " · ".
+    public static string CardTitle(string name, string reading, params string[] details) {
+        string rest = string.Join(" · ", (details ?? new string[0]).Where(d => !string.IsNullOrEmpty(d)).ToArray());
+        return name + " · " + reading + (rest.Length > 0 ? "\n" + rest : "");
+    }
+    // A short confirmation above the meter ("Copied"), in the popup's look, gone after 1.5 s.
+    long noticeUntil;
+    void ShowNotice(string text) {
+        if (!Visible || !IsHandleCreated) return;
+        float px = meterFont != null ? meterFont.Size : 12f, scale = px / 12f;
+        hoverCell = -1; hoverGeneration++; cardShown = false; querying = false;
+        card.SetNotice(text, px + scale, DarkText(), scale);
+        Rectangle area = Screen.FromRectangle(Bounds).Bounds;
+        int x = Math.Max(area.Left + 4, Math.Min(Left + Width / 2 - card.Width / 2, area.Right - card.Width - 4));
+        int gap = (int)(8 * scale);
+        card.Location = new Point(x, Top > area.Top + area.Height / 2 ? Top - card.Height - gap : Bottom + gap);
+        if (!card.Visible) card.Show();
+        card.Invalidate();
+        noticeUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 2;
+        hoverTimer.Start();
+    }
     void ShowReport(int cell, List<UsageRow> rows, string note) {
         if (!Visible || cell != hoverCell) return;
-        string title = CellNames[cell] + " · ";
+        string title;
         switch (cell) {
-            case 0: title += Format(rate.Up) + " MB/s"; break;
-            case 1: title += Format(rate.Down) + " MB/s"; break;
-            case 2: title += hardware.Cpu; break;
-            case 3: title += hardware.Gpu + (GpuAdapter.ShortName != null ? "  ·  " + GpuAdapter.ShortName : "") + (GpuTemperatureText().Length > 0 ? "  ·  " + GpuTemperatureText() : ""); break;
-            case 4: title += hardware.Ram + "  ·  " + ProcessUsage.Bytes(hardware.RamUsed) + " of " + ProcessUsage.Bytes(hardware.RamTotal); break;
-            default: title += hardware.Vram + (hardware.VramTotal > 0 ? "  ·  " + ProcessUsage.Bytes(hardware.VramUsed) + " of " + ProcessUsage.Bytes(hardware.VramTotal) : ""); break;
+            case 0: title = CardTitle(CellNames[cell], Format(rate.Up) + " MB/s"); break;
+            case 1: title = CardTitle(CellNames[cell], Format(rate.Down) + " MB/s"); break;
+            case 2: title = CardTitle(CellNames[cell], hardware.Cpu); break;
+            case 3: title = CardTitle(CellNames[cell], hardware.Gpu, GpuAdapter.ShortName, GpuTemperatureText()); break;
+            case 4: title = CardTitle(CellNames[cell], hardware.Ram, ProcessUsage.Bytes(hardware.RamUsed) + " of " + ProcessUsage.Bytes(hardware.RamTotal)); break;
+            default: title = CardTitle(CellNames[cell], hardware.Vram, hardware.Vram != "—" && hardware.VramTotal > 0 ? ProcessUsage.Bytes(hardware.VramUsed) + " of " + ProcessUsage.Bytes(hardware.VramTotal) + (hardware.VramShared ? " shared" : "") : null); break;
         }
         float px = meterFont != null ? meterFont.Size : 12f, scale = px / 12f;
-        card.SetContent(title, rows ?? new List<UsageRow>(), note, cell < 2 ? TodayText() : "", px + scale, DarkText(), scale);
+        card.SetContent(title, rows ?? new List<UsageRow>(), note, cell < 2 ? TodayText() : cell == 5 ? VramFootnote(GpuAdapter.Main, hardware.Vram) : "", px + scale, DarkText(), scale);
         Rectangle area = Screen.FromRectangle(Bounds).Bounds;
         int x = Left + CellCenterX(cell) - card.Width / 2;
         x = Math.Max(area.Left + 4, Math.Min(x, area.Right - card.Width - 4));
         int gap = (int)(8 * scale);
         int y = Top > area.Top + area.Height / 2 ? Top - card.Height - gap : Bottom + gap;
         card.Location = new Point(x, y);
+        noticeUntil = 0;
         if (!card.Visible) card.Show();
         card.Invalidate();
+    }
+    // Sizes the three groups and returns the meter's width. Text is measured by the engine that draws it (WPF):
+    // measuring with GDI came out 7-8 px wider per word, and that slack sat between each label and its own number,
+    // so labels looked attached to the neighbouring number. Now a label ends innerPx before its number and
+    // groups are colGapPx apart. Room for "100%" is always kept, so labels never shift when a reading hits 100.
+    internal int MeasureWidth(float scale, string upText, string downText) {
+        float systemSize = 12f * scale;
+        if (meterFont == null || Math.Abs(meterFont.Size - systemSize) > 0.1) {
+            if (meterFont != null) meterFont.Dispose();
+            meterFont = new Font("Segoe UI Variable Small", systemSize, FontStyle.Regular, GraphicsUnit.Pixel);
+        }
+        int padding = Math.Max(3, (int)(4 * scale));
+        outerPx = Math.Max(2, padding / 2); innerPx = Math.Max(2, (int)Math.Round(4 * scale)); colGapPx = Math.Max(6, (int)Math.Round(12 * scale));
+        string cpuText = hardware.Cpu, gpuText = hardware.Gpu, ramText = hardware.Ram, vramText = hardware.Vram;
+        string measureKey = meterFont.Size.ToString("R", CultureInfo.InvariantCulture) + "|" + upText + "|" + downText + "|" + cpuText + "|" + gpuText + "|" + ramText + "|" + vramText + "|" + innerPx;
+        if (measureKey != lastMeasureKey) {
+            // Text measurement is slow; only repeat it when the font or the displayed text changes.
+            float size = meterFont.Size;
+            Func<string, int> W = t => (int)Math.Ceiling(new Media.FormattedText(t, CultureInfo.InvariantCulture, Wpf.FlowDirection.LeftToRight, MeterTypeface, size, Media.Brushes.White, 1.0).WidthIncludingTrailingWhitespace);
+            int percent = W("100%");
+            neededValue = new[] { W("0.00"), W(upText), W(downText) }.Max();
+            labelHardware = Math.Max(W("CPU"), W("GPU")); labelMemory = Math.Max(W("RAM"), W("VRAM"));
+            neededHardware = labelHardware + innerPx + new[] { percent, W(cpuText), W(gpuText) }.Max();
+            neededMemory = labelMemory + innerPx + new[] { percent, W(ramText), W(vramText) }.Max();
+            arrowWidthCache = Math.Max(W("↑"), W("↓")) + Math.Max(2, (int)Math.Round(3 * scale));
+            lastMeasureKey = measureKey;
+        }
+        valueWidthCache = Settle(neededValue, valueWidthCache, ref shrinkValue);
+        hardwareWidth = Settle(neededHardware, hardwareWidth, ref shrinkHardware);
+        memoryWidth = Settle(neededMemory, memoryWidth, ref shrinkMemory);
+        return outerPx * 2 + Math.Max(0, ColumnCount() - 1) * colGapPx + (settings.ShowNetwork ? arrowWidthCache + valueWidthCache : 0) + (settings.ShowCpuGpu ? hardwareWidth : 0) + (settings.ShowMemory ? memoryWidth : 0);
     }
     void Place() {
         if (menuOpen) return;
@@ -1720,32 +1921,8 @@ public class Meter : Form {
         float scale = 1f;
         try { scale = Native.GetDpiForWindow(taskbar) / 96f; } catch { using (Graphics g = CreateGraphics()) scale = g.DpiX / 96f; }
         if (scale <= 0) scale = 1f;
-        float systemSize = 12f * scale;
-        if (meterFont == null || Math.Abs(meterFont.Size - systemSize) > 0.1) {
-            if (meterFont != null) meterFont.Dispose();
-            meterFont = new Font("Segoe UI Variable Small", systemSize, FontStyle.Regular, GraphicsUnit.Pixel);
-        }
-        int padding = Math.Max(3, (int)(4 * scale));
-        gapPx = Math.Max(2, padding / 2); outerPx = Math.Max(2, padding / 2); colGapPx = padding;
         string upText = RateText(rate.Up), downText = RateText(rate.Down);
-        string cpuText = hardware.Cpu, gpuText = hardware.Gpu, ramText = hardware.Ram, vramText = hardware.Vram;
-        string measureKey = meterFont.Size.ToString("R", CultureInfo.InvariantCulture) + "|" + upText + "|" + downText + "|" + cpuText + "|" + gpuText + "|" + ramText + "|" + vramText + "|" + gapPx;
-        if (measureKey != lastMeasureKey) {
-            // Text measurement is slow; only repeat it when the font or the displayed text changes.
-            Font measureFont = meterFont;
-            Func<string, int> W = t => TextRenderer.MeasureText(t, measureFont, Size.Empty, TextFormatFlags.NoPadding).Width;
-            // Each column is sized to what it currently shows (at least two digits for percentages).
-            neededValue = new[] { W("0.00"), W(upText), W(downText) }.Max();
-            neededHardware = Math.Max(W("CPU"), W("GPU")) + gapPx + new[] { W("00%"), W(cpuText), W(gpuText) }.Max();
-            neededMemory = Math.Max(W("RAM"), W("VRAM")) + gapPx + new[] { W("00%"), W(ramText), W(vramText) }.Max();
-            arrowWidthCache = Math.Max(W("↑"), W("↓")) + gapPx;
-            lastMeasureKey = measureKey;
-        }
-        valueWidthCache = Settle(neededValue, valueWidthCache, ref shrinkValue);
-        hardwareWidth = Settle(neededHardware, hardwareWidth, ref shrinkHardware);
-        memoryWidth = Settle(neededMemory, memoryWidth, ref shrinkMemory);
-        int valueWidth = valueWidthCache;
-        int width = outerPx * 2 + Math.Max(0, ColumnCount() - 1) * colGapPx + (settings.ShowNetwork ? arrowWidthCache + valueWidth : 0) + (settings.ShowCpuGpu ? hardwareWidth : 0) + (settings.ShowMemory ? memoryWidth : 0), height = Math.Min(r.Bottom - r.Top, (int)(34 * scale));
+        int width = MeasureWidth(scale, upText, downText), height = Math.Min(r.Bottom - r.Top, (int)(34 * scale));
         IntPtr notification = Native.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
         Native.Rect nr;
         int edge = notification != IntPtr.Zero && Native.GetWindowRect(notification, out nr) && nr.Left > r.Left ? nr.Left : r.Right - (int)((primary == null ? 235 : 120) * scale);
@@ -1928,14 +2105,15 @@ public class Meter : Form {
         if (!int.TryParse(text.TrimEnd('%'), NumberStyles.Integer, CultureInfo.InvariantCulture, out value)) return normal;
         if (!settings.ColorAlerts) return normal;
         if (value >= 92) return DarkText() ? Solid(255, 200, 30, 30) : Solid(255, 255, 95, 95);
-        if (value >= 80) return DarkText() ? Solid(255, 170, 95, 0) : Solid(255, 255, 185, 60);
+        if (value >= 80) return DarkText() ? Solid(255, 150, 80, 0) : Solid(255, 255, 185, 60);   // darker amber on light: 5.3:1 (was 4.2:1)
         return normal;
     }
     void DrawMeter(Media.DrawingContext drawing) {
         Media.Color ink = DarkText() ? Media.Color.FromRgb(20,20,25) : Media.Colors.White;
         Media.Brush brush = Solid(255, ink.R, ink.G, ink.B);
         // Labels and arrows are dimmed so the numbers carry the emphasis.
-        Media.Brush dim = Solid(150, ink.R, ink.G, ink.B);
+        // On a light taskbar 59% strength measured 4.4:1, under the 4.5:1 minimum for small text; 69% gives 6.1:1.
+        Media.Brush dim = Solid((byte)(DarkText() ? 175 : 150), ink.R, ink.G, ink.B);
         // Windows passes clicks through zero-alpha pixels in layered windows.
         // Alpha 1 (out of 255) keeps the whole rectangle interactive while the
         // background remains visually transparent, including between the rows.
@@ -1954,16 +2132,19 @@ public class Meter : Form {
             DrawText(drawing, down, netRight, half, half, font.Size, brush, true);
         }
         if (settings.ShowCpuGpu) {
-            DrawText(drawing, cpu, hwRight, 0, half, font.Size, LoadBrush(cpu, brush), true);
-            DrawText(drawing, gpu, hwRight, half, half, font.Size, LoadBrush(gpu, brush), true);
-            DrawText(drawing, "CPU", hwLeft, 0, half, font.Size, dim, false);
-            DrawText(drawing, "GPU", hwLeft, half, half, font.Size, dim, false);
+            // Labels end on one shared line; each number starts innerPx after its own label.
+            int labelEnd = hwLeft + labelHardware, valueStart = labelEnd + innerPx;
+            DrawText(drawing, "CPU", labelEnd, 0, half, font.Size, dim, true);
+            DrawText(drawing, "GPU", labelEnd, half, half, font.Size, dim, true);
+            DrawText(drawing, cpu, valueStart, 0, half, font.Size, LoadBrush(cpu, brush), false);
+            DrawText(drawing, gpu, valueStart, half, half, font.Size, LoadBrush(gpu, brush), false);
         }
         if (settings.ShowMemory) {
-            DrawText(drawing, ram, memRight, 0, half, font.Size, LoadBrush(ram, brush), true);
-            DrawText(drawing, vram, memRight, half, half, font.Size, LoadBrush(vram, brush), true);
-            DrawText(drawing, "RAM", memLeft, 0, half, font.Size, dim, false);
-            DrawText(drawing, "VRAM", memLeft, half, half, font.Size, dim, false);
+            int labelEnd = memLeft + labelMemory, valueStart = labelEnd + innerPx;
+            DrawText(drawing, "RAM", labelEnd, 0, half, font.Size, dim, true);
+            DrawText(drawing, "VRAM", labelEnd, half, half, font.Size, dim, true);
+            DrawText(drawing, ram, valueStart, 0, half, font.Size, LoadBrush(ram, brush), false);
+            DrawText(drawing, vram, valueStart, half, half, font.Size, LoadBrush(vram, brush), false);
         }
     }
     static void DrawText(Media.DrawingContext drawing, string value, double x, double y, int rowHeight, float size, Media.Brush brush, bool alignRight) {
@@ -2003,6 +2184,23 @@ static class Program {
             }
             File.WriteAllLines(args[1], lines.ToArray()); return 0;
         }
+        if (args.Length >= 2 && args[0] == "--vram-probe") {
+            // Graphics memory of every adapter, read through the meter's own code. No window.
+            List<string> lines = new List<string>();
+            foreach (GpuAdapter.Info adapter in GpuAdapter.All) {
+                GpuAdapter.Use(adapter);
+                lines.Add(adapter.Name + " | vendor 0x" + adapter.Vendor.ToString("X4") + " | " + adapter.Key + " | own " + ProcessUsage.Bytes(adapter.Dedicated) + " | may borrow " + ProcessUsage.Bytes(adapter.Shared) + (adapter.UsesShared ? " | shared mode" : " | dedicated mode"));
+                foreach (bool windowsOnly in new[] { false, true }) {
+                    HardwareUsage probe = new HardwareUsage();
+                    string text = probe.ReadVramNow(windowsOnly);
+                    lines.Add("  " + (windowsOnly ? "Windows route: " : "Meter shows:   ") + text + " = " + probe.VramUsed + " of " + probe.VramTotal + " bytes" + (probe.VramShared ? " shared" : "") + (probe.GpuTemperature >= 0 ? " | " + probe.GpuTemperature + " C" : ""));
+                    if (windowsOnly) continue;
+                    try { foreach (UsageRow row in new ProcessUsage().Vram(probe.VramTotal, probe.VramUsed)) lines.Add("    " + row.Name + " " + row.Value); }
+                    catch (Exception e) { lines.Add("    per-app failed: " + e.Message); }
+                }
+            }
+            File.WriteAllLines(args[1], lines.ToArray()); return 0;
+        }
         if (args.Length >= 2 && args[0] == "--self-test") {
             SelfTest = true;
             if (Sampler.Speed(0, 1000000, 1) != 1 || Sampler.Speed(200,100,1) != 0 || Sampler.Speed(0,100,0) != 0 || Sampler.Speed(0,2000000,2) != 1) return 2;
@@ -2015,10 +2213,41 @@ static class Program {
             if (settled != 50 || Meter.Settle(40, settled, ref shrink) != 40) return 7;
             if (ProcessUsage.PidOf("pid_1234_luid_0x00000000_0x0000E5C1_phys_0") != 1234 || ProcessUsage.PidOf("luid_0x0") != -1) return 7;
             if (GpuAdapter.Format(0, 0xE5C1) != "luid_0x00000000_0x0000E5C1") return 7;
+            // Wording helpers: every hidden state has a reason short enough for the 63-character tooltip; popup titles split lead and detail.
+            foreach (string state in new[] { "No empty taskbar space", "Fullscreen app", "Waiting for taskbar layout", "Taskbar hidden", "Vertical taskbar unsupported", "Taskbar unavailable" })
+                if (Meter.HiddenReason(state).Length == 0 || ("TaskbarNet · " + Meter.HiddenReason(state)).Length > 63) return 14;
+            if (Meter.HiddenReason("Primary taskbar overlay") != "" || Meter.CardTitle("GPU", "93%", "RTX 5080", "") != "GPU · 93%\nRTX 5080" || Meter.CardTitle("CPU", "42%") != "CPU · 42%" || Meter.CardTitle("VRAM", "—", (string)null) != "VRAM · —") return 14;
+            // Graphics memory on any brand: which adapter is the main one, shared or own memory, counter matching, names.
+            GpuAdapter.Info integrated = new GpuAdapter.Info { Name = "i", Vendor = 0x8086, Dedicated = 128UL << 20, Shared = 16UL << 30 };
+            GpuAdapter.Info card = new GpuAdapter.Info { Name = "c", Vendor = 0x1002, Dedicated = 8UL << 30, Shared = 16UL << 30 };
+            GpuAdapter.Info bare = new GpuAdapter.Info { Name = "b", Vendor = 0x8086, Dedicated = 0, Shared = 32UL << 30 };
+            if (!integrated.UsesShared || integrated.Total != (128UL << 20) + (16UL << 30) || card.UsesShared || card.Total != 8UL << 30 || !card.IsAmd || card.IsNvidia || integrated.IsAmd) return 11;
+            if (GpuAdapter.Pick(new[] { integrated, card, bare }) != card || GpuAdapter.Pick(new[] { integrated, bare }) != integrated || GpuAdapter.Pick(new[] { bare }) != bare || GpuAdapter.Pick(new GpuAdapter.Info[0]) != null) return 11;
+            if (GpuAdapter.CleanName("Intel(R) Arc(TM) A770 Graphics") != "Intel Arc A770 Graphics" || GpuAdapter.CleanName("AMD Radeon(TM) Graphics") != "Radeon Graphics" || GpuAdapter.CleanName("AMD Radeon RX 7900 XT") != "Radeon RX 7900 XT" || GpuAdapter.CleanName("NVIDIA GeForce RTX 5080 Laptop GPU") != "RTX 5080 Laptop GPU" || GpuAdapter.CleanName(null) != "") return 11;
+            var counters = new Dictionary<string, double> { { "luid_0x00000000_0x0000E5C1_phys_0", 5 }, { "LUID_0x00000000_0x0000e5c1_phys_1", 2 }, { "luid_0x00000000_0x0000AAAA_phys_0", 9 } };
+            bool matched;
+            if (HardwareUsage.SumFor(counters, "luid_0x00000000_0x0000E5C1", out matched) != 7 || !matched || HardwareUsage.SumFor(counters, "luid_0x00000000_0x0000BBBB", out matched) != 0 || matched) return 11;
+            if (Meter.VramFootnote(card, "34%") == "" || Meter.VramFootnote(card, "—") != "" || Meter.VramFootnote(integrated, "34%") != "" || Meter.VramFootnote(null, "34%") != "") return 11;
+            // Every real graphics card in this PC must give a reading through Windows, whatever its brand.
+            GpuAdapter.Info realMain = GpuAdapter.Main;
+            foreach (GpuAdapter.Info adapter in GpuAdapter.All) {
+                if (adapter.Total == 0) continue;
+                GpuAdapter.Use(adapter);
+                HardwareUsage reader = new HardwareUsage();
+                if (reader.ReadVramNow(true) == "—" || reader.VramTotal != adapter.Total || reader.VramUsed > reader.VramTotal || reader.VramShared != adapter.UsesShared) return 12;
+            }
+            GpuAdapter.Use(realMain);
+            // A stale card id (as after a graphics driver restart) must heal itself: five misses, then the cards are found again.
+            if (realMain != null && realMain.Total > 0) {
+                GpuAdapter.Use(new GpuAdapter.Info { Key = "luid_0x7FFFFFFF_0x7FFFFFFF", Name = "gone", Dedicated = 4UL << 30 });
+                HardwareUsage healer = new HardwareUsage();
+                for (int i = 0; i < 5; i++) if (healer.ReadVramNow(true) != "—") return 13;
+                if (GpuAdapter.Main == null || GpuAdapter.Main.Key != realMain.Key || healer.ReadVramNow(true) == "—") return 13;
+            }
             var groups = new Dictionary<string, ProcessUsage.Group>();
             ProcessUsage.Add(groups, "chrome", 10); ProcessUsage.Add(groups, "chrome", 5); ProcessUsage.Add(groups, "code", 3); ProcessUsage.Add(groups, "x", 20); ProcessUsage.Add(groups, "y", 1);
             List<UsageRow> top = ProcessUsage.Top(groups, ProcessUsage.Percent1, 100, 0);
-            if (top.Count != 3 || top[0].Name != "x" || top[1].Name != "chrome (2)" || top[1].Value != "15.0%" || top[2].Name != "code") return 7;
+            if (top.Count != 3 || top[0].Name != "x" || top[1].Name != "chrome ×2" || top[1].Value != "15.0%" || top[2].Name != "code") return 7;
             using (Icon trayIcon = Meter.MakeTrayIcon(24, false)) if (trayIcon.Width != 24) return 9;
             using (Meter m = new Meter(null)) { m.Show(); Stopwatch wait = Stopwatch.StartNew(); while(wait.ElapsedMilliseconds < 900) { Application.DoEvents(); Thread.Sleep(10); }
                 foreach(int offset in new[]{-10000,-1150,-1050,-950,0,10000}) if(!m.VerifyLayout(offset)) return 6;

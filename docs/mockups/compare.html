@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TaskbarNet icon: three directions</title>
+<style>
+  :root { --ink: #16181c; --soft: #5b606b; --line: #d9dce3; --paper: #f6f7f9; --card: #ffffff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px 24px 56px; background: var(--paper); color: var(--ink); font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1320px; margin: 0 auto; }
+  h1 { font-size: 26px; line-height: 1.2; margin: 0 0 6px; font-weight: 600; }
+  .lead { color: var(--soft); margin: 0 0 28px; max-width: 70ch; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; align-items: start; }
+  article { background: var(--card); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  article a { display: block; }
+  article img { display: block; width: 100%; height: auto; }
+  .body { padding: 16px 18px 18px; }
+  h2 { font-size: 19px; margin: 0 0 2px; font-weight: 600; }
+  .tag { display: inline-block; font-size: 13px; color: var(--soft); margin-bottom: 10px; }
+  dl { margin: 0; }
+  dt { font-size: 13px; color: var(--soft); margin-top: 10px; }
+  dd { margin: 0; }
+  .wont { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; }
+  .wont b { font-weight: 600; }
+  footer { margin-top: 28px; color: var(--soft); max-width: 75ch; }
+</style>
+</head>
+<body>
+<main>
+  <h1>TaskbarNet icon: three directions</h1>
+  <p class="lead">Each picture shows the icon large, then at 48, 32 and 16 pixels on a dark and a light taskbar, and last the one-colour version for the small icon area by the clock. Click a picture to see it full size. These are sketches made by an image model: the real icon will be redrawn cleanly at every size. You can pick one, or mix parts.</p>
+  <div class="grid">
+
+    <article>
+      <a href="direction-c.png"><img src="direction-c.png" alt="Direction C: a green spirit-level capsule with a bubble"></a>
+      <div class="body">
+        <h2>C. Spirit level</h2>
+        <span class="tag">Most distinctive</span>
+        <dl>
+          <dt>Where it comes from</dt><dd>The glass vial of a carpenter's spirit level.</dd>
+          <dt>What you notice, and how it feels</dt><dd>One bright green capsule with a bubble. Friendly and alive: "everything is level".</dd>
+          <dt>What it decides</dt><dd>No background tile, so it has its own shape among square icons. Chartreuse green with a dark teal edge.</dd>
+          <dt>Risk</dt><dd>It says "balance", not "speed" or "network". The one-colour version by the clock looks like an on/off switch and would need a redraw (for example, keeping the two hairlines).</dd>
+        </dl>
+        <p class="wont"><b>Won't be built as shown:</b> the glossy shading gets simpler at 16 pixels; the switch-like tray version.</p>
+      </div>
+    </article>
+
+    <article>
+      <a href="direction-a.png"><img src="direction-a.png" alt="Direction A: two rows of glowing segments on a dark tile"></a>
+      <div class="body">
+        <h2>A. Gallery meter</h2>
+        <span class="tag">Best fit for what the app does</span>
+        <dl>
+          <dt>Where it comes from</dt><dd>The LED level meters on a TV sound desk in a dark control room.</dd>
+          <dt>What you notice, and how it feels</dt><dd>Two rows of lit segments, like the meter's own two rows on the taskbar. Precise, technical, calm.</dd>
+          <dt>What it decides</dt><dd>Dark graphite tile, ice-blue segments, one coral segment for "high", the same idea as the amber and red numbers in the app.</dd>
+          <dt>Risk</dt><dd>At 16 pixels the segments shrink to two dotted lines; the real small sizes would use three or four fatter segments. A dark tile is less visible on a dark taskbar.</dd>
+        </dl>
+        <p class="wont"><b>Won't be built as shown:</b> the soft glow at small sizes; six segments at 16 pixels.</p>
+      </div>
+    </article>
+
+    <article>
+      <a href="direction-b.png"><img src="direction-b.png" alt="Direction B: black ticks on a baseline with one tall red tick, on an off-white tile"></a>
+      <div class="body">
+        <h2>B. Rule and tick</h2>
+        <span class="tag">Best for speed (clearest when tiny)</span>
+        <dl>
+          <dt>Where it comes from</dt><dd>A steel ruler and a surveyor's measuring staff, printed in two inks.</dd>
+          <dt>What you notice, and how it feels</dt><dd>One red mark standing above the black ones. Bold, flat, confident, like a well-made tool.</dd>
+          <dt>What it decides</dt><dd>Off-white tile, heavy black shapes, one spot of red. No gradients, so it stays sharp at every size.</dd>
+          <dt>Risk</dt><dd>As drawn it reads as a bar chart, and the red mark with its dot looks like the letter "i" (the "information" sign). It would need thinner, ruler-like ticks and no dot to be its own thing.</dd>
+        </dl>
+        <p class="wont"><b>Won't be built as shown:</b> the dot above the red mark; bars this wide.</p>
+      </div>
+    </article>
+
+  </div>
+  <footer>All three avoid the usual up and down arrows that many network tools use. The chosen icon goes into the app file, the installer, the About window and the README.</footer>
+</main>
+</body>
+</html>
