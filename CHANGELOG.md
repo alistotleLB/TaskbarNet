@@ -2,13 +2,14 @@
 
 Only what you would notice. The newest version is first.
 
-## 1.2.0 (in progress, not released)
+## 1.2.0 (3 December 2026)
 
-- Easier to read: every label now sits right next to its own number, with clear gaps between the groups.
-- Plainer menu: simpler words, "Copy readings" tells you it worked, and the icon by the clock says why the meter is hidden and reads out all six numbers.
-- Graphics memory on any card: VRAM now shows on Intel and AMD graphics, not only NVIDIA. AMD is experimental until it has been tried on a real AMD card.
-- Its own icon and messages: TaskbarNet has a proper icon (by the clock too), and every message now matches the menu and popups, in dark and light, with no Windows alert sound.
-- Installer and one-click updates: TaskbarNet now installs into its own protected folder and keeps itself up to date. About shows your version, what's new and the download of a newer version, then offers Restart to update. A portable copy is still available; it tells you when to get a new one.
+- Installer and one-click updates: install in one step, then update from About with one click.
+- Easier to read: every label sits right next to its own number.
+- Graphics memory on any card: VRAM now shows on Intel and AMD too (AMD is experimental).
+- Its own look: a proper icon, and messages that match the menu, with no alert sound.
+- Plainer menu: simpler words, and the icon by the clock shows all six numbers.
+- General performance and stability improvements.
 
 ## 1.1.1 (22 November 2026)
 

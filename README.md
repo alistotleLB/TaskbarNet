@@ -14,14 +14,25 @@
 <p align="center">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-9FD8FF"></a>
   <img alt="Runs on Windows 11" src="https://img.shields.io/badge/runs%20on-Windows%2011-444">
-  <img alt="First public version: coming soon" src="https://img.shields.io/badge/first%20public%20version-coming%20soon-FF5A4D">
+  <a href="https://github.com/alistotleLB/TaskbarNet/releases/latest"><img alt="Latest version" src="https://img.shields.io/github/v/release/alistotleLB/TaskbarNet?label=version&color=FF5A4D"></a>
 </p>
 
 <p align="center">
-  <a href="#download"><b>Download</b></a> ·
+  <a href="https://github.com/alistotleLB/TaskbarNet/releases/latest/download/TaskbarNet-Setup.exe"><img alt="Download TaskbarNet for Windows 11" src="https://img.shields.io/badge/Download-TaskbarNet%20for%20Windows%2011-FF5A4D?style=for-the-badge&logo=windows11&logoColor=white" height="44"></a>
+</p>
+
+<p align="center">
+  <a href="#how-to-install-it">How to install it</a> ·
   <a href="#how-to-use-it">How to use it</a> ·
   <a href="#questions">Questions</a>
 </p>
+
+### How to install it
+
+1. **Click the big Download button** above. Your browser saves a file called **TaskbarNet-Setup.exe**.
+2. **Open that file** (it is usually in your **Downloads** folder). If Windows says **"Windows protected your PC"**, choose **More info**, then **Run anyway**. Windows shows this for apps it doesn't know yet.
+3. **When Windows asks "Do you want to allow this app to make changes?", choose Yes.** Then choose **Next**, and at the end leave **Open TaskbarNet** ticked and choose **Finish**.
+4. **Look next to the clock.** The meter is now on your taskbar, and it keeps itself up to date.
 
 <p align="center">
   <img src="docs/images/taskbar.png" alt="The right-hand end of a Windows 11 taskbar. Next to the clock, TaskbarNet shows upload 0.00 and download 0.01, CPU 2%, GPU 4%, RAM 34% and VRAM 15%">
@@ -30,11 +41,14 @@
 
 ## Download
 
-**The first public download is being prepared.** TaskbarNet 1.2.0 will come with a simple installer. When it is ready, it will be on the [Releases page](https://github.com/alistotleLB/TaskbarNet/releases) and this page will get a download button.
+| File | What it is |
+|------|------------|
+| [**TaskbarNet-Setup.exe**](https://github.com/alistotleLB/TaskbarNet/releases/latest/download/TaskbarNet-Setup.exe) | **The installer. Best for most people.** Installs TaskbarNet and keeps it up to date. |
+| [**TaskbarNet-Portable.zip**](https://github.com/alistotleLB/TaskbarNet/releases/latest/download/TaskbarNet-Portable.zip) | No installer. Right-click the zip, choose **Extract All**, then double-click **TaskbarNet.exe**. It tells you when there is a new version but doesn't update itself. |
 
-To hear about it the moment it is out, go to the top of this page and choose **Watch**, then **Custom**, then tick **Releases**.
+TaskbarNet isn't signed yet, so Windows may say **"Windows protected your PC"**. Choose **More info**, then **Run anyway**.
 
-Happy to use a command window? You can [build it yourself](#build-it-yourself) today in one step.
+Older versions and the list of changes are on the [Releases page](https://github.com/alistotleLB/TaskbarNet/releases).
 
 ## Why TaskbarNet
 
