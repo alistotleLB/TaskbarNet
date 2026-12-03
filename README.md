@@ -1,67 +1,148 @@
-# TaskbarNet
+<p align="center">
+  <img src="docs/images/icon.png" width="110" alt="TaskbarNet icon: two rows of small lights on a dark tile">
+</p>
 
-Version 1.1.1. A portable Windows 11 network meter, styled like the supplied reference.
+<h1 align="center">TaskbarNet</h1>
 
-The version appears at the top of the right-click menu, in **Connection details…**, in **Copy current stats**, and in the file's Properties.
+<p align="center"><b>See how your PC is doing, right on the taskbar.</b></p>
 
-## Run
+<p align="center">
+  A tiny meter for Windows 11 that sits next to the clock and shows your internet speed<br>
+  and how busy your processor, graphics card and memory are. Free. No tracking.
+</p>
 
-Double-click **TaskbarNet.exe**. It shows two rows next to the system tray:
+<p align="center">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-9FD8FF"></a>
+  <img alt="Runs on Windows 11" src="https://img.shields.io/badge/runs%20on-Windows%2011-444">
+  <img alt="First public version: coming soon" src="https://img.shields.io/badge/first%20public%20version-coming%20soon-FF5A4D">
+</p>
 
-- The top row shows upload in MB/s, total CPU utilization, and physical system RAM use as percentages.
-- The bottom row shows download in MB/s, GPU utilization, and main GPU dedicated VRAM use as percentages.
+<p align="center">
+  <a href="#download"><b>Download</b></a> ·
+  <a href="#how-to-use-it">How to use it</a> ·
+  <a href="#questions">Questions</a>
+</p>
 
-Network speeds are always in MB/s with two decimal places, so slow traffic reads as values like 0.45. Arrows mark upload (↑) and download (↓), and the CPU/GPU/RAM/VRAM labels are dimmed so the numbers stand out. Those four values turn amber from 80% and red from 92%. CPU shows the share of processor time spent working across logical processors. GPU shows the busiest Windows GPU engine on the main graphics card (the adapter with the most dedicated memory, so an integrated GPU is ignored), combining processes that use that engine. A dash means the reading is warming up or unavailable.
+<p align="center">
+  <img src="docs/images/taskbar.png" alt="The right-hand end of a Windows 11 taskbar. Next to the clock, TaskbarNet shows upload 0.00 and download 0.01, CPU 2%, GPU 4%, RAM 34% and VRAM 15%">
+  <br><sub>TaskbarNet running on a real taskbar (shown at double size).</sub>
+</p>
 
-RAM is the used share of physical memory reported by Windows. VRAM is the graphics memory in use on the main graphics card (the one with the most memory of its own). NVIDIA cards are read through the NVIDIA driver. Intel and AMD cards are read through Windows, the same figures Task Manager shows. AMD is experimental: it has not been tested on an AMD card yet, and the popup says so. Built-in graphics with less than 1 GB of their own memory borrow system RAM, so for them VRAM is the shared memory in use out of what Windows lets them take, and the popup marks it "shared". GPU temperature is NVIDIA only. A dash means Windows gave no figure for the card.
+## Download
 
-Updates once per second by default (0.5 s or 2 s in the menu). 1 MB is 1,000,000 bytes. These are current adapter transfer rates, not a bandwidth speed test. Local network traffic is included. The first sample is zero while a baseline is collected.
+**The first public download is being prepared.** TaskbarNet 1.2.0 will come with a simple installer. When it is ready, it will be on the [Releases page](https://github.com/alistotleLB/TaskbarNet/releases) and this page will get a download button.
 
-## Controls
+To hear about it the moment it is out, go to the top of this page and choose **Watch**, then **Custom**, then tick **Releases**.
 
-- Drag anywhere inside the meter's rectangle, including the empty space around or between the numbers, to move it horizontally within its empty taskbar gap. It stops before overlapping buttons or the notification area. Its position is saved. The whole rectangle receives mouse input.
-- Hover over any value (CPU, GPU, RAM, VRAM, upload or download) for about half a second to see a popup with the top three applications for that resource. CPU and GPU show their share of the total, RAM and VRAM show memory in use (RAM is private working set), and processes with the same name are combined, e.g. `chrome (12)`. VRAM is the dedicated memory reported by Windows for each process, across all GPUs. Upload and download show per-app traffic in MB/s (loopback excluded). Windows only reports that through event tracing that needs administrator rights, so the card asks you to choose **Per-app network: restart as administrator…** from the right-click menu; accept the Windows prompt and the meter restarts elevated. Tracing runs only while you use the popup and stops after 30 idle seconds. **Start with Windows** launches the meter without administrator rights, so repeat the restart after sign-in when you want network details.
-- Hovering upload or download also shows the data moved today on the measured adapter, for example `Today: 3.8 GB down, 410 MB up`. It counts only while the meter runs, survives restarts (saved every 5 minutes and on exit), and starts from zero each day. Hovering GPU shows the main NVIDIA GPU's temperature in its title.
-- Right-click anywhere inside the meter or its tray icon for the menu (light or dark to match the taskbar, in the Windows 11 style): **Network adapter**; **Display** (which columns to show, update speed of 0.5/1/2 s, text colour including following the Windows taskbar theme, amber/red load warnings, the hover popup, restore defaults); **Position** (lock, reset); **Connection details…**, **Copy current stats**, **Open app folder**; **Start with Windows** (off, normal, or as administrator, which uses a scheduled task and is needed for per-app network details at sign-in); **Restart as administrator…**; and **Exit**.
-- Choose **Connection details…** from the right-click menu for details. Clicking or double-clicking the meter does not open a popup.
-- If you cannot find it, look for the up/down arrow icon in the system tray overflow menu.
+Happy to use a command window? You can [build it yourself](#build-it-yourself) today in one step.
 
-**Start with Windows ▸ As administrator** creates a scheduled task that runs this executable with full rights at every sign-in. To stop other programs from swapping the executable to gain those rights, the meter then protects its own folder: only administrators can change it, everyone else can read and run it. Use **Install.bat** (below) to update it.
+## Why TaskbarNet
 
-**Start with Windows is off initially.** Enable it from the menu after placing the folder in a permanent location. Disable it before moving or deleting the folder. It uses the current user's Windows startup entry and requires no administrator rights.
+When your PC feels slow, or a download crawls, you want to know why, now. Task Manager can tell you, but you have to open it, find the right tab, and keep it on screen.
 
-Automatic mode chooses one connected physical Ethernet/Wi-Fi adapter with a gateway, preferring Ethernet. This is a heuristic, not a Windows routing-table lookup. If both are connected, or you use a VPN, select the adapter explicitly. All physical adapters mode adds eligible Ethernet/Wi-Fi interfaces; virtual adapters are excluded by type/name heuristics. You can explicitly select a virtual/VPN adapter from the list.
+TaskbarNet puts the six numbers that answer most of those questions where you can always see them: next to the clock. Point at a number and it names the three apps responsible. That is all it does, and it stays out of your way while doing it.
 
-## Windows integration
+## How to use it
 
-This is a standalone taskbar **overlay**, not an Explorer deskband. Windows 11 removed the old taskbar customization surface (see https://www.microsoft.com/en-us/windows/windows-11-specifications). It reads the taskbar's accessibility layout in the background every 2.5 seconds (and immediately after shell changes such as a window opening, closing or taking focus) and fits into an empty gap, with a small safety margin around controls. The entire notification area is reserved. It repositions if the layout changes, and hides if no gap fits or Explorer's layout cannot be read. The tray icon remains available for settings. Its background is visually transparent, showing the actual taskbar beneath; text is light by default, with an optional dark-text setting for light taskbars.
+1. **Start TaskbarNet.** Two rows of numbers appear in the empty part of the taskbar, next to the clock.
+2. **Read the numbers.** Top row: upload speed, CPU, RAM. Bottom row: download speed, GPU, VRAM. A number turns amber when it is high (80% or more) and red when it is very high (92% or more).
+3. **Point at a number** and wait half a second. A small popup shows the three apps using the most of it.
+4. **Drag the meter** left or right to move it. It will not cover your taskbar buttons.
+5. **Right-click the meter** for the menu: what to show, the text colour, starting with Windows, and About.
 
-Supports horizontal taskbars on every monitor: with **Display ▸ Show on all monitors' taskbars** (on by default) a copy of the meter appears on each additional monitor's taskbar, sharing the same readings and settings, with its own drag position for each monitor. It follows taskbar geometry, hides while the taskbar is off-screen/unavailable, and hides for a fullscreen foreground app on that monitor. Vertical taskbars are unsupported. Auto-hide, fullscreen transitions, and display changes depend on Explorer's window geometry; these paths are implemented but have not all been manually exercised on this machine.
+Can't find it? Look for the small TaskbarNet icon by the clock (it may be under the **^** arrow). Point at it to see all six numbers, or to read why the meter is hidden.
 
-The meter responds immediately to shell window and focus changes, with a short faster stacking check during transitions. Start-menu animations can still briefly cover the overlay. High-rate screen capture caught occasional blank frames even though the meter stayed visible and in place throughout the transition.
+## What you can do
 
-The app reads local interface byte counters. It sends no telemetry. The only time it goes online is to ask GitHub whether a newer version exists (shortly after it starts, once a day, and when you press Check for updates in About). Preferences are stored in **settings.xml** beside the executable. If that folder cannot be written (for example the protected install folder while the meter runs without administrator rights), they are kept in `%APPDATA%\TaskbarNet\settings.xml` instead. If saving fails, the meter says so once and keeps your changes until it closes. To remove it, turn off Start with Windows, choose Exit, and delete the folder.
+**See who is using what.** Point at CPU, GPU, RAM or VRAM to see the top three apps. Apps with many parts are added together, so a browser shows as one line, like `chrome ×18`.
 
-## Source, rebuilding and installing
+<p align="center">
+  <img src="docs/images/popups.png" alt="Five popups. CPU 42%: Resolve 31.2%, chrome 6.4%, obs64 3.1%. GPU 93% on an RTX 5080 Laptop GPU at 71 °C. RAM 48%, 30.6 GB of 63.7 GB. VRAM 34%, 5.4 GB of 15.9 GB. Download 12.48 MB/s: chrome 11.90 MB/s, OneDrive 0.41, svchost 0.12, and today's total of 3.8 GB down, 410 MB up">
+  <br><sub>The popups you get when you point at a number.</sub>
+</p>
 
-The development folder (with **TaskbarNet.cs**, the full editable source) is the only place the source lives. The installed app lives in `C:\Portable Program Files\TaskbarNet` and holds just the executable, README and settings.
+- **Find the app eating your internet.** Point at upload or download to see the top three apps by speed. Windows only shares this with administrators, so the popup asks you to choose **Restart as administrator...** from the menu first.
+- **See today's data.** The same popup shows how much you have downloaded and uploaded today.
+- **Check your graphics card.** Point at GPU to see the card's name and, on NVIDIA cards, how hot it is.
+- **Works with any graphics card.** VRAM (graphics memory) shows on NVIDIA, Intel and AMD. AMD is experimental: it has not been tried on a real AMD card yet, and the popup says so.
+- **Fits your taskbar.** The text turns light or dark to match your taskbar, and the meter shows on every screen's taskbar if you have more than one.
+- **Show only what you want.** Turn the network, CPU and GPU, or RAM and VRAM columns on or off, and pick how often the numbers update (every 0.5, 1 or 2 seconds).
+- **Start it with Windows,** so it is always there.
+- **Copy the readings** to paste into a message or a note.
+- **Stay up to date.** **About TaskbarNet...** shows which version you have, checks for a newer one, and shows what's new.
 
-**Build.ps1** compiles the source using the .NET Framework compiler included with Windows. **Build-and-Test.bat** builds and runs the self-test; it does not touch the meter you are running. Run from PowerShell:
+### Screenshots
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1
-```
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/meter-dark.png" alt="The meter on a dark taskbar: upload 0.00, download 0.01, CPU 42%, GPU 93% in red, RAM 48%, VRAM 34%"><br><sub><b>Dark taskbar.</b> GPU is red because it is very busy.</sub></td>
+    <td width="50%" align="center"><img src="docs/images/meter-light.png" alt="The same meter with dark text on a light taskbar"><br><sub><b>Light taskbar.</b> The text follows your Windows colours.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/menu.png" alt="The right-click menu: Network connection, Display, Position, Copy readings, Start with Windows, Restart as administrator, About TaskbarNet, Exit. Beside it, the Display list with its tick boxes"><br><sub><b>Right-click menu.</b> Everything you can change, in plain words.</sub></td>
+    <td width="50%" align="center"><img src="docs/images/about.png" alt="The About window: the icon, TaskbarNet, the version, Created by Ali Chehade Farhat, the line You have the latest version, and a Check for updates button"><br><sub><b>About.</b> Your version, updates and what's new.</sub></td>
+  </tr>
+</table>
 
-**Install.bat** puts the build into the install folder: it asks Windows for administrator permission once, closes the running meter, copies the app, protects the folder, and restarts the meter (through the administrator startup task when it exists). Old development files found in the install folder are moved to a dated `old-dev-files_…` subfolder; nothing is deleted. Details go to `install.log`.
+## What you need
 
-No downloaded packages or additional runtime installation are needed on the Windows 11 machine used for validation.
+- **Windows 11.** It has not been tested on Windows 10.
+- **The normal Windows 11 taskbar along the bottom of the screen.** Taskbars on the side are not supported.
+- Nothing else. TaskbarNet is one small file and installs no extra software.
 
-Optional diagnostics:
+## Your privacy
 
-```powershell
-.\TaskbarNet.exe --probe C:\path\to\samples.txt
-.\TaskbarNet.exe --self-test C:\path\to\preview.png
-.\TaskbarNet.exe --exit
-```
+TaskbarNet reads the numbers from Windows on your own PC and shows them. It collects nothing and sends nothing.
 
-The probe records twelve one-second samples and exits. Self-test checks decimal MB/s conversion, elapsed-time handling, and counter reset handling, then renders a preview. Diagnostic output paths must be writable.
+The only time it goes online is to ask GitHub whether a newer version exists: shortly after it starts, once a day, and when you press **Check for updates**.
+
+## Questions
+
+**Is it free?**
+Yes. It is free and open source, under the MIT license.
+
+**What do the numbers mean?**
+- **↑ and ↓** are upload and download speed, in megabytes per second (MB/s). A 100 Mbps internet line downloads at up to about 12.5 MB/s.
+- **CPU** is how busy the processor is. **GPU** is how busy the graphics card is.
+- **RAM** is how much of the PC's memory is in use. **VRAM** is how much of the graphics card's own memory is in use.
+
+**Is this an internet speed test?**
+No. It shows how fast data is moving right now, not the fastest your line can go. If nothing is downloading, the number is close to zero.
+
+**Why does a number show a dash (—)?**
+The meter has just started and is still measuring, or Windows gave no figure for that part. Point at it and the popup says which.
+
+**The meter disappeared. Where did it go?**
+It hides when a full-screen app or game is in front, and when there is no empty space left on the taskbar. Point at the TaskbarNet icon by the clock: it says why. It comes back by itself.
+
+**Why does it want administrator rights for upload and download?**
+Windows only tells administrators which app is using the network. Everything else works without it. If you never ask, it never asks.
+
+**My laptop has Intel graphics and VRAM shows a very low number. Is that wrong?**
+No. Built-in graphics borrow memory from the PC instead of having their own, and Windows lets them borrow a lot, so the share in use is usually small. The popup marks it "shared".
+
+**How do I remove it?**
+Right-click the meter, set **Start with Windows** to **Off**, choose **Exit**, then delete its folder.
+
+## Known limits
+
+- GPU temperature shows on NVIDIA cards only.
+- AMD graphics memory is experimental until someone has tried it on an AMD card. If you have one, [tell me how it goes](https://github.com/alistotleLB/TaskbarNet/issues).
+- When the Start menu opens, its animation can cover the meter for a moment.
+- **Start with Windows ▸ As administrator** protects the folder the app sits in, so that only administrators can change it. Until the installer is ready, keep TaskbarNet in a folder of its own before you turn that on. Never turn it on while the app sits in Downloads, Documents or on the Desktop.
+
+## Build it yourself
+
+You need Windows 11 and nothing else: the compiler is part of Windows.
+
+1. On this page choose **Code**, then **Download ZIP**, and unzip it into a folder of its own.
+2. Double-click **Build-and-Test.bat**. After a few seconds **TaskbarNet.exe** appears in the same folder.
+3. Double-click **TaskbarNet.exe**.
+
+The details are in [docs/DEVELOPING.md](docs/DEVELOPING.md).
+
+## License and credits
+
+Created by Ali Chehade Farhat. Free to use and change under the [MIT license](LICENSE).
+
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).

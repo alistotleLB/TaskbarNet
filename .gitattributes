@@ -1,0 +1,4 @@
+# Windows batch files need Windows line endings, also inside a downloaded ZIP.
+*.bat text eol=crlf
+*.png binary
+*.ico binary
