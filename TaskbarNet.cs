@@ -18,6 +18,9 @@ using Wpf = System.Windows;
 
 [assembly: System.Reflection.AssemblyTitle("TaskbarNet")]
 [assembly: System.Reflection.AssemblyProduct("TaskbarNet")]
+[assembly: System.Reflection.AssemblyDescription("Network, processor and memory meter for the Windows taskbar")]
+[assembly: System.Reflection.AssemblyCompany(Program.Author)]
+[assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 " + Program.Author)]
 [assembly: System.Reflection.AssemblyVersion(Program.Version + ".0")]
 [assembly: System.Reflection.AssemblyFileVersion(Program.Version + ".0")]
 [assembly: System.Reflection.AssemblyInformationalVersion(Program.Version)]
@@ -140,6 +143,7 @@ public class Settings {
     public List<MonitorOffset> MonitorOffsets = new List<MonitorOffset>();   // drag offset per extra monitor
     public string UsageDate = "";       // the day the data totals below belong to (yyyy-MM-dd, local time)
     public long UsageUp, UsageDown;     // bytes uploaded / downloaded that day on the measured adapter
+    public string LastVersion = "";     // the version that last ran with these settings; a change means the app was just updated (added in 1.2.0)
 }
 public class MonitorOffset { public string Monitor = ""; public int Offset; }
 public class Rate {
@@ -241,6 +245,7 @@ static class Native {
     public const string MeterProperty = "TaskbarNet.Meter.v1";
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] public static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int capacity);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
@@ -956,6 +961,33 @@ static class Fluent {
             DwmSetWindowAttribute(window, 34, ref colour, 4);
         } catch (Exception) { }
     }
+    public static Color Mix(Color a, Color b, float t) { return Color.FromArgb((int)Math.Round(a.R + (b.R - a.R) * t), (int)Math.Round(a.G + (b.G - a.G) * t), (int)Math.Round(a.B + (b.B - a.B) * t)); }
+    static double Light(int channel) { double v = channel / 255.0; return v <= 0.03928 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4); }
+    // Contrast between two colours as WCAG measures it (4.5 = the minimum for text).
+    public static double Contrast(Color a, Color b) {
+        double x = 0.2126 * Light(a.R) + 0.7152 * Light(a.G) + 0.0722 * Light(a.B), y = 0.2126 * Light(b.R) + 0.7152 * Light(b.G) + 0.0722 * Light(b.B);
+        return (Math.Max(x, y) + 0.05) / (Math.Min(x, y) + 0.05);
+    }
+    // Text on a filled button: white where it is readable (as Windows does on a deep accent), black on a pale fill.
+    public static Color On(Color fill) { return Contrast(fill, Color.White) >= 4.5 ? Color.White : Color.Black; }
+    // The accent colour for text on the surface, nudged until it is readable there.
+    public static Color AccentText(bool dark) {
+        Color c = Accent(dark);
+        for (int i = 0; i < 12 && Contrast(c, Back(dark)) < 4.5; i++) c = Mix(c, dark ? Color.White : Color.Black, 0.15f);
+        return c;
+    }
+    // Outline of a quiet button (3:1 against the surface) and the inset box behind details.
+    public static Color Outline(bool dark) { return dark ? Color.FromArgb(118, 118, 118) : Color.FromArgb(137, 137, 137); }
+    public static Color Well(bool dark) { return dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(240, 240, 240); }
+    // The Windows 11 text face, or Segoe UI where it is missing.
+    public static Font Text(float px, FontStyle style) {
+        Font font = new Font("Segoe UI Variable Text", px, style, GraphicsUnit.Pixel);
+        if (font.Name.StartsWith("Segoe UI Variable", StringComparison.Ordinal)) return font;
+        font.Dispose();
+        return new Font("Segoe UI", px, style, GraphicsUnit.Pixel);
+    }
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr window, string app, string ids);
+    public static void DarkScrollbars(IntPtr window, bool dark) { try { if (dark) SetWindowTheme(window, "DarkMode_Explorer", null); } catch (Exception) { } }
     public static GraphicsPath Rounded(RectangleF r, float radius) {
         float d = radius * 2;
         GraphicsPath path = new GraphicsPath();
@@ -1012,11 +1044,13 @@ public sealed class HoverCard : Form {
     bool light;
     int pad = 10, rowHeight = 20, headGap = 4, valueWidth, radius = 8;
     public HoverCard() {
-        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true;
+        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None; DoubleBuffered = true;
     }
     protected override bool ShowWithoutActivation { get { return true; } }
-    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80; return c; } }
+    // Always on top comes from the window style (0x8), not from Form.TopMost: with TopMost set, WinForms activates the
+    // window when it is created and gives it the keyboard each time it is shown, taking both from whoever is working.
+    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x8; return c; } }
     bool roundedFor, rounded;
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); rounded = false; ApplyCorners(); }
     void ApplyCorners() {
@@ -1095,6 +1129,795 @@ public sealed class HoverCard : Form {
             TextRenderer.DrawText(g, footer, font, new Rectangle(pad, y, inner, rowHeight), dim, left);
         }
     }
+}
+// The app's icon, drawn in code: an LED level meter (two rows of rounded segments) on a graphite tile,
+// ice-blue lit segments running to white, one coral segment at the end of the top row. The same mark
+// without the tile, in one colour, is the tray icon. At the sizes Windows asks for, every segment sits
+// on whole pixels (the tables below), so nothing is blurred at 16 px. Build.ps1 asks the built app for
+// TaskbarNet.ico (--make-icon) and builds it into the file.
+public static class AppIcon {
+    public static readonly int[] Sizes = { 16, 20, 24, 32, 48, 64, 256 };
+    public static readonly Color Tile = Color.FromArgb(30, 34, 39), Ice = Color.FromArgb(159, 216, 255), Coral = Color.FromArgb(255, 90, 77), Unlit = Color.FromArgb(66, 72, 81);
+    static readonly Color TileTop = Color.FromArgb(46, 51, 59);
+    internal struct Grid { public int Count, W, H, Gap, Rows, Lit, X, Y; }
+    // size, segments per row, segment width, segment height, gap between segments, space between the rows, lit segments in the bottom row
+    static readonly int[][] TileGrids = { new[] { 16, 3, 4, 3, 1, 2, 1 }, new[] { 20, 3, 4, 3, 2, 2, 1 }, new[] { 24, 3, 6, 4, 1, 4, 1 }, new[] { 32, 4, 5, 3, 2, 4, 2 }, new[] { 48, 5, 6, 4, 2, 6, 2 }, new[] { 64, 6, 7, 5, 2, 8, 2 }, new[] { 256, 6, 28, 18, 6, 28, 2 } };
+    static readonly int[][] MarkGrids = { new[] { 16, 3, 4, 4, 2, 2, 1 }, new[] { 20, 3, 6, 4, 1, 2, 1 }, new[] { 24, 3, 6, 4, 2, 4, 1 }, new[] { 32, 4, 6, 4, 2, 4, 2 } };
+    internal static Grid Layout(int size, bool tile) {
+        Grid g = new Grid();
+        foreach (int[] row in tile ? TileGrids : MarkGrids)
+            if (row[0] == size) { g.Count = row[1]; g.W = row[2]; g.H = row[3]; g.Gap = row[4]; g.Rows = row[5]; g.Lit = row[6]; }
+        if (g.Count == 0) {   // any other size: the same proportions, rounded to whole pixels
+            g.Count = size < 28 ? 3 : size < 44 ? 4 : size < 56 ? 5 : 6;
+            g.Gap = Math.Max(1, (int)Math.Round(size * (g.Count == 6 ? 0.03 : g.Count == 5 ? 0.04 : 0.06)));
+            g.W = Math.Max(2, (int)((size * (tile ? 0.8 : 1.0) - g.Gap * (g.Count - 1)) / g.Count));
+            g.H = Math.Max(2, (int)Math.Round(g.W * 0.64));
+            g.Rows = Math.Max(2, (int)Math.Round(g.H * 1.5));
+            g.Lit = g.Count == 3 ? 1 : 2;
+        }
+        g.X = (size - g.Count * g.W - (g.Count - 1) * g.Gap) / 2; g.Y = (size - 2 * g.H - g.Rows) / 2;
+        return g;
+    }
+    static float Corner(int h) { return h >= 8 ? h / 2f : h >= 5 ? 1.5f : 1f; }
+    static RectangleF Segment(Grid grid, int row, int i) { return new RectangleF(grid.X + i * (grid.W + grid.Gap), grid.Y + row * (grid.H + grid.Rows), grid.W, grid.H); }
+    // Lit segments run from ice blue to white along a row; the last one of the top row is coral.
+    static Color Lit(Grid grid, int row, int i) {
+        if (row == 0 && i == grid.Count - 1) return Coral;
+        if (row == 1 && i >= grid.Lit) return Unlit;
+        return Fluent.Mix(Ice, Color.White, grid.Count <= 2 ? 0f : i / (float)(grid.Count - 2));
+    }
+    // The full-colour icon at any size.
+    public static Bitmap Draw(int size) {
+        Bitmap bitmap = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        Grid grid = Layout(size, true);
+        using (Graphics g = Graphics.FromImage(bitmap)) {
+            g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.Clear(Color.Transparent);
+            RectangleF all = new RectangleF(0, 0, size, size);
+            using (GraphicsPath tile = Fluent.Rounded(all, (float)Math.Round(size * 0.22))) {
+                using (LinearGradientBrush fill = new LinearGradientBrush(new PointF(0, -1), new PointF(0, size + 1), size >= 32 ? TileTop : Fluent.Mix(Tile, TileTop, 0.5f), Tile)) g.FillPath(fill, tile);
+                // A faint lighter rim, strongest at the top, so the tile keeps its shape on a dark background.
+                if (size >= 32) {
+                    RectangleF inside = all; inside.Inflate(-0.5f, -0.5f);
+                    using (GraphicsPath rim = Fluent.Rounded(inside, (float)Math.Round(size * 0.22) - 0.5f))
+                    using (LinearGradientBrush fade = new LinearGradientBrush(new PointF(0, -1), new PointF(0, size + 1), Color.FromArgb(44, 255, 255, 255), Color.FromArgb(10, 255, 255, 255)))
+                    using (Pen pen = new Pen(fade, 1f)) g.DrawPath(pen, rim);
+                }
+                // Glow only where there is room for it; small sizes stay crisp.
+                int glow = size >= 64 ? size / 21 : 0, layers = Math.Min(glow, 8);
+                if (glow > 0) {
+                    g.SetClip(tile);
+                    for (int row = 0; row < 2; row++) for (int i = 0; i < grid.Count; i++) {
+                        Color lit = Lit(grid, row, i);
+                        if (lit == Unlit) continue;
+                        for (int k = layers; k >= 1; k--) {
+                            float spread = glow * k / (float)layers;
+                            RectangleF halo = Segment(grid, row, i); halo.Inflate(spread, spread);
+                            using (GraphicsPath path = Fluent.Rounded(halo, halo.Height / 2f))
+                            using (SolidBrush brush = new SolidBrush(Color.FromArgb(9, lit))) g.FillPath(brush, path);
+                        }
+                    }
+                    g.ResetClip();
+                }
+            }
+            for (int row = 0; row < 2; row++) for (int i = 0; i < grid.Count; i++)
+                using (GraphicsPath path = Fluent.Rounded(Segment(grid, row, i), Corner(grid.H)))
+                using (SolidBrush brush = new SolidBrush(Lit(grid, row, i))) g.FillPath(brush, path);
+        }
+        return bitmap;
+    }
+    // The same mark in one colour, without the tile and without the unlit segments: the tray icon.
+    public static Bitmap DrawMark(int size, Color ink) {
+        Bitmap bitmap = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        Grid grid = Layout(size, false);
+        using (Graphics g = Graphics.FromImage(bitmap)) {
+            g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.Clear(Color.Transparent);
+            using (SolidBrush brush = new SolidBrush(ink))
+                for (int row = 0; row < 2; row++) for (int i = 0; i < (row == 0 ? grid.Count : grid.Lit); i++)
+                    using (GraphicsPath path = Fluent.Rounded(Segment(grid, row, i), Corner(grid.H))) g.FillPath(brush, path);
+        }
+        return bitmap;
+    }
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+    public static Icon ToIcon(Bitmap bitmap) {
+        IntPtr handle = bitmap.GetHicon();
+        try { return (Icon)Icon.FromHandle(handle).Clone(); } finally { DestroyIcon(handle); }
+    }
+    static Icon windowIcon;
+    // Every size in one icon, for the app's own windows (title bar, taskbar button, Alt+Tab).
+    public static Icon ForWindows { get { if (windowIcon == null) using (MemoryStream s = new MemoryStream(Ico())) windowIcon = new Icon(s); return windowIcon; } }
+    // A Windows .ico file holding every size: plain 32-bit pictures up to 64 px, PNG for 256 px (what Windows expects).
+    public static byte[] Ico() {
+        List<byte[]> images = new List<byte[]>();
+        foreach (int size in Sizes) using (Bitmap b = Draw(size)) images.Add(size >= 256 ? Png(b) : Dib(b));
+        using (MemoryStream file = new MemoryStream()) using (BinaryWriter w = new BinaryWriter(file)) {
+            w.Write((short)0); w.Write((short)1); w.Write((short)Sizes.Length);
+            int offset = 6 + 16 * Sizes.Length;
+            for (int i = 0; i < Sizes.Length; i++) {
+                byte edge = (byte)(Sizes[i] >= 256 ? 0 : Sizes[i]);
+                w.Write(edge); w.Write(edge); w.Write((byte)0); w.Write((byte)0); w.Write((short)1); w.Write((short)32);
+                w.Write(images[i].Length); w.Write(offset);
+                offset += images[i].Length;
+            }
+            foreach (byte[] image in images) w.Write(image);
+            w.Flush();
+            return file.ToArray();
+        }
+    }
+    static byte[] Png(Bitmap b) { using (MemoryStream s = new MemoryStream()) { b.Save(s, System.Drawing.Imaging.ImageFormat.Png); return s.ToArray(); } }
+    static byte[] Dib(Bitmap b) {
+        int size = b.Width, maskRow = ((size + 31) / 32) * 4;
+        using (MemoryStream s = new MemoryStream()) using (BinaryWriter w = new BinaryWriter(s)) {
+            w.Write(40); w.Write(size); w.Write(size * 2); w.Write((short)1); w.Write((short)32); w.Write(0); w.Write(size * size * 4 + maskRow * size); w.Write(0); w.Write(0); w.Write(0); w.Write(0);
+            for (int y = size - 1; y >= 0; y--) for (int x = 0; x < size; x++) { Color c = b.GetPixel(x, y); w.Write(c.B); w.Write(c.G); w.Write(c.R); w.Write(c.A); }
+            for (int y = size - 1; y >= 0; y--) {
+                byte[] row = new byte[maskRow];
+                for (int x = 0; x < size; x++) if (b.GetPixel(x, y).A == 0) row[x / 8] |= (byte)(0x80 >> (x % 8));
+                w.Write(row);
+            }
+            w.Flush();
+            return s.ToArray();
+        }
+    }
+    // The sizes inside a .ico file's bytes (0 entries = not an icon). Used by the self-test.
+    public static List<int> SizesIn(byte[] ico) {
+        List<int> found = new List<int>();
+        if (ico == null || ico.Length < 6 || BitConverter.ToInt16(ico, 0) != 0 || BitConverter.ToInt16(ico, 2) != 1) return found;
+        int count = BitConverter.ToInt16(ico, 4);
+        for (int i = 0; i < count; i++) {
+            int at = 6 + 16 * i;
+            if (at + 16 > ico.Length) return new List<int>();
+            int size = ico[at] == 0 ? 256 : ico[at], length = BitConverter.ToInt32(ico, at + 8), offset = BitConverter.ToInt32(ico, at + 12);
+            if (ico[at + 1] != ico[at] || BitConverter.ToInt16(ico, at + 6) != 32 || offset < 6 + 16 * count || length < 8 || offset > ico.Length - length) return new List<int>();
+            bool png = ico[offset] == 0x89 && ico[offset + 1] == 0x50;
+            if (png != (size >= 256) || (!png && (BitConverter.ToInt32(ico, offset) != 40 || BitConverter.ToInt32(ico, offset + 4) != size))) return new List<int>();
+            found.Add(size);
+        }
+        return found;
+    }
+    delegate bool ResourceNameProc(IntPtr module, IntPtr type, IntPtr name, IntPtr data);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll")] static extern bool FreeLibrary(IntPtr module);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool EnumResourceNamesW(IntPtr module, IntPtr type, ResourceNameProc callback, IntPtr data);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+    [DllImport("kernel32.dll")] static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll")] static extern IntPtr LockResource(IntPtr data);
+    [DllImport("kernel32.dll")] static extern uint SizeofResource(IntPtr module, IntPtr resource);
+    // The icon sizes built into a program file (empty = no icon). Used by the self-test.
+    public static List<int> SizesInFile(string path) {
+        List<int> found = new List<int>();
+        IntPtr module = LoadLibraryExW(path, IntPtr.Zero, 0x2);   // as a data file: nothing in it runs
+        if (module == IntPtr.Zero) return found;
+        try {
+            IntPtr groupType = new IntPtr(14), resource = IntPtr.Zero;   // RT_GROUP_ICON; the name is only valid inside the callback
+            EnumResourceNamesW(module, groupType, delegate(IntPtr m, IntPtr type, IntPtr name, IntPtr data) { resource = FindResourceW(m, name, type); return false; }, IntPtr.Zero);
+            if (resource == IntPtr.Zero) return found;
+            IntPtr bytes = LockResource(LoadResource(module, resource));
+            uint length = SizeofResource(module, resource);
+            if (bytes == IntPtr.Zero || length < 6) return found;
+            int count = Marshal.ReadInt16(bytes, 4);
+            for (int i = 0; i < count && 6 + 14 * (i + 1) <= length; i++) { int edge = Marshal.ReadByte(bytes, 6 + 14 * i); found.Add(edge == 0 ? 256 : edge); }
+        } finally { FreeLibrary(module); }
+        return found;
+    }
+}
+// Asks GitHub whether a newer version has been published. This is the only time the app goes online: one small
+// request for the latest release of Program.Repo, 20 seconds after start, once a day after that, and whenever
+// "Check for updates" is pressed. The answer is shown in About and at the top of the right-click menu.
+public static class Updates {
+    public enum Phase { Never, Checking, Current, Available, Failed }
+    public static volatile Phase Now = Phase.Never;
+    public static string Latest = "", Notes = "", Error = "";
+    public static DateTime When;
+    public static event Action Changed;        // raised on whichever thread finished; listeners move to their own
+    public static Func<string> Fetch = FromGitHub;   // tests and pictures put their own answer here, so they never go online
+    static int busy;
+    public static string Page { get { return "https://github.com/" + Program.Repo; } }
+    static void Raise() { Action listeners = Changed; if (listeners != null) listeners(); }
+    public static void Check() {
+        if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
+        Now = Phase.Checking; Raise();
+        ThreadPool.QueueUserWorkItem(delegate {
+            Phase result;
+            try { result = Read(Fetch()); Error = ""; }
+            catch (Exception e) { Error = Reason(e); result = Phase.Failed; }
+            When = DateTime.Now;
+            Interlocked.Exchange(ref busy, 0);
+            Now = result; Raise();
+        });
+    }
+    // Reads GitHub's answer for the latest release: its tag is the version, its text is what's new.
+    internal static Phase Read(string json) {
+        Dictionary<string, string> release = Json.Strings(json);
+        string tag, notes;
+        if (!release.TryGetValue("tag_name", out tag) || Parts(tag) == null) throw new FormatException("No version number in GitHub's answer.");
+        Latest = tag.Trim().TrimStart('v', 'V');
+        Notes = release.TryGetValue("body", out notes) ? notes : "";
+        return Newer(Latest, Program.Version) ? Phase.Available : Phase.Current;
+    }
+    static int[] Parts(string version) {
+        string[] bits = (version ?? "").Trim().TrimStart('v', 'V').Split('.');
+        if (bits.Length < 2 || bits.Length > 4) return null;
+        int[] parts = new int[4];
+        for (int i = 0; i < bits.Length; i++) if (!int.TryParse(bits[i], NumberStyles.None, CultureInfo.InvariantCulture, out parts[i])) return null;
+        return parts;
+    }
+    // Version numbers compare part by part as numbers: 1.10.0 is newer than 1.9.9.
+    public static bool Newer(string candidate, string current) {
+        int[] x = Parts(candidate), y = Parts(current);
+        if (x == null || y == null) return false;
+        for (int i = 0; i < 4; i++) if (x[i] != y[i]) return x[i] > y[i];
+        return false;
+    }
+    // A plain sentence for what went wrong; the raw Windows text is of no use to the person reading it.
+    static string Reason(Exception e) {
+        System.Net.WebException web = e as System.Net.WebException;
+        if (web == null) return "Couldn't check for updates. Try again later.";
+        System.Net.HttpWebResponse reply = web.Response as System.Net.HttpWebResponse;
+        if (reply != null && (int)reply.StatusCode == 404) return "No published version of TaskbarNet was found on GitHub.";
+        if (reply != null) return "GitHub didn't answer the update check. Try again later.";
+        return "Couldn't reach GitHub. Check your internet connection.";
+    }
+    public static string StatusText() {
+        switch (Now) {
+            case Phase.Checking: return "Checking for updates…";
+            case Phase.Current: return "You have the latest version. Checked " + (When.Date == DateTime.Now.Date ? "today" : "on " + When.ToString("d MMM", CultureInfo.InvariantCulture)) + " at " + When.ToString("HH:mm", CultureInfo.InvariantCulture) + ".";
+            case Phase.Available: return "Version " + Latest + " is available.";
+            case Phase.Failed: return Error.Length > 0 ? Error : "Couldn't check for updates. Try again later.";
+            default: return "TaskbarNet hasn't checked for updates yet.";
+        }
+    }
+    static string FromGitHub() {
+        System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072;   // TLS 1.2, which GitHub requires
+        System.Net.HttpWebRequest request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://api.github.com/repos/" + Program.Repo + "/releases/latest");
+        request.UserAgent = "TaskbarNet/" + Program.Version; request.Accept = "application/vnd.github+json";
+        request.Timeout = 15000; request.ReadWriteTimeout = 15000;
+        using (System.Net.WebResponse response = request.GetResponse())
+        using (StreamReader reader = new StreamReader(response.GetResponseStream(), System.Text.Encoding.UTF8)) {
+            char[] part = new char[8192];
+            System.Text.StringBuilder all = new System.Text.StringBuilder();
+            int read;
+            while ((read = reader.Read(part, 0, part.Length)) > 0 && all.Length < 1000000) all.Append(part, 0, read);   // a release is a few KB; never read without end
+            return all.ToString();
+        }
+    }
+}
+// Just enough JSON for a GitHub release: the text values at the top level of an object. Nested objects and lists
+// are stepped over properly, so a "tag_name" or "body" inside them (or inside a text) is never mistaken for the real one.
+static class Json {
+    public static Dictionary<string, string> Strings(string json) {
+        Dictionary<string, string> found = new Dictionary<string, string>();
+        int i = 0;
+        Space(json, ref i);
+        if (i >= json.Length || json[i] != '{') throw new FormatException("The answer is not JSON.");
+        i++;
+        while (true) {
+            Space(json, ref i);
+            if (i >= json.Length) throw new FormatException("The answer ended early.");
+            if (json[i] == '}') break;
+            if (json[i] == ',') { i++; continue; }
+            string key = Text(json, ref i);
+            Space(json, ref i);
+            if (i >= json.Length || json[i] != ':') throw new FormatException("The answer is not JSON.");
+            i++;
+            Space(json, ref i);
+            if (i < json.Length && json[i] == '"') found[key] = Text(json, ref i); else Skip(json, ref i);
+        }
+        return found;
+    }
+    static void Space(string s, ref int i) { while (i < s.Length && char.IsWhiteSpace(s[i])) i++; }
+    static string Text(string s, ref int i) {
+        if (i >= s.Length || s[i] != '"') throw new FormatException("The answer is not JSON.");
+        i++;
+        System.Text.StringBuilder text = new System.Text.StringBuilder();
+        while (i < s.Length && s[i] != '"') {
+            char c = s[i++];
+            if (c != '\\') { text.Append(c); continue; }
+            if (i >= s.Length) break;
+            char escape = s[i++];
+            if (escape == 'n') text.Append('\n');
+            else if (escape == 'r') text.Append('\r');
+            else if (escape == 't') text.Append('\t');
+            else if (escape == 'u' && i + 4 <= s.Length) { text.Append((char)Convert.ToInt32(s.Substring(i, 4), 16)); i += 4; }
+            else if (escape != 'b' && escape != 'f') text.Append(escape);
+        }
+        if (i >= s.Length) throw new FormatException("The answer ended early.");
+        i++;
+        return text.ToString();
+    }
+    // Steps over a number, true, false, null, an object or a list, stopping before the comma or bracket that follows it.
+    static void Skip(string s, ref int i) {
+        int depth = 0;
+        while (i < s.Length) {
+            char c = s[i];
+            if (c == '"') { Text(s, ref i); continue; }
+            if (c == '{' || c == '[') depth++;
+            else if (c == '}' || c == ']') { if (depth == 0) return; depth--; }
+            else if (c == ',' && depth == 0) return;
+            i++;
+        }
+    }
+}
+// What's new comes from CHANGELOG.md, the one source, which Build.ps1 puts inside the app.
+public static class Changelog {
+    static string text;
+    public static string Text {
+        get {
+            if (text != null) return text;
+            try { using (Stream inside = typeof(Program).Assembly.GetManifestResourceStream("CHANGELOG.md")) using (StreamReader reader = new StreamReader(inside, System.Text.Encoding.UTF8)) text = reader.ReadToEnd(); }
+            catch (Exception) { text = ""; }
+            return text;
+        }
+    }
+    static string Plain(string item) { return item.Replace("**", "").Replace("`", "").Trim(); }
+    // Every "- item" line of a text (release notes from GitHub).
+    public static List<string> Bullets(string markdown) {
+        List<string> items = new List<string>();
+        foreach (string raw in (markdown ?? "").Replace("\r", "").Split('\n')) {
+            string line = raw.Trim();
+            if (line.StartsWith("- ", StringComparison.Ordinal) || line.StartsWith("* ", StringComparison.Ordinal)) items.Add(Plain(line.Substring(2)));
+        }
+        return items;
+    }
+    // The items under one version's "## 1.2.0 (date)" heading.
+    public static List<string> Items(string markdown, string version) {
+        System.Text.StringBuilder section = new System.Text.StringBuilder();
+        bool inside = false;
+        foreach (string raw in (markdown ?? "").Replace("\r", "").Split('\n')) {
+            string line = raw.Trim();
+            if (line.StartsWith("## ", StringComparison.Ordinal)) { string head = line.Substring(3).Trim(); inside = head == version || head.StartsWith(version + " ", StringComparison.Ordinal); continue; }
+            if (inside) section.Append(line).Append('\n');
+        }
+        return Bullets(section.ToString());
+    }
+}
+// What one of the app's dialogs says: a short heading, a plain sentence or two, a quieter note, and the
+// raw Windows text kept behind "Show details". The first button is the main one (Enter); the last is
+// the way out (Escape).
+public sealed class DialogText {
+    public string Heading = "", Body = "", Note = "", Details = "";
+    public string[] Buttons = { "OK" };
+    public bool MainButton = true;   // false: the first button is drawn quiet (Enter still presses it), because a row above holds the main action
+    public bool Hero;                // About: the icon large beside the name, in place of the small mark in the corner
+    public List<DialogRow> Rows = new List<DialogRow>();   // extra lines, buttons and links between the body and the note
+    public DialogText() { }
+    public DialogText(string heading, string body, string details) { Heading = heading; Body = body ?? ""; Details = (details ?? "").Trim(); }
+}
+// One extra line in a dialog: a sentence, a button that does something without closing the dialog, or a link.
+public sealed class DialogRow {
+    public enum Sort { Text, Button, MainButton, Link }
+    public Sort Kind;
+    public string Text = "";
+    public Action Run;
+    public bool Busy;   // a button that cannot be pressed right now
+    public static DialogRow Line(string text) { DialogRow row = new DialogRow(); row.Kind = Sort.Text; row.Text = text; return row; }
+    public static DialogRow Button(string text, Action run, bool main, bool busy) { DialogRow row = new DialogRow(); row.Kind = main ? Sort.MainButton : Sort.Button; row.Text = text; row.Run = run; row.Busy = busy; return row; }
+    public static DialogRow Link(string text, Action run) { DialogRow row = new DialogRow(); row.Kind = Sort.Link; row.Text = text; row.Run = run; return row; }
+}
+// Every message the app shows, in one place, so the words can be read, tested and photographed together.
+public static class Say {
+    public static DialogText SaveFailed(string details) { return new DialogText("Couldn't save your settings", "They will work until TaskbarNet closes.", details); }
+    public static DialogText AdminFirst() { return new DialogText("Administrator rights needed", "Right-click the meter and choose Restart as administrator, then pick this option again.", null); }
+    public static DialogText StartupFailed(bool turningOff, string details) { return new DialogText(turningOff ? "Couldn't turn off Start with Windows" : "Couldn't set TaskbarNet to start with Windows", "Try again, or restart your PC first.", details); }
+    public static DialogText FolderUnprotected(string details) { return new DialogText("Start with Windows is on", "But TaskbarNet couldn't protect its own folder.", details); }
+    public static DialogText StartupLocked(string details) { return new DialogText("Couldn't change Start with Windows", "It was set up with administrator rights. Restart TaskbarNet as administrator, then try again.", details); }
+    // What's new in one version: at most eight short items, or the standard line when a version only has fixes.
+    public static DialogText WhatsNew(string version, List<string> items) {
+        return new DialogText("What's new in TaskbarNet " + version, items != null && items.Count > 0 ? string.Join("\n\n", items.Take(8).ToArray()) : "General performance and stability improvements.", null);
+    }
+    // About: which version this is, who made it, and whether a newer one exists. The rows change while the window is open.
+    public static DialogText About(bool amdCard, List<DialogRow> rows) {
+        DialogText text = new DialogText("TaskbarNet", "Version " + Program.Version + "\nCreated by " + Program.Author, null);
+        text.Hero = true; text.MainButton = false; text.Buttons = new[] { "Close" }; text.Rows = rows;
+        text.Note = "Speeds are in megabytes per second (1 MB = 1,000,000 bytes). TaskbarNet goes online only to ask GitHub whether a newer version exists." + (amdCard ? " Graphics memory on AMD cards is experimental." : "");
+        return text;
+    }
+    public static List<DialogRow> AboutRows(Action check, Action get, Action news, Action page, Action folder) {
+        List<DialogRow> rows = new List<DialogRow>();
+        Updates.Phase phase = Updates.Now;
+        rows.Add(DialogRow.Line(Updates.StatusText()));
+        if (phase == Updates.Phase.Available) {
+            rows.Add(DialogRow.Button("Get the update", get, true, false));
+            rows.Add(DialogRow.Link(Changelog.Bullets(Updates.Notes).Count > 0 ? "See what's new in " + Updates.Latest : "See what's new on GitHub", news));
+        } else {
+            rows.Add(DialogRow.Button(phase == Updates.Phase.Failed ? "Try again" : "Check for updates", check, false, phase == Updates.Phase.Checking));
+            rows.Add(DialogRow.Link("See what's new in " + Program.Version, news));
+        }
+        rows.Add(DialogRow.Link("TaskbarNet on GitHub", page));
+        rows.Add(DialogRow.Link("Open app folder", folder));
+        return rows;
+    }
+}
+// A line or paragraph of text inside a dialog. A real control, so a screen reader finds the words;
+// clicks pass through it, so the dialog can be dragged by its text.
+sealed class DialogLabel : Control {
+    public DialogLabel() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);
+        TabStop = false; AccessibleRole = AccessibleRole.StaticText;
+    }
+    const TextFormatFlags One = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+    public static int LineHeight(Font font) { return TextRenderer.MeasureText("Ag", font, Size.Empty, One).Height; }
+    // The dialog wraps its own lines, so what is measured and what is drawn can never disagree.
+    public static List<string> Lines(string text, Font font, int width) {
+        List<string> lines = new List<string>();
+        foreach (string paragraph in text.Replace("\r", "").Split('\n')) {
+            string line = "";
+            foreach (string word in paragraph.Split(' ')) {
+                string longer = line.Length == 0 ? word : line + " " + word;
+                if (line.Length > 0 && TextRenderer.MeasureText(longer, font, Size.Empty, One).Width > width) { lines.Add(line); line = word; }
+                else line = longer;
+            }
+            lines.Add(line);
+        }
+        return lines;
+    }
+    // An empty line (a paragraph break) is half a line tall.
+    public static int HeightOf(string text, Font font, int width) {
+        int line = LineHeight(font), total = 0;
+        foreach (string s in Lines(text, font, width)) total += s.Length == 0 ? line / 2 : line;
+        return total;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        e.Graphics.Clear(BackColor);
+        int line = LineHeight(Font), y = 0;
+        foreach (string s in Lines(Text, Font, Width)) {
+            if (s.Length == 0) { y += line / 2; continue; }
+            TextRenderer.DrawText(e.Graphics, s, Font, new Rectangle(0, y, Width, line), ForeColor, One | TextFormatFlags.EndEllipsis);
+            y += line;
+        }
+    }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x0084) { m.Result = new IntPtr(-1); return; }   // WM_NCHITTEST -> HTTRANSPARENT
+        base.WndProc(ref m);
+    }
+}
+// A button in a dialog, drawn in the Windows 11 look: the main one filled with the accent colour, the
+// others quiet, and a text-only kind for "Show details". Works with the mouse, Space and Enter.
+sealed class DialogButton : Control {
+    public enum Look { Main, Plain, Link }
+    public Look Kind = Look.Plain;
+    public bool Light, PictureFocus;
+    public float Zoom = 1f;
+    public Func<bool> KeyboardUsed;   // the focus ring shows only once the keyboard has been used, as in Windows
+    bool hot, mouseDown, spaceDown;
+    bool down { get { return mouseDown || spaceDown; } }
+    public DialogButton() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardClick | ControlStyles.StandardDoubleClick, false);   // WinForms would press it with any mouse button; see OnMouseUp
+        TabStop = true; AccessibleRole = AccessibleRole.PushButton;
+    }
+    // Room kept around the button for the focus ring.
+    public static int Ring(float scale) { return (int)Math.Round(4 * scale); }
+    public void Press() { OnClick(EventArgs.Empty); }
+    protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); AccessibleName = Text; Invalidate(); }
+    protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { mouseDown = true; Focus(); Invalidate(); } base.OnMouseDown(e); }
+    // Pressed only by the left button, and only when it is let go over the button (as Windows buttons behave).
+    internal bool Release(MouseButtons button, Point at) {
+        bool press = button == MouseButtons.Left && mouseDown && ClientRectangle.Contains(at);
+        if (button == MouseButtons.Left) { mouseDown = false; Invalidate(); }
+        return press;
+    }
+    protected override void OnMouseUp(MouseEventArgs e) { bool press = Release(e.Button, e.Location); base.OnMouseUp(e); if (press) Press(); }
+    protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space) { spaceDown = true; Invalidate(); e.Handled = true; } base.OnKeyDown(e); }
+    protected override void OnKeyUp(KeyEventArgs e) { if (e.KeyCode == Keys.Space && spaceDown) { spaceDown = false; Invalidate(); e.Handled = true; Press(); } base.OnKeyUp(e); }
+    protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+    protected override void OnEnabledChanged(EventArgs e) { hot = false; mouseDown = false; spaceDown = false; Invalidate(); base.OnEnabledChanged(e); }
+    protected override void OnLostFocus(EventArgs e) { spaceDown = false; Invalidate(); base.OnLostFocus(e); }
+    // Self-test: what a mouse press and release with this button would do.
+    internal bool WouldPress(MouseButtons button, Point at) { mouseDown = button == MouseButtons.Left; return Release(button, at); }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        bool dark = !Light;
+        int ring = Ring(Zoom);
+        g.Clear(BackColor);
+        g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.Half;
+        Rectangle face = Rectangle.Inflate(ClientRectangle, -ring, -ring);
+        TextFormatFlags centre = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix;
+        if (Kind == Look.Link) {
+            Color ink = Fluent.AccentText(dark);
+            TextRenderer.DrawText(g, Text, Font, face, ink, centre);
+            if (hot) {
+                Size words = TextRenderer.MeasureText(g, Text, Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                int left = face.Left + (face.Width - words.Width) / 2, under = face.Top + (face.Height + words.Height) / 2 - (int)Math.Round(1 * Zoom);
+                using (Pen line = new Pen(ink, Math.Max(1f, (float)Math.Round(Zoom)))) { g.SmoothingMode = SmoothingMode.None; g.DrawLine(line, left, under, left + words.Width, under); g.SmoothingMode = SmoothingMode.AntiAlias; }
+            }
+        } else {
+            Color fill = Kind == Look.Main ? Fluent.Accent(dark) : Fluent.Hover(dark);
+            if (down) fill = Fluent.Mix(fill, Fluent.Back(dark), Kind == Look.Main ? 0.25f : 0.4f);
+            else if (hot) fill = Kind == Look.Main ? Fluent.Mix(fill, Fluent.Back(dark), 0.12f) : Fluent.Mix(fill, Fluent.Ink(dark), 0.08f);
+            if (!Enabled) fill = Fluent.Mix(Fluent.Hover(dark), Fluent.Back(dark), 0.5f);   // busy: flat, grey words, no outline
+            using (GraphicsPath path = Fluent.Rounded(face, 4 * Zoom)) {
+                using (SolidBrush brush = new SolidBrush(fill)) g.FillPath(brush, path);
+                if (Kind == Look.Plain && Enabled) {
+                    RectangleF edge = face; edge.Inflate(-0.5f, -0.5f);
+                    using (GraphicsPath outline = Fluent.Rounded(edge, 4 * Zoom - 0.5f)) using (Pen pen = new Pen(Fluent.Outline(dark))) g.DrawPath(pen, outline);
+                }
+            }
+            TextRenderer.DrawText(g, Text, Font, face, !Enabled ? Fluent.Dim(dark) : Kind == Look.Main ? Fluent.On(fill) : Fluent.Ink(dark), centre);
+        }
+        if ((Focused && (KeyboardUsed == null || KeyboardUsed())) || PictureFocus) {
+            float width = Math.Max(2f, (float)Math.Round(2 * Zoom));
+            RectangleF around = ClientRectangle; around.Inflate(-width / 2f, -width / 2f);
+            using (GraphicsPath path = Fluent.Rounded(around, 4 * Zoom + ring - width / 2f)) using (Pen pen = new Pen(Fluent.Ink(dark), width)) g.DrawPath(pen, path);
+        }
+    }
+}
+// The app's own dialog, used for every message in place of a Windows message box: the hover popup's
+// colours and typeface, corners rounded by Windows, the main button in the accent colour, Enter and
+// Escape, and no system sound. It can be dragged by any empty part.
+public sealed class AppDialog : Form {
+    readonly DialogText text;
+    readonly bool light, followScreen;
+    float scale;
+    Font bodyFont, headFont, smallFont;
+    Bitmap mark;
+    internal readonly DialogLabel heading = new DialogLabel(), body = new DialogLabel(), note = new DialogLabel();
+    internal readonly DialogButton link = new DialogButton();
+    internal readonly TextBox details = new TextBox();
+    internal readonly List<DialogButton> buttons = new List<DialogButton>();
+    internal readonly List<Control> rowControls = new List<Control>();
+    List<DialogRow> rows = new List<DialogRow>();
+    internal Rectangle panel;
+    internal bool detailsOpen, keyboardUsed;
+    public int Result = -1;
+    // Test-only (set by --self-test): the dialog really opens and runs, but see-through, off-screen, with no taskbar
+    // button, and without taking the keyboard, so a test never interrupts whoever is using the PC.
+    internal static bool Quiet;
+    protected override bool ShowWithoutActivation { get { return Quiet; } }
+    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; if (Quiet) c.ExStyle |= 0x08000000 | 0x80; return c; } }
+    int S(float v) { return (int)Math.Round(v * scale); }
+    // Shows the dialog and waits for an answer: the number of the button chosen (0 = the main one).
+    public static int Show(DialogText text, bool light) { return Show(text, light, null); }
+    // opened: handed the dialog just before it appears, for a caller that changes its rows while it is open (About).
+    public static int Show(DialogText text, bool light, Action<AppDialog> opened) {
+        if (Program.SelfTest) return text.Buttons.Length - 1;   // tests never put a window on screen
+        // Always-on-top is set here only, for a dialog the user is about to see. Windows activates a window the moment it
+        // is made always-on-top, even a hidden one, so the copies made for tests and pictures must never have it.
+        using (AppDialog dialog = new AppDialog(text, light, 0f)) { dialog.TopMost = true; if (opened != null) opened(dialog); dialog.ShowDialog(); return dialog.Result; }
+    }
+    // fixedScale: 0 = use the scaling of the screen the pointer is on; otherwise draw at exactly this scale (tests and pictures).
+    internal AppDialog(DialogText what, bool lightTheme, float fixedScale) {
+        text = what; light = lightTheme; followScreen = fixedScale <= 0; scale = followScreen ? 1f : fixedScale;
+        bool dark = !light;
+        FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
+        ShowInTaskbar = true; MaximizeBox = false; MinimizeBox = false; ControlBox = false; DoubleBuffered = true;
+        Text = "TaskbarNet"; Icon = AppIcon.ForWindows; BackColor = Fluent.Back(dark);
+        AccessibleRole = AccessibleRole.Dialog; AccessibleName = text.Heading; AccessibleDescription = text.Body;
+        heading.Text = heading.AccessibleName = text.Heading; body.Text = body.AccessibleName = text.Body; note.Text = note.AccessibleName = text.Note;
+        heading.ForeColor = body.ForeColor = Fluent.Ink(dark); note.ForeColor = Fluent.Dim(dark);
+        link.Kind = DialogButton.Look.Link; link.AccessibleRole = AccessibleRole.Link; link.Cursor = Cursors.Hand;
+        link.Click += delegate { ToggleDetails(); };
+        details.ReadOnly = true; details.Multiline = true; details.BorderStyle = BorderStyle.None; details.WordWrap = true;
+        details.Text = text.Details.Replace("\r\n", "\n").Replace("\n", "\r\n");
+        details.BackColor = Fluent.Well(dark); details.ForeColor = Fluent.Ink(dark); details.AccessibleName = "Details"; details.Visible = false;
+        details.HandleCreated += delegate { Fluent.DarkScrollbars(details.Handle, dark); };
+        Controls.Add(heading); Controls.Add(body); Controls.Add(note); Controls.Add(link); Controls.Add(details);
+        for (int i = 0; i < text.Buttons.Length; i++) {
+            DialogButton button = new DialogButton();
+            int index = i;
+            button.Text = text.Buttons[i]; button.Kind = i == 0 && text.MainButton ? DialogButton.Look.Main : DialogButton.Look.Plain;
+            button.Click += delegate { Finish(index); };
+            buttons.Add(button); Controls.Add(button);
+        }
+        int order = 0;
+        foreach (Control control in Controls) { Dress(control); control.TabIndex = order++; }
+        if (followScreen) Location = Screen.FromPoint(Cursor.Position).WorkingArea.Location;
+        if (Quiet) { Opacity = 0; ShowInTaskbar = false; Location = new Point(-32000, -32000); }
+        Rebuild();
+        if (text.Rows.Count > 0) SetRows(text.Rows);
+    }
+    void Dress(Control control) {
+        control.BackColor = control == details ? Fluent.Well(!light) : Fluent.Back(!light);
+        DialogButton button = control as DialogButton;
+        if (button != null) { button.Light = light; button.KeyboardUsed = delegate { return keyboardUsed; }; }
+    }
+    // Replaces the extra rows while the dialog is open (About's update line and buttons) and keeps the keyboard where it was.
+    internal void SetRows(List<DialogRow> next) {
+        int had = rowControls.IndexOf(ActiveControl);
+        foreach (Control old in rowControls) { Controls.Remove(old); old.Dispose(); }
+        rowControls.Clear();
+        rows = next ?? new List<DialogRow>();
+        foreach (DialogRow row in rows) {
+            Control control;
+            if (row.Kind == DialogRow.Sort.Text) { control = new DialogLabel(); control.ForeColor = Fluent.Ink(!light); }
+            else {
+                DialogButton button = new DialogButton();
+                button.Kind = row.Kind == DialogRow.Sort.Link ? DialogButton.Look.Link : row.Kind == DialogRow.Sort.MainButton ? DialogButton.Look.Main : DialogButton.Look.Plain;
+                if (row.Kind == DialogRow.Sort.Link) { button.AccessibleRole = AccessibleRole.Link; button.Cursor = Cursors.Hand; }
+                button.Enabled = !row.Busy;
+                Action run = row.Run;
+                button.Click += delegate { if (run != null) run(); };   // does its job; the dialog stays open
+                control = button;
+            }
+            control.Text = control.AccessibleName = row.Text;
+            Dress(control);
+            rowControls.Add(control); Controls.Add(control);
+        }
+        FontRows();
+        // The keyboard follows reading order: details, the rows, then the buttons at the bottom.
+        int order = 0;
+        foreach (Control control in new Control[] { heading, body, link, details }) control.TabIndex = order++;
+        foreach (Control control in rowControls) control.TabIndex = order++;
+        note.TabIndex = order++;
+        foreach (DialogButton button in buttons) button.TabIndex = order++;
+        Arrange();
+        if (had >= 0 && Visible && !Quiet) {
+            Control back = had < rowControls.Count && rowControls[had] is DialogButton && rowControls[had].Enabled ? rowControls[had] : buttons[0];
+            back.Select();
+        }
+    }
+    void FontRows() {
+        for (int i = 0; i < rowControls.Count; i++) {
+            rowControls[i].Font = rows[i].Kind == DialogRow.Sort.Link ? smallFont : bodyFont;
+            DialogButton button = rowControls[i] as DialogButton;
+            if (button != null) button.Zoom = scale;
+        }
+    }
+    protected override void Dispose(bool disposing) {
+        if (disposing) { foreach (Font font in new[] { bodyFont, headFont, smallFont }) if (font != null) font.Dispose(); if (mark != null) mark.Dispose(); }
+        base.Dispose(disposing);
+    }
+    // Three text sizes: 16 px heading, 14 px body and buttons, 13 px for the quiet parts (the popup's size).
+    void Rebuild() {
+        Font[] old = { bodyFont, headFont, smallFont };
+        bodyFont = Fluent.Text(14 * scale, FontStyle.Regular); headFont = Fluent.Text(16 * scale, FontStyle.Bold); smallFont = Fluent.Text(13 * scale, FontStyle.Regular);
+        heading.Font = headFont; body.Font = bodyFont; note.Font = smallFont; link.Font = smallFont; details.Font = smallFont;
+        link.Zoom = scale;
+        foreach (DialogButton button in buttons) { button.Font = bodyFont; button.Zoom = scale; }
+        foreach (Font font in old) if (font != null) font.Dispose();
+        FontRows();
+        Arrange();
+    }
+    void Arrange() {
+        int pad = S(24), width = S(400), inner = width - pad * 2, ring = DialogButton.Ring(scale);
+        // About (Hero): the icon at 48 px with the name and version beside it. Every other dialog: the small mark and
+        // "TaskbarNet" in the corner, then the heading across the full width.
+        int left = text.Hero ? pad + S(48) + S(16) : pad, column = width - pad - left, y = text.Hero ? S(24) : S(20) + S(16) + S(16);
+        heading.Bounds = new Rectangle(left, y, column, DialogLabel.HeightOf(heading.Text, headFont, column)); y = heading.Bottom;
+        body.Visible = body.Text.Length > 0; note.Visible = note.Text.Length > 0;
+        if (body.Text.Length > 0) { y += text.Hero ? S(4) : S(8); body.Bounds = new Rectangle(left, y, column, DialogLabel.HeightOf(body.Text, bodyFont, column)); y = body.Bottom; }
+        if (text.Hero) y = Math.Max(y, S(24) + S(48));
+        bool hasDetails = text.Details.Length > 0;
+        link.Visible = hasDetails; details.Visible = hasDetails && detailsOpen; panel = Rectangle.Empty;
+        if (hasDetails) {
+            link.Text = detailsOpen ? "Hide details" : "Show details";
+            int words = TextRenderer.MeasureText(link.Text, smallFont, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+            link.Bounds = new Rectangle(pad - ring - S(4), y + S(4), words + ring * 2 + S(8), S(32));
+            y = link.Bottom;
+            if (detailsOpen) {
+                int box = S(8), room = inner - box * 2, line = TextRenderer.MeasureText("Ag", smallFont, Size.Empty, TextFormatFlags.NoPadding).Height;
+                int wanted = TextRenderer.MeasureText(details.Text, smallFont, new Size(room - S(6), int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix).Height + S(2);
+                details.ScrollBars = wanted > line * 8 ? ScrollBars.Vertical : ScrollBars.None;
+                int tall = Math.Min(wanted, line * 8);
+                panel = new Rectangle(pad, y, inner, tall + box * 2);
+                details.Bounds = new Rectangle(pad + box, y + box, room, tall);
+                y = panel.Bottom;
+            }
+        }
+        // Extra rows: a sentence gets 16 px of air above it, a button 12, links sit close together in a list.
+        for (int i = 0; i < rowControls.Count; i++) {
+            DialogRow.Sort kind = rows[i].Kind;
+            TextFormatFlags one = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+            if (kind == DialogRow.Sort.Text) {
+                y += S(16);
+                rowControls[i].Bounds = new Rectangle(pad, y, inner, DialogLabel.HeightOf(rows[i].Text, bodyFont, inner)); y = rowControls[i].Bottom;
+            } else if (kind == DialogRow.Sort.Link) {
+                bool afterLink = i > 0 && rows[i - 1].Kind == DialogRow.Sort.Link;
+                rowControls[i].Bounds = new Rectangle(pad - ring - S(4), y + (afterLink ? 0 : S(4)), TextRenderer.MeasureText(rows[i].Text, smallFont, Size.Empty, one).Width + ring * 2 + S(8), S(32)); y = rowControls[i].Bottom;
+            } else {
+                int wide = Math.Max(S(96), TextRenderer.MeasureText(rows[i].Text, bodyFont, Size.Empty, one).Width + S(32)) + ring * 2;
+                rowControls[i].Bounds = new Rectangle(pad - ring, y + S(12) - ring, wide, S(32) + ring * 2); y = rowControls[i].Bottom - ring;
+            }
+        }
+        // The quieter note comes last, after the details it does not belong to.
+        if (note.Text.Length > 0) { y += S(12); note.Bounds = new Rectangle(pad, y, inner, DialogLabel.HeightOf(note.Text, smallFont, inner)); y = note.Bottom; }
+        y += S(24) - ring;
+        int x = width - pad + ring;
+        for (int i = buttons.Count - 1; i >= 0; i--) {
+            int wide = Math.Max(S(96), TextRenderer.MeasureText(buttons[i].Text, bodyFont, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + S(32)) + ring * 2;
+            x -= wide;
+            buttons[i].Bounds = new Rectangle(x, y, wide, S(32) + ring * 2);
+            x -= S(8) - ring * 2;
+        }
+        ClientSize = new Size(width, y + ring + S(32) + pad);
+        if (IsHandleCreated && Visible) {   // keep the whole dialog on its screen when it grows
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            Location = new Point(Math.Max(area.Left, Math.Min(Left, area.Right - Width)), Math.Max(area.Top, Math.Min(Top, area.Bottom - Height)));
+        }
+        Invalidate(true);
+    }
+    // Self-test: every part inside the dialog and in reading order, none overlapping, no text cut off.
+    internal bool LayoutOk() {
+        int ring = DialogButton.Ring(scale);
+        Rectangle all = new Rectangle(Point.Empty, ClientSize), row = buttons[0].Bounds;
+        foreach (DialogButton button in buttons) row = Rectangle.Union(row, button.Bounds);
+        List<Rectangle> stack = new List<Rectangle> { heading.Bounds };
+        if (body.Text.Length > 0) stack.Add(body.Bounds);
+        if (text.Details.Length > 0) { stack.Add(link.Bounds); if (detailsOpen) stack.Add(panel); }
+        foreach (Control extra in rowControls) stack.Add(extra.Bounds);
+        if (note.Text.Length > 0) stack.Add(note.Bounds);
+        stack.Add(row);
+        for (int i = 0; i < stack.Count; i++)
+            if (!all.Contains(stack[i]) || stack[i].Height <= 0 || (i > 0 && stack[i].Top < stack[i - 1].Bottom)) return false;
+        for (int i = 1; i < buttons.Count; i++) if (buttons[i].Left < buttons[i - 1].Right) return false;
+        if (detailsOpen && text.Details.Length > 0 && !panel.Contains(details.Bounds)) return false;
+        foreach (DialogLabel label in Controls.OfType<DialogLabel>()) {
+            if (label.Text.Length == 0) continue;
+            if (label.Height < DialogLabel.HeightOf(label.Text, label.Font, label.Width)) return false;
+            foreach (string line in DialogLabel.Lines(label.Text, label.Font, label.Width))
+                if (TextRenderer.MeasureText(line, label.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width > label.Width) return false;
+        }
+        foreach (DialogButton button in Controls.OfType<DialogButton>())
+            if (button.Text.Length > 0 && TextRenderer.MeasureText(button.Text, button.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width > button.Width - ring * 2 - S(8)) return false;
+        if (text.Hero && (heading.Left < S(24) + S(48) || heading.Top != S(24))) return false;
+        return ClientSize.Width == S(400) && row.Bottom - ring + S(24) == ClientSize.Height;
+    }
+    internal void ToggleDetails() { detailsOpen = !detailsOpen; Arrange(); }
+    internal void Finish(int index) { Result = index; if (Modal) DialogResult = DialogResult.OK; else if (Visible) Close(); }
+    // Enter presses the button that has the keyboard, or the main one. Escape and Alt+F4 take the way out.
+    internal bool HandleKey(Keys key, Control focused) {
+        if (key == Keys.Tab || key == (Keys.Tab | Keys.Shift) || key == Keys.Left || key == Keys.Right || key == Keys.Up || key == Keys.Down) {
+            if (!keyboardUsed) { keyboardUsed = true; Invalidate(true); }
+            return false;
+        }
+        if (key == Keys.Escape || key == (Keys.Alt | Keys.F4)) { Finish(buttons.Count - 1); return true; }
+        if ((key & Keys.Alt) == Keys.Alt) return true;   // no menu here: an Alt+letter would only make Windows ding
+        if (key == Keys.Enter) {
+            DialogButton button = focused as DialogButton;
+            if (button != null) button.Press(); else Finish(0);
+            return true;
+        }
+        return false;
+    }
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) { return HandleKey(keyData, ActiveControl) || base.ProcessCmdKey(ref msg, keyData); }
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        Fluent.Round(Handle, Fluent.Line(!light));
+        if (!followScreen) return;
+        float found = 0;
+        try { found = Native.GetDpiForWindow(Handle) / 96f; } catch (Exception) { }
+        if (found > 0 && Math.Abs(found - scale) > 0.01f) { scale = found; Rebuild(); }
+        Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
+        Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
+    }
+    protected override void OnShown(EventArgs e) { base.OnShown(e); if (!Quiet && buttons.Count > 0) buttons[0].Select(); }
+    protected override void OnFormClosing(FormClosingEventArgs e) { if (Result < 0) Result = buttons.Count - 1; base.OnFormClosing(e); }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x02E0 && followScreen) {   // WM_DPICHANGED: dragged to a screen with another scaling
+            float next = (m.WParam.ToInt64() & 0xFFFF) / 96f;
+            if (next > 0 && Math.Abs(next - scale) > 0.01f) { scale = next; Rebuild(); }
+            // Windows says where the window should sit on the new screen: take that corner, keep our own rebuilt size.
+            if (m.LParam != IntPtr.Zero) { Native.Rect suggested = (Native.Rect)Marshal.PtrToStructure(m.LParam, typeof(Native.Rect)); Location = new Point(suggested.Left, suggested.Top); }
+            return;
+        }
+        base.WndProc(ref m);
+        if (m.Msg == 0x0084 && m.Result == new IntPtr(1)) m.Result = new IntPtr(2);   // WM_NCHITTEST: empty parts drag the dialog
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        bool dark = !light;
+        g.Clear(Fluent.Back(dark));
+        int pad = S(24), top = text.Hero ? S(24) : S(20), edge = text.Hero ? S(48) : S(16);
+        if (mark == null || mark.Width != edge) { if (mark != null) mark.Dispose(); mark = AppIcon.Draw(edge); }
+        g.DrawImageUnscaled(mark, pad, top);
+        if (!text.Hero) TextRenderer.DrawText(g, "TaskbarNet", smallFont, new Rectangle(pad + edge + S(8), top - S(4), Width - pad * 2 - edge - S(8), edge + S(8)), Fluent.Dim(dark), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
+        if (!panel.IsEmpty) {
+            g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.Half;
+            using (GraphicsPath well = Fluent.Rounded(panel, 4 * scale)) using (SolidBrush fill = new SolidBrush(Fluent.Well(dark))) g.FillPath(fill, well);
+        }
+    }
+    // A picture of the dialog without showing it (self-test and the off-screen picture helper).
+    internal Bitmap Snapshot() {
+        ForceHandles(this);
+        Bitmap picture = new Bitmap(ClientSize.Width, ClientSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        DrawToBitmap(picture, new Rectangle(Point.Empty, ClientSize));
+        return picture;
+    }
+    static void ForceHandles(Control control) { IntPtr handle = control.Handle; foreach (Control child in control.Controls) ForceHandles(child); }
 }
 public class Meter : Form {
     readonly Native.WinEventCallback shellEvent;
@@ -1259,8 +2082,15 @@ public class Meter : Form {
         };
         statusPath = status;
         settings = owner != null ? owner.settings : LoadSettings();
+        if (owner == null && !Program.SelfTest) {
+            // A changed version number means the app was just updated: What's new shows once. A new install is not an update.
+            announce = ShouldAnnounce(settings.LastVersion, settingsExisted);
+            settings.LastVersion = Program.Version;
+            Updates.Changed += delegate { try { if (IsHandleCreated) BeginInvoke(new Action(UpdatesChanged)); } catch (Exception) { } };
+            nextUpdateCheck = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 20;   // first check 20 s after start, so signing in is not slowed
+        }
         Text = "TaskbarNet"; FormBorderStyle = FormBorderStyle.None;
-        ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
+        ShowInTaskbar = false; StartPosition = FormStartPosition.Manual;
         AutoScaleMode = AutoScaleMode.None;
         DoubleBuffered = true;
         BackColor = Color.Black; ForeColor = Color.White;
@@ -1311,6 +2141,9 @@ public class Meter : Form {
             } catch (Exception) { }
         });
         Shown += delegate {
+            if (announce) { announce = false; SaveSettings(); BeginInvoke(new Action(delegate { AppDialog.Show(Say.WhatsNew(Program.Version, Changelog.Items(Changelog.Text, Program.Version)), DarkText()); })); }
+        };
+        Shown += delegate {
             if (primary == null) { UpdateMeter(); timer.Start(); } else Place();
             if (shellHooks.Count == 0) {
                 shellHooks.Add(Native.SetWinEventHook(3, 7, IntPtr.Zero, shellEvent, 0, 0, 2));
@@ -1335,27 +2168,10 @@ public class Meter : Form {
             } else { menuWatch.Dispose(); tray.Dispose(); menu.Dispose(); primary.secondaries.Remove(this); }
         };
     }
-    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
-    // Tray icon: an upload and a download arrow on a transparent background, drawn at the taskbar's DPI.
+    // Tray icon: the app's LED-meter mark in one colour, white on a dark taskbar and near-black on a light one,
+    // drawn at the taskbar's DPI.
     internal static Icon MakeTrayIcon(int size, bool lightTaskbar) {
-        Color ink = lightTaskbar ? Color.FromArgb(28, 28, 30) : Color.White;
-        using (Bitmap bitmap = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb)) {
-            using (Graphics g = Graphics.FromImage(bitmap)) {
-                g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.Clear(Color.Transparent);
-                float stroke = Math.Max(1.5f, size / 9f), top = size * 0.16f, bottom = size * 0.84f, head = size * 0.22f;
-                float upX = size * 0.32f, downX = size * 0.68f;
-                using (Pen pen = new Pen(ink, stroke)) {
-                    pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
-                    g.DrawLine(pen, upX, bottom, upX, top);
-                    g.DrawLines(pen, new[] { new PointF(upX - head, top + head), new PointF(upX, top), new PointF(upX + head, top + head) });
-                    g.DrawLine(pen, downX, top, downX, bottom);
-                    g.DrawLines(pen, new[] { new PointF(downX - head, bottom - head), new PointF(downX, bottom), new PointF(downX + head, bottom - head) });
-                }
-            }
-            IntPtr handle = bitmap.GetHicon();
-            try { return (Icon)Icon.FromHandle(handle).Clone(); } finally { DestroyIcon(handle); }
-        }
+        using (Bitmap bitmap = AppIcon.DrawMark(size, lightTaskbar ? Color.FromArgb(28, 28, 30) : Color.White)) return AppIcon.ToIcon(bitmap);
     }
     int trayIconSize;
     bool trayIconLight;
@@ -1389,9 +2205,12 @@ public class Meter : Form {
         base.WndProc(ref m);
     }
     protected override bool ShowWithoutActivation { get { return true; } }
-    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x00080000; return c; } }
+    // 0x8 = always on top, set as a window style and not through Form.TopMost (see HoverCard: TopMost takes the keyboard).
+    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x00080000 | 0x8; return c; } }
+    bool settingsExisted;
     Settings LoadSettings() {
         Settings loaded;
+        settingsExisted = File.Exists(settingsPath);
         try { using (Stream s = File.OpenRead(settingsPath)) loaded = (Settings)SettingsXml.Deserialize(s); }
         catch { loaded = new Settings(); }
         if (loaded.MonitorOffsets == null) loaded.MonitorOffsets = new List<MonitorOffset>();
@@ -1409,7 +2228,7 @@ public class Meter : Form {
             }
         } catch (Exception e) {
             // Say so once per run: repeating it after every drag would be worse than losing the position.
-            if (!saveWarned) { saveWarned = true; MessageBox.Show("Settings could not be saved, so changes last only until the meter closes.\n\n" + e.Message, "TaskbarNet"); }
+            if (!saveWarned) { saveWarned = true; AppDialog.Show(Say.SaveFailed(e.Message), DarkText()); }
         }
     }
     bool StartupEnabled() {
@@ -1489,20 +2308,20 @@ public class Meter : Form {
         try {
             string output;
             if (mode == "admin") {
-                if (!isAdmin) { MessageBox.Show("Restart TaskbarNet as administrator first, then choose this option.", "TaskbarNet"); return; }
+                if (!isAdmin) { AppDialog.Show(Say.AdminFirst(), DarkText()); return; }
                 string error = CreateElevatedTask();
-                if (error != null) { MessageBox.Show("Could not create the startup task.\n\n" + error, "TaskbarNet"); return; }
+                if (error != null) { AppDialog.Show(Say.StartupFailed(false, error), DarkText()); return; }
                 startupTask = true; SetRunKey(false);
                 string locked = SecureFolder();
-                if (locked != null) MessageBox.Show("The startup task was created, but the app folder could not be protected.\n\n" + locked, "TaskbarNet");
+                if (locked != null) AppDialog.Show(Say.FolderUnprotected(locked), DarkText());
                 return;
             }
             if (startupTask) {
-                if (RunSchtasks("/Delete /TN \"TaskbarNet\" /F", out output) != 0) { MessageBox.Show("Could not remove the administrator startup task. Restart as administrator and try again.\n\n" + output.Trim(), "TaskbarNet"); return; }
+                if (RunSchtasks("/Delete /TN \"TaskbarNet\" /F", out output) != 0) { AppDialog.Show(Say.StartupLocked(output), DarkText()); return; }
                 startupTask = false;
             }
             SetRunKey(mode == "normal");
-        } catch (Exception e) { MessageBox.Show(e.Message, "Could not update startup setting"); }
+        } catch (Exception e) { AppDialog.Show(Say.StartupFailed(mode == "off", e.Message), DarkText()); }
     }
     void RefreshAdapters() {
         if (Interlocked.CompareExchange(ref refreshingAdapters, 1, 0) != 0) return;
@@ -1560,6 +2379,7 @@ public class Meter : Form {
         while (menu.Items.Count > 0) { ToolStripItem item = menu.Items[0]; menu.Items.RemoveAt(0); item.Dispose(); }
         fluent.Dark = !DarkText();
         ToolStripMenuItem title = new ToolStripMenuItem("TaskbarNet " + Program.Version + "   ↑ " + Format(rate.Up) + "  ↓ " + Format(rate.Down) + " MB/s"); title.Enabled = false; menu.Items.Add(title);
+        if (Updates.Now == Updates.Phase.Available) menu.Items.Add("Version " + Updates.Latest + " is available…", null, delegate { ShowAbout(); });
         if (HiddenReason(placement).Length > 0) { ToolStripMenuItem why = new ToolStripMenuItem(HiddenReason(placement)); why.Enabled = false; menu.Items.Add(why); }
         ToolStripMenuItem current = new ToolStripMenuItem(rate.Name + (isAdmin ? "  ·  administrator" : "")); current.Enabled = false; menu.Items.Add(current);
         menu.Items.Add(new ToolStripSeparator());
@@ -1610,9 +2430,7 @@ public class Meter : Form {
         menu.Items.Add(position);
         menu.Items.Add(new ToolStripSeparator());
 
-        menu.Items.Add("Connection details…", null, delegate { Details(); });
         menu.Items.Add("Copy readings", null, delegate { CopyStats(); });
-        menu.Items.Add("Open app folder", null, delegate { OpenFolder(); });
         menu.Items.Add(new ToolStripSeparator());
 
         ToolStripMenuItem startup = new ToolStripMenuItem("Start with Windows");
@@ -1626,6 +2444,7 @@ public class Meter : Form {
         menu.Items.Add(startup);
         if (!isAdmin) menu.Items.Add("Restart as administrator…", null, delegate { RestartElevated(); });
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("About TaskbarNet…", null, delegate { ShowAbout(); });
         menu.Items.Add("Exit", null, delegate { Close(); });
         OpenSubmenusOnHover(menu.Items);
     }
@@ -1658,8 +2477,32 @@ public class Meter : Form {
         ToolStripMenuItem item = new ToolStripMenuItem(name); item.Checked = settings.Adapter == id; item.Tag = PickOne;
         item.Click += delegate { ChooseAdapter(id); }; parent.DropDownItems.Add(item);
     }
-    void Details() {
-        MessageBox.Show("TaskbarNet " + Program.Version + "\n\nAdapter: " + rate.Name + "\nUpload: " + Format(rate.Up) + " MB/s\nDownload: " + Format(rate.Down) + " MB/s\n" + TodayText() + " (while the meter runs)\n\n1 MB = 1,000,000 bytes. Updates every " + (settings.Interval / 1000.0).ToString("0.#", CultureInfo.InvariantCulture) + " s.\nMeasures adapter traffic, including local network traffic.\n\nDrag horizontally to move. Right-click for settings.\n" + (rate.Error.Length > 0 ? "\n" + rate.Error : ""), "TaskbarNet", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    // About, the update check and What's new.
+    AppDialog about;
+    bool announce;
+    long nextUpdateCheck;
+    internal static bool ShouldAnnounce(string lastVersion, bool settingsExisted) { return settingsExisted && lastVersion != Program.Version; }
+    void UpdatesChanged() { if (about != null && !about.IsDisposed) about.SetRows(AboutRows()); }
+    List<DialogRow> AboutRows() {
+        return Say.AboutRows(delegate { Updates.Check(); }, delegate { OpenPage(Updates.Page + "/releases/latest"); }, delegate { ShowNews(); }, delegate { OpenPage(Updates.Page); }, delegate { OpenFolder(); });
+    }
+    void ShowAbout() {
+        if (about != null) return;   // already open: the tray icon's menu still works while a dialog is up
+        if (Updates.Now == Updates.Phase.Never) Updates.Check();
+        try { AppDialog.Show(Say.About(GpuAdapter.Main != null && GpuAdapter.Main.IsAmd, AboutRows()), DarkText(), delegate(AppDialog opened) { about = opened; }); }
+        finally { about = null; }
+    }
+    // What's new: for a waiting update, the notes GitHub sent (or its page when there are none); otherwise this version's part of CHANGELOG.md.
+    void ShowNews() {
+        bool waiting = Updates.Now == Updates.Phase.Available;
+        List<string> items = waiting ? Changelog.Bullets(Updates.Notes) : Changelog.Items(Changelog.Text, Program.Version);
+        if (waiting && items.Count == 0) { OpenPage(Updates.Page + "/releases/latest"); return; }
+        AppDialog.Show(Say.WhatsNew(waiting ? Updates.Latest : Program.Version, items), DarkText());
+    }
+    // Through Explorer, so the browser opens with the user's ordinary rights even when the meter runs as administrator.
+    static void OpenPage(string address) {
+        try { Process opened = Process.Start("explorer.exe", "\"" + address + "\""); if (opened != null) opened.Dispose(); }
+        catch (Exception) { }
     }
     static string Format(double n) { return n.ToString("0.00", CultureInfo.InvariantCulture); }
     string RateText(double mb) { return rate.Error.Length > 0 ? "—" : Format(mb); }
@@ -1667,6 +2510,7 @@ public class Meter : Form {
         if (menuOpen) return;
         hardware.Refresh();
         long nowStamp = Stopwatch.GetTimestamp();
+        if (nextUpdateCheck != 0 && nowStamp > nextUpdateCheck) { nextUpdateCheck = nowStamp + Stopwatch.Frequency * 86400; Updates.Check(); }   // once a day
         if (network.Running && nowStamp - network.LastUse > Stopwatch.Frequency * 30) { network.LastUse = nowStamp; ThreadPool.QueueUserWorkItem(delegate { network.Stop(); }); }
         SyncSecondaries();
         RefreshTheme(nowStamp); UpdateTrayIcon();
@@ -1853,7 +2697,7 @@ public class Meter : Form {
             default: title = CardTitle(CellNames[cell], hardware.Vram, hardware.Vram != "—" && hardware.VramTotal > 0 ? ProcessUsage.Bytes(hardware.VramUsed) + " of " + ProcessUsage.Bytes(hardware.VramTotal) + (hardware.VramShared ? " shared" : "") : null); break;
         }
         float px = meterFont != null ? meterFont.Size : 12f, scale = px / 12f;
-        card.SetContent(title, rows ?? new List<UsageRow>(), note, cell < 2 ? TodayText() : cell == 5 ? VramFootnote(GpuAdapter.Main, hardware.Vram) : "", px + scale, DarkText(), scale);
+        card.SetContent(title, rows ?? new List<UsageRow>(), note, cell < 2 ? (rate.Error.Length > 0 ? "" : rate.Name + " · ") + TodayText() : cell == 5 ? VramFootnote(GpuAdapter.Main, hardware.Vram) : "", px + scale, DarkText(), scale);
         Rectangle area = Screen.FromRectangle(Bounds).Bounds;
         int x = Left + CellCenterX(cell) - card.Width / 2;
         x = Math.Max(area.Left + 4, Math.Min(x, area.Right - card.Width - 4));
@@ -2157,6 +3001,9 @@ public class Meter : Form {
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
     public const string Version = "1.1.1";
+    public const string Author = "Ali Chehade Farhat";
+    // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
+    public const string Repo = "alistotleLB/TaskbarNet";
     public static bool SelfTest;
     [STAThread] static int Main(string[] args) {
         try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
@@ -2172,6 +3019,16 @@ static class Program {
             }
             // Wait so a build can replace the executable straight afterwards.
             foreach (Process owner in owners) { try { owner.WaitForExit(5000); } catch (Exception) { } owner.Dispose(); }
+            return 0;
+        }
+        // Writes the app icon (every size) as a .ico file. Build.ps1 uses it; no window.
+        if (args.Length >= 2 && args[0] == "--make-icon") { try { File.WriteAllBytes(args[1], AppIcon.Ico()); return 0; } catch (Exception) { return 1; } }
+        // One real update check, written to a file: what GitHub answered, as the app would show it. No window.
+        if (args.Length >= 2 && args[0] == "--update-probe") {
+            Updates.Check();
+            Stopwatch waited = Stopwatch.StartNew();
+            while (Updates.Now == Updates.Phase.Checking && waited.ElapsedMilliseconds < 40000) Thread.Sleep(50);
+            File.WriteAllLines(args[1], new[] { "asked: " + Program.Repo, "state: " + Updates.Now, "shown: " + Updates.StatusText(), "latest: " + Updates.Latest, "items: " + Changelog.Bullets(Updates.Notes).Count, "took: " + waited.ElapsedMilliseconds + " ms" });
             return 0;
         }
         if (args.Length >= 2 && args[0] == "--probe") {
@@ -2249,7 +3106,155 @@ static class Program {
             List<UsageRow> top = ProcessUsage.Top(groups, ProcessUsage.Percent1, 100, 0);
             if (top.Count != 3 || top[0].Name != "x" || top[1].Name != "chrome ×2" || top[1].Value != "15.0%" || top[2].Name != "code") return 7;
             using (Icon trayIcon = Meter.MakeTrayIcon(24, false)) if (trayIcon.Width != 24) return 9;
-            using (Meter m = new Meter(null)) { m.Show(); Stopwatch wait = Stopwatch.StartNew(); while(wait.ElapsedMilliseconds < 900) { Application.DoEvents(); Thread.Sleep(10); }
+            // The app icon (code 15): every size Windows asks for, segments on whole pixels and fat at the small sizes,
+            // the three colours present, a well-formed .ico, and that icon plus the author's name built into this very file.
+            foreach (int size in AppIcon.Sizes) {
+                AppIcon.Grid grid = AppIcon.Layout(size, true);
+                int across = grid.Count * grid.W + (grid.Count - 1) * grid.Gap;
+                if (grid.X < 1 || grid.X + across > size - 1 || grid.Y < 1 || grid.W < grid.H || (size <= 24 && (grid.Count > 4 || grid.W < 4))) return 15;
+                using (Bitmap picture = AppIcon.Draw(size)) {
+                    if (picture.Width != size || picture.Height != size || picture.GetPixel(0, 0).A != 0 || picture.GetPixel(size / 2, 1).A != 255) return 15;
+                    bool ice = false, coral = false, unlit = false;
+                    for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) { int c = picture.GetPixel(x, y).ToArgb(); ice |= c == AppIcon.Ice.ToArgb(); coral |= c == AppIcon.Coral.ToArgb(); unlit |= c == AppIcon.Unlit.ToArgb(); }
+                    if (!ice || !coral || !unlit) return 15;
+                }
+            }
+            if (!AppIcon.SizesIn(AppIcon.Ico()).SequenceEqual(AppIcon.Sizes)) return 15;
+            List<int> builtIn = AppIcon.SizesInFile(Application.ExecutablePath); builtIn.Sort();
+            if (!builtIn.SequenceEqual(AppIcon.Sizes)) return 15;
+            FileVersionInfo about = FileVersionInfo.GetVersionInfo(Application.ExecutablePath);
+            if (about.CompanyName != Program.Author || (about.LegalCopyright ?? "").IndexOf(Program.Author, StringComparison.Ordinal) < 0) return 15;
+            // The tray mark: one colour only, white or near-black with the taskbar, at each scaling.
+            foreach (int size in new[] { 16, 20, 24, 32 }) foreach (bool lightBar in new[] { false, true }) {
+                Color ink = lightBar ? Color.FromArgb(28, 28, 30) : Color.White;
+                using (Bitmap mark = AppIcon.DrawMark(size, ink)) {
+                    int solid = 0;
+                    for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) {
+                        Color c = mark.GetPixel(x, y);
+                        if (c.A < 128) continue;
+                        if (Math.Abs(c.R - ink.R) > 2 || Math.Abs(c.G - ink.G) > 2 || Math.Abs(c.B - ink.B) > 2) return 15;
+                        if (c.A == 255) solid++;
+                    }
+                    if (solid < size) return 15;
+                }
+                using (Icon trayIcon = Meter.MakeTrayIcon(size, lightBar)) if (trayIcon.Width != size) return 15;
+            }
+            // The app's own dialog (code 16): nothing cut off or overlapping in dark and light at each scaling, details open
+            // and close, Enter and Escape choose the right button, and the picture has the surface, accent and focus colours.
+            DialogText sample = new DialogText("Couldn't set TaskbarNet to start with Windows", "A long sentence that has to wrap on to a second line whatever the scaling, so the layout is tested with it.", "ERROR: Access is denied.\r\nA second line of raw text.");
+            sample.Note = "A quieter note."; sample.Buttons = new[] { "Restart as administrator", "Cancel" };
+            foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f }) {
+                using (AppDialog dialog = new AppDialog(sample, lightTheme, scale)) {
+                    if (!dialog.LayoutOk()) return 16;
+                    int closed = dialog.Height;
+                    if (!dialog.HandleKey(Keys.Enter, dialog.link) || !dialog.detailsOpen || dialog.Result != -1 || dialog.Height <= closed || !dialog.LayoutOk()) return 16;
+                    dialog.buttons[1].PictureFocus = true;
+                    Rectangle well = dialog.panel;
+                    using (Bitmap picture = dialog.Snapshot()) {
+                        DialogButton main = dialog.buttons[0], other = dialog.buttons[1];
+                        Func<int, int, Color, bool> shows = (x, y, colour) => (picture.GetPixel(x, y).ToArgb() & 0xFFFFFF) == (colour.ToArgb() & 0xFFFFFF);
+                        if (!shows(2, 2, Fluent.Back(!lightTheme)) || !shows(main.Left + main.Width / 2, main.Top + DialogButton.Ring(scale) + 2, Fluent.Accent(!lightTheme))) return 16;
+                        if (!shows(other.Left + other.Width / 2, other.Top, Fluent.Ink(!lightTheme)) || !shows(well.Left + well.Width / 2, well.Top + 2, Fluent.Well(!lightTheme))) return 16;
+                    }
+                    // Code 18: a dialog made only for a test or a picture must never come to the front (it would take the keyboard from whoever is working).
+                    if (Native.GetForegroundWindow() == dialog.Handle || dialog.TopMost) return 18;
+                    dialog.ToggleDetails();
+                    if (dialog.Height != closed || dialog.detailsOpen) return 16;
+                    DialogButton tried = dialog.buttons[0];
+                    if (!tried.WouldPress(MouseButtons.Left, new Point(tried.Width / 2, tried.Height / 2)) || tried.WouldPress(MouseButtons.Right, new Point(tried.Width / 2, tried.Height / 2)) || tried.WouldPress(MouseButtons.Left, new Point(-5, -5))) return 16;
+                    if (!dialog.HandleKey(Keys.Enter, null) || dialog.Result != 0 || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 1) return 16;
+                    dialog.Result = -1;
+                    if (!dialog.HandleKey(Keys.Enter, dialog.buttons[1]) || dialog.Result != 1 || dialog.HandleKey(Keys.Tab, null) || !dialog.keyboardUsed) return 16;
+                }
+            }
+            // Every real message: a short heading without a full stop, a body, a layout that fits, and no window in a test run.
+            foreach (DialogText said in new[] { Say.SaveFailed("x"), Say.AdminFirst(), Say.StartupFailed(false, "x"), Say.StartupFailed(true, "x"), Say.FolderUnprotected("x"), Say.StartupLocked("x"), Say.WhatsNew("1.2.0", new List<string> { "Easier to read: every label now sits right next to its own number, with clear gaps between the groups.", "Plainer menu: simpler words." }), Say.WhatsNew("1.1.1", new List<string>()) }) {
+                if (said.Heading.Length == 0 || said.Heading.Length > 48 || said.Heading.EndsWith(".", StringComparison.Ordinal) || said.Body.Length == 0 || said.Buttons.Length != 1) return 16;
+                using (AppDialog dialog = new AppDialog(said, false, 1f)) {
+                    if (!dialog.LayoutOk()) return 16;
+                    dialog.ToggleDetails();
+                    Rectangle opened = dialog.panel;
+                    if ((said.Details.Length > 0) != (opened.Height > 0) || !dialog.LayoutOk() || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 0) return 16;
+                }
+                if (AppDialog.Show(said, false) != 0) return 16;
+            }
+            // Updates, What's new and About (code 19): version numbers compare as numbers, GitHub's answer is read without
+            // tripping over nested parts, CHANGELOG.md is inside this file, a check ends in the right state without going
+            // online, and About fits and says the right thing in every state.
+            if (!Updates.Newer("1.10.0", "1.9.9") || !Updates.Newer("v2.0", "1.9.9") || Updates.Newer("1.2.0", "1.2.0") || Updates.Newer("1.2", "1.2.0") || Updates.Newer("soon", "1.0.0") || Updates.Newer("1.1.9", "1.2.0")) return 19;
+            string answer = "{ \"url\": \"x\", \"author\": { \"login\": \"someone\", \"tag_name\": \"v0.0.1\", \"list\": [1, {\"body\": \"no\"}] }, \"prerelease\": false, \"tag_name\": \"v9.9.9\", \"assets\": [], \"body\": \"## What's new\\r\\n- Faster: opens \\\"at once\\\".\\n- **Tidier:** less clutter.\\n\\nThanks \\u00e9\" }";
+            Dictionary<string, string> release = Json.Strings(answer);
+            if (release["tag_name"] != "v9.9.9" || !release["body"].Contains("opens \"at once\".") || !release["body"].EndsWith("Thanks \u00e9", StringComparison.Ordinal) || release.ContainsKey("author") || release.ContainsKey("login")) return 19;
+            if (Changelog.Bullets(release["body"]).Count != 2 || Changelog.Bullets(release["body"])[1] != "Tidier: less clutter.") return 19;
+            if (Changelog.Text.Length == 0 || Changelog.Items(Changelog.Text, "1.1.0").Count != 5 || Changelog.Items(Changelog.Text, Program.Version).Count == 0 || Changelog.Items("## 1.0\n- a\n## 1.0.1 (today)\n- b\n- c\n", "1.0").Count != 1) return 19;
+            if (Meter.ShouldAnnounce("", false) || Meter.ShouldAnnounce(Program.Version, true) || !Meter.ShouldAnnounce("", true) || !Meter.ShouldAnnounce("1.0.0", true)) return 19;
+            int raised = 0, pressed = 0;
+            Action counted = delegate { Interlocked.Increment(ref raised); }, tap = delegate { pressed++; };
+            Updates.Changed += counted;
+            foreach (string fake in new[] { answer, "{ \"tag_name\": \"v" + Program.Version + "\", \"body\": \"\" }", "not json" }) {
+                string served = fake;
+                Updates.Fetch = delegate { return served; };
+                Updates.Check();
+                Stopwatch patience = Stopwatch.StartNew();
+                while (Updates.Now == Updates.Phase.Checking && patience.ElapsedMilliseconds < 3000) Thread.Sleep(5);
+                Updates.Phase wanted = fake == answer ? Updates.Phase.Available : fake == "not json" ? Updates.Phase.Failed : Updates.Phase.Current;
+                if (Updates.Now != wanted || (wanted == Updates.Phase.Available && Updates.Latest != "9.9.9")) return 19;
+                List<DialogRow> shown = Say.AboutRows(tap, tap, tap, tap, tap);
+                if (shown[0].Kind != DialogRow.Sort.Text || shown[0].Text != Updates.StatusText() || shown[0].Text.Length == 0) return 19;
+                if (shown.Any(r => r.Kind == DialogRow.Sort.MainButton) != (wanted == Updates.Phase.Available) || shown.Count(r => r.Kind == DialogRow.Sort.Link) != 3 || shown[1].Busy) return 19;
+                foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f }) {
+                    using (AppDialog box = new AppDialog(Say.About(true, shown), lightTheme, scale)) {
+                        if (!box.LayoutOk() || box.rowControls.Count != shown.Count) return 19;
+                        // A row's button does its job and leaves the dialog open; the Close button below is quiet but still answers Enter.
+                        int before = pressed;
+                        ((DialogButton)box.rowControls[1]).Press();
+                        if (pressed != before + 1 || box.Result != -1 || box.buttons[0].Kind != DialogButton.Look.Plain) return 19;
+                        // While a check runs the button cannot be pressed, and swapping the rows keeps everything in place.
+                        Updates.Phase real = Updates.Now; Updates.Now = Updates.Phase.Checking;
+                        box.SetRows(Say.AboutRows(tap, tap, tap, tap, tap));
+                        Updates.Now = real;
+                        if (!box.LayoutOk() || box.rowControls[1].Enabled || box.rowControls[0].Text != "Checking for updates…") return 19;
+                        if (scale == 1f) using (Bitmap picture = box.Snapshot()) {
+                            if ((picture.GetPixel(48, 26).ToArgb() & 0xFFFFFF) == (Fluent.Back(!lightTheme).ToArgb() & 0xFFFFFF)) return 19;   // the large icon is drawn
+                            if (Native.GetForegroundWindow() == box.Handle) return 18;
+                        }
+                        if (!box.HandleKey(Keys.Enter, null) || box.Result != 0) return 19;
+                    }
+                }
+            }
+            Stopwatch settle = Stopwatch.StartNew();
+            while (raised < 6 && settle.ElapsedMilliseconds < 1000) Thread.Sleep(5);
+            Updates.Changed -= counted;
+            if (raised != 6) return 19;
+            Updates.Now = Updates.Phase.Never;
+            // The dialog really running (code 17), quietly: a key press sent to it travels through the real message loop,
+            // Enter answers with the main button, Escape with the last one, and the dialog closes by itself.
+            AppDialog.Quiet = true;
+            foreach (Keys key in new[] { Keys.Enter, Keys.Escape }) {
+                using (AppDialog live = new AppDialog(sample, false, 1f))
+                using (System.Windows.Forms.Timer guard = new System.Windows.Forms.Timer()) {
+                    Keys press = key;
+                    bool late = false, inFront = false;
+                    live.Activated += delegate { inFront = true; };
+                    int tries = 0;
+                    live.Shown += delegate { inFront |= Native.GetForegroundWindow() == live.Handle; Native.PostMessage(live.buttons[0].Handle, 0x0100, new IntPtr((int)press), IntPtr.Zero); };
+                    // A key only counts without Shift, Ctrl or Alt held, and whoever is at the PC may be typing right now:
+                    // send it again every 100 ms, and give up after 3 s so a test run can never hang.
+                    guard.Interval = 100;
+                    guard.Tick += delegate {
+                        if (++tries >= 30) { guard.Stop(); late = true; live.Close(); }
+                        else if (live.Visible) Native.PostMessage(live.buttons[0].Handle, 0x0100, new IntPtr((int)press), IntPtr.Zero);
+                    };
+                    guard.Start(); live.ShowDialog(); guard.Stop();
+                    if (late || live.Result != (key == Keys.Enter ? 0 : 1) || live.Visible) return 17;
+                    if (inFront) return 18;
+                }
+            }
+            AppDialog.Quiet = false;
+            using (Meter m = new Meter(null)) { m.Show(); Stopwatch wait = Stopwatch.StartNew();
+                // Code 18 again: the test meter stays on top of the taskbar but never comes to the front or takes the keyboard.
+                while(wait.ElapsedMilliseconds < 900) { Application.DoEvents(); Thread.Sleep(10); if (Native.GetForegroundWindow() == m.Handle) return 18; }
+                if ((Native.GetWindowLong(m.Handle, -20) & 0x8) == 0 || m.TopMost) return 18;
                 foreach(int offset in new[]{-10000,-1150,-1050,-950,0,10000}) if(!m.VerifyLayout(offset)) return 6;
                 // Each visible value must be hit by the pointer at its own centre.
                 for (int cell = 0; cell < 6; cell++) {

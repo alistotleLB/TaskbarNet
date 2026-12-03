@@ -40,7 +40,7 @@ Supports horizontal taskbars on every monitor: with **Display ▸ Show on all mo
 
 The meter responds immediately to shell window and focus changes, with a short faster stacking check during transitions. Start-menu animations can still briefly cover the overlay. High-rate screen capture caught occasional blank frames even though the meter stayed visible and in place throughout the transition.
 
-The app reads local interface byte counters. It makes no outbound connections and sends no telemetry. Preferences are stored in **settings.xml** beside the executable. If that folder cannot be written (for example the protected install folder while the meter runs without administrator rights), they are kept in `%APPDATA%\TaskbarNet\settings.xml` instead. If saving fails, the meter says so once and keeps your changes until it closes. To remove it, turn off Start with Windows, choose Exit, and delete the folder.
+The app reads local interface byte counters. It sends no telemetry. The only time it goes online is to ask GitHub whether a newer version exists (shortly after it starts, once a day, and when you press Check for updates in About). Preferences are stored in **settings.xml** beside the executable. If that folder cannot be written (for example the protected install folder while the meter runs without administrator rights), they are kept in `%APPDATA%\TaskbarNet\settings.xml` instead. If saving fails, the meter says so once and keeps your changes until it closes. To remove it, turn off Start with Windows, choose Exit, and delete the folder.
 
 ## Source, rebuilding and installing
 
