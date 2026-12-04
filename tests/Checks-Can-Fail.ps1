@@ -1,7 +1,9 @@
-# Proves that the newer self-test checks (18, 20 to 27) and the build guard can fail: each case is a copy of the source
+﻿# Proves that the newer self-test checks (18, 20 to 28) and the build guard can fail: each case is a copy of the source
 # with one deliberate mistake, built in a work folder, which must end with the expected code.
 param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'))
 . (Join-Path $PSScriptRoot 'Foreground.ps1')
+# Low priority, inherited by the 50+ builds and test copies: the person working on this PC always comes first.
+[Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
 $root = $Work
 if (Test-Path $root) { Remove-Item $root -Recurse -Force }
 $utf8 = New-Object Text.UTF8Encoding($false)
@@ -55,7 +57,11 @@ $cases = @(
     @{ want = 26; name = 'a portable copy offers to start as administrator at sign-in'; old = 'if (installed) text.Rows.Add(DialogRow.Tick(KeepAdmin, true));'; new = 'text.Rows.Add(DialogRow.Tick(KeepAdmin, true)); if (installed) { }' },
     @{ want = 26; name = 'the restarted copy makes the sign-in task without the rights'; old = 'return asked && installed && admin; }'; new = 'return asked && installed; }' },
     @{ want = 26; name = 'the tick box does not change when clicked'; old = 'public void Toggle() { Checked = !Checked;'; new = 'public void Toggle() {' },
-    @{ want = 26; name = 'the old "Restart as administrator" menu item comes back'; old = 'if (!isAdmin) menu.Items.Add(NetworkMenuText, null, delegate { AskForNetwork(); });'; new = 'if (!isAdmin) menu.Items.Add("Restart as administrator", null, delegate { AskForNetwork(); });' }
+    @{ want = 26; name = 'the old "Restart as administrator" menu item comes back'; old = 'if (!isAdmin) menu.Items.Add(NetworkMenuText, null, delegate { AskForNetwork(); });'; new = 'if (!isAdmin) menu.Items.Add("Restart as administrator", null, delegate { AskForNetwork(); });' },
+    @{ want = 28; name = 'the hover popup opens under other windows'; old = '        Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0400);   // HWND_TOPMOST'; new = '        // HWND_TOPMOST' },
+    @{ want = 28; name = 'pointing at a number never opens the popup'; old = '            cardShown = true; lastQuery = 0;'; new = '            return;' },
+    @{ want = 23; name = 'a tiny wobble during a click counts as a drag'; old = 'return Math.Abs(to.X - from.X) > d.Width / 2 || Math.Abs(to.Y - from.Y) > d.Height / 2; }'; new = 'return to != from; }' },
+    @{ want = 23; name = 'the empty column comes back on the left of the menu'; old = '        menu.ShowImageMargin = false;'; new = '        menu.ShowImageMargin = true;' }
 )
 Start-Fg
 $ok = 0; $n = 0
@@ -75,3 +81,6 @@ foreach ($case in $cases) {
 }
 Stop-Fg @($root)
 "RESULT: $ok of $($cases.Count) mistakes were caught"
+# The planted copies are only needed while the run lasts (about 30 MB each).
+try { Remove-Item $root -Recurse -Force -ErrorAction Stop } catch { "note: some planted copies could not be removed: $($_.Exception.Message)" }
+if ($global:FgBad -gt 0) { "FAILED: a test window came to the front"; exit 1 }

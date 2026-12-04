@@ -2,6 +2,13 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.3.2 (4 December 2026)
+
+- Top apps popup fixed: pointing at a number shows the popup again, even when it used to hide behind open windows.
+- Click to open the menu: a left click on the meter or its tray icon now opens the menu too.
+- A neater menu: even spacing around the dividing lines, and no empty gap on the left.
+- General performance and stability improvements.
+
 ## 1.3.1 (4 December 2026)
 
 - A clearer network popup: the line that tells you how to turn on per-app network is no longer covered by the day's total.

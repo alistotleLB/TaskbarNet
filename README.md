@@ -62,7 +62,7 @@ TaskbarNet puts the six numbers that answer most of those questions where you ca
 2. **Read the numbers.** Top row: upload speed, CPU, RAM. Bottom row: download speed, GPU, VRAM. A number turns amber when it is high (80% or more) and red when it is very high (92% or more).
 3. **Point at a number** and wait half a second. A small popup shows the three apps using the most of it.
 4. **Drag the meter** left or right to move it. It will not cover your taskbar buttons.
-5. **Right-click the meter** for the menu: what to show, the text colour, starting with Windows, and About.
+5. **Click or right-click the meter** for the menu: what to show, the text colour, starting with Windows, and About.
 
 Can't find it? Look for the small TaskbarNet icon by the clock (it may be under the **^** arrow). Point at it to see all six numbers, or to read why the meter is hidden.
 

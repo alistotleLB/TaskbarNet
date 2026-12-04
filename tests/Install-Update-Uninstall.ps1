@@ -29,7 +29,10 @@ function Run-Hidden([string]$File, [string]$Arguments, [int]$Seconds = 60) {
 }
 # What belongs to the real TaskbarNet, to prove afterwards that none of it changed.
 function Real-State {
-    $task = (& schtasks.exe /Query /TN TaskbarNet /XML 2>$null) -join "`n"
+    # Every real sign-in task: "TaskbarNet" from before 1.3.1 and "TaskbarNet (name)" since. Asked through cmd, so a
+    # "not found" answer is not turned into an error by PowerShell.
+    $names = @(cmd /c 'schtasks.exe /Query /FO CSV /NH 2>nul' | ForEach-Object { ($_ -split '","')[0].Trim('"').TrimStart([char]92) } | Where-Object { $_ -eq 'TaskbarNet' -or $_ -like 'TaskbarNet (*)' } | Sort-Object -Unique)
+    $task = ($names | ForEach-Object { "$_`n" + ((cmd /c "schtasks.exe /Query /TN `"$_`" /XML 2>nul") -join "`n") }) -join "`n"
     $folder = (@('C:\Program Files\TaskbarNet') + $AlsoUntouched | ForEach-Object { Get-ChildItem $_ -Recurse -Force -ErrorAction SilentlyContinue } | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
     $meters = (Get-Process TaskbarNet -ErrorAction SilentlyContinue | Where-Object { -not ($_.Path -and $_.Path.StartsWith($S, [StringComparison]::OrdinalIgnoreCase)) } | ForEach-Object { "$($_.Id)|$($_.StartTime.Ticks)" }) -join ','
     $run = (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).TaskbarNet

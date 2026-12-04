@@ -74,4 +74,5 @@ function Stop-Fg([string[]]$TestFolders) {
     $ms = if ([Fg]::Polls -gt 0) { [Math]::Round([Fg]::Seconds * 1000 / [Fg]::Polls, 1) } else { 0 }
     "foreground: $([Fg]::Polls) polls in $([Math]::Round([Fg]::Seconds, 1)) s (one every $ms ms), $([Fg]::Seen.Count) different windows in front, $($bad.Count) of them test windows"
     $bad | ForEach-Object { "  TEST WINDOW IN FRONT: $_" }
+    $global:FgBad = $bad.Count   # the scripts fail the run when any test window came to the front
 }

@@ -265,6 +265,7 @@ static class Native {
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] public static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int capacity);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr window, uint key, byte alpha, uint flags);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
@@ -1092,8 +1093,12 @@ sealed class FluentMenuRenderer : ToolStripRenderer {
         using (GraphicsPath path = Fluent.Rounded(new RectangleF(inset, Scale, e.Item.Width - inset * 2, e.Item.Height - Scale * 2), 4 * Scale))
         using (SolidBrush brush = new SolidBrush(Fluent.Hover(Dark))) e.Graphics.FillPath(brush, path);
     }
+    // Centred on the whole row, like the arrows and ticks. WinForms' own text box sat about 6 px high in a 32 px row,
+    // so every divider looked closer to the row below it than to the row above.
     protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
-        TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, e.Item.Enabled ? Fluent.Ink(Dark) : Fluent.Dim(Dark), e.TextFormat);
+        Rectangle row = new Rectangle(e.TextRectangle.X, 0, e.TextRectangle.Width, e.Item.Height);
+        TextFormatFlags flags = (e.TextFormat & ~(TextFormatFlags.Top | TextFormatFlags.Bottom)) | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+        TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, row, e.Item.Enabled ? Fluent.Ink(Dark) : Fluent.Dim(Dark), flags);
     }
     protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e) { e.ArrowColor = Fluent.Dim(Dark); base.OnRenderArrow(e); }
     protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e) {
@@ -1131,9 +1136,23 @@ public sealed class HoverCard : Form {
     protected override bool ShowWithoutActivation { get { return true; } }
     // Always on top comes from the window style (0x8), not from Form.TopMost: with TopMost set, WinForms activates the
     // window when it is created and gives it the keyboard each time it is shown, taking both from whoever is working.
-    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x8; return c; } }
+    internal static bool Quiet;   // a self-test shows the popup see-through and click-through
+    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x8 | (Quiet ? 0x00080000 | 0x20 : 0); return c; } }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); rounded = false; ApplyCorners(); if (Quiet) Native.SetLayeredWindowAttributes(Handle, 0, 0, 2); }
     bool roundedFor, rounded;
-    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); rounded = false; ApplyCorners(); }
+    // Shows the popup above every window. The always-on-top style alone was not enough: Windows can file a hidden window
+    // far down among ordinary windows (seen 2026-12-04: 215th, under a maximised app) and showing it does not move it,
+    // so the popup opened behind the app in front and nobody saw it. Raise it to the top each time it is shown.
+    public void ShowOnTop() {
+        if (!Visible) Show();
+        Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0400);   // HWND_TOPMOST; no move, size or activation
+    }
+    // True when every window above the popup is also always on top (it is not hidden under an ordinary window).
+    internal bool OnTop() {
+        for (IntPtr above = Native.GetWindow(Handle, 3); above != IntPtr.Zero; above = Native.GetWindow(above, 3))
+            if ((Native.GetWindowLong(above, -20) & 0x8) == 0) return false;
+        return true;
+    }
     void ApplyCorners() {
         if (!IsHandleCreated || (rounded && roundedFor == light)) return;
         Fluent.Round(Handle, Fluent.Line(!light)); rounded = true; roundedFor = light;
@@ -1886,7 +1905,7 @@ public sealed class DialogRow {
 // Every message the app shows, in one place, so the words can be read, tested and photographed together.
 public static class Say {
     public static DialogText SaveFailed(string details) { return new DialogText("Couldn't save your settings", "They will work until TaskbarNet closes.", details); }
-    public static DialogText AdminFirst() { return new DialogText("Administrator rights needed", "Right-click the meter and choose Show which apps use the network, then try again.", null); }
+    public static DialogText AdminFirst() { return new DialogText("Administrator rights needed", "Click the meter and choose Show which apps use the network, then try again.", null); }
     // "Show which apps use the network…" (audit finding 5): one step in place of two trips through the menu. Only the
     // installed copy may start as administrator at every sign-in, so only it offers to keep it that way.
     public const string KeepAdmin = "Keep it this way each time I sign in";
@@ -1907,7 +1926,7 @@ public static class Say {
         return text;
     }
     // The popup for upload or download, without administrator rights: two plain lines at normal brightness.
-    public const string AdminNote = "Per-app network needs administrator rights.\nRight-click the meter to turn it on.";
+    public const string AdminNote = "Per-app network needs administrator rights.\nClick the meter to turn it on.";
     public static DialogText StartupFailed(bool turningOff, string details) { return new DialogText(turningOff ? "Couldn't turn off Start with Windows" : "Couldn't set TaskbarNet to start with Windows", "Try again, or restart your PC first.", details); }
     // A portable copy was asked to start as administrator: say why not, and where the installer is. First button = get it.
     public static DialogText AdminNeedsInstall() {
@@ -2624,6 +2643,8 @@ public class Meter : Form {
     bool dragging;
     static bool menuOpen;
     Point dragStart;
+    bool pressed, moved;   // left button down on the meter; and whether it has moved far enough to be a drag
+    internal static bool DragStarted(Point from, Point to) { Size d = SystemInformation.DragSize; return Math.Abs(to.X - from.X) > d.Width / 2 || Math.Abs(to.Y - from.Y) > d.Height / 2; }
     int originalOffset, tick, anchorX;
     string placement = "";
     public Meter(string status) : this(status, null, IntPtr.Zero) { }
@@ -2658,8 +2679,14 @@ public class Meter : Form {
         BackColor = Color.Black; ForeColor = Color.White;
         if (owner == null) {
         RefreshTheme(Stopwatch.GetTimestamp()); UpdateTrayIcon();
-        tray.Text = "TaskbarNet — MB/s"; tray.Visible = !Program.TestQuiet;
+        tray.Text = "TaskbarNet — MB/s"; tray.Visible = !Program.TestQuiet && !Program.SelfTest;   // a test shows no tray icon
         tray.ContextMenuStrip = menu;
+        // A left click on the tray icon opens the menu too. NotifyIcon only does that for a right click, so ask it through its
+        // own (private) method, which also lets the menu close when the user clicks elsewhere.
+        tray.MouseUp += delegate(object sender, MouseEventArgs e) {
+            if (e.Button != MouseButtons.Left) return;
+            try { typeof(NotifyIcon).GetMethod("ShowContextMenu", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(tray, null); } catch (Exception) { }
+        };
         }
         ContextMenuStrip = owner != null ? owner.menu : menu;
         if (owner == null) {
@@ -2678,11 +2705,25 @@ public class Meter : Form {
             RefreshAdapters();
             if (isAdmin) ThreadPool.QueueUserWorkItem(delegate { try { NetworkTrace.StopLeftover(); } catch (Exception) { } });
         }
+        // A left click opens the menu, like a right click. Pressing and moving drags the meter (unless its position is locked);
+        // it only counts as a drag once the pointer has moved as far as Windows' own drag distance.
         MouseDown += delegate(object sender, MouseEventArgs e) {
-            if (e.Button == MouseButtons.Left && !settings.Locked) { dragging = true; Capture = true; dragStart = Cursor.Position; originalOffset = Left - anchorX; Cursor = Cursors.SizeWE; PointAt(-1); }
+            if (e.Button != MouseButtons.Left) return;
+            pressed = true; moved = false; dragStart = Cursor.Position; originalOffset = Left - anchorX;
+            if (!settings.Locked) { dragging = true; Capture = true; }
         };
-        MouseMove += delegate { if (dragging) { MyOffset = originalOffset + Cursor.Position.X - dragStart.X; Place(); FollowTour(); } else PointAt(HitCell(Cursor.Position)); };
-        MouseUp += delegate { if (dragging) { MyOffset = Left - anchorX; dragging = false; Capture = false; Cursor = Cursors.Default; SaveSettings(); } };
+        MouseMove += delegate {
+            if (dragging && !moved && DragStarted(dragStart, Cursor.Position)) { moved = true; Cursor = Cursors.SizeWE; PointAt(-1); }
+            if (dragging && moved) { MyOffset = originalOffset + Cursor.Position.X - dragStart.X; Place(); FollowTour(); }
+            else if (!dragging) PointAt(HitCell(Cursor.Position));
+        };
+        MouseUp += delegate(object sender, MouseEventArgs e) {
+            if (e.Button != MouseButtons.Left) return;
+            bool click = pressed && !moved;
+            if (dragging) { dragging = false; Capture = false; Cursor = Cursors.Default; if (moved) { MyOffset = Left - anchorX; SaveSettings(); } }
+            pressed = false; moved = false;
+            if (click && ContextMenuStrip != null) ContextMenuStrip.Show(this, PointToClient(Cursor.Position));
+        };
         MouseLeave += delegate { PointAt(-1); };
         timer.Interval = settings.Interval;
         timer.Tick += delegate { UpdateMeter(); };
@@ -2776,7 +2817,7 @@ public class Meter : Form {
     protected override bool ShowWithoutActivation { get { return true; } }
     // 0x8 = always on top, set as a window style and not through Form.TopMost (see HoverCard: TopMost takes the keyboard).
     // A quiet live test (test builds only) adds 0x20: the mouse passes through the unseen test meter to whatever is under it.
-    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x00080000 | 0x8 | (Program.TestQuiet ? 0x20 : 0); return c; } }
+    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x00080000 | 0x8 | (Program.TestQuiet || Program.SelfTest ? 0x20 : 0); return c; } }
     bool settingsExisted;
     Settings LoadSettings() {
         bool found;
@@ -3115,6 +3156,7 @@ public class Meter : Form {
         while (menu.Items.Count > 0) { ToolStripItem item = menu.Items[0]; menu.Items.RemoveAt(0); item.Dispose(); }
         fluent.Dark = !DarkText();
         DressMenu(menu);
+        menu.ShowImageMargin = false;   // nothing in the main menu has a tick or a picture: no empty column on the left
         ToolStripMenuItem title = new ToolStripMenuItem("TaskbarNet " + Program.Version + "   ↑ " + Format(rate.Up) + "  ↓ " + Format(rate.Down) + " MB/s"); title.Enabled = false; menu.Items.Add(title);
         if (Updates.MenuLine().Length > 0) menu.Items.Add(Updates.MenuLine(), null, delegate { ShowAbout(); });
         if (HiddenReason(placement).Length > 0) { ToolStripMenuItem why = new ToolStripMenuItem(HiddenReason(placement)); why.Enabled = false; menu.Items.Add(why); }
@@ -3452,7 +3494,9 @@ public class Meter : Form {
             default: return "";
         }
     }
-    void HoverTick() {
+    internal static Func<Point> Pointer = delegate { return Cursor.Position; };   // a test points without moving the real mouse
+    internal HoverCard Card { get { return card; } }
+    internal void HoverTick() {
         long now = Stopwatch.GetTimestamp();
         if (noticeUntil != 0) {
             if (now < noticeUntil) return;
@@ -3460,7 +3504,8 @@ public class Meter : Form {
             if (card.Visible) card.Hide();
         }
         int cell = -1;
-        if (Visible && IsHandleCreated && !menuOpen && !dragging && settings.HoverDetails && Bounds.Contains(Cursor.Position)) cell = HitCell(Cursor.Position);
+        Point at = Pointer();
+        if (Visible && IsHandleCreated && !menuOpen && !dragging && settings.HoverDetails && Bounds.Contains(at)) cell = HitCell(at);
         if (cell != hoverCell) {
             hoverCell = cell; hoverSince = now; hoverGeneration++; cardShown = false; querying = false;
             if (card.Visible) card.Hide();
@@ -3530,7 +3575,7 @@ public class Meter : Form {
         int x = Math.Max(area.Left + 4, Math.Min(Left + Width / 2 - card.Width / 2, area.Right - card.Width - 4));
         int gap = (int)(8 * scale);
         card.Location = new Point(x, Top > area.Top + area.Height / 2 ? Top - card.Height - gap : Bottom + gap);
-        if (!card.Visible) card.Show();
+        card.ShowOnTop();
         card.Invalidate();
         noticeUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 2;
         hoverTimer.Start();
@@ -3556,7 +3601,7 @@ public class Meter : Form {
         int y = Top > area.Top + area.Height / 2 ? Top - card.Height - gap : Bottom + gap;
         card.Location = new Point(x, y);
         noticeUntil = 0;
-        if (!card.Visible) card.Show();
+        card.ShowOnTop();
         card.Invalidate();
     }
     // Sizes the three groups and returns the meter's width. Text is measured by the engine that draws it (WPF):
@@ -3800,7 +3845,7 @@ public class Meter : Form {
         try {
             Native.Position position = new Native.Position(Left, Top), origin = new Native.Position(0,0);
             Native.Dimensions size = new Native.Dimensions(Width,Height);
-            Native.Blend blend = new Native.Blend { Operation=0, Flags=0, Alpha=(byte)(Program.TestQuiet ? 0 : 255), Format=1 };   // a quiet live test draws nothing
+            Native.Blend blend = new Native.Blend { Operation=0, Flags=0, Alpha=(byte)(Program.TestQuiet || Program.SelfTest ? 0 : 255), Format=1 };   // a quiet live test and the self-test draw nothing on screen
             // Windows can refuse for a moment (a display change, a locked screen): skip this frame, the next one draws again.
             return Native.UpdateLayeredWindow(Handle, screen, ref position, ref size, surfaceDc, ref origin, 0, ref blend, 2);
         } finally { Native.ReleaseDC(IntPtr.Zero, screen); }
@@ -3914,7 +3959,7 @@ public static class Tour {
         Action<string, int> add = delegate(string text, int target) { TourStep step = new TourStep(); step.Text = text; step.Target = target; steps.Add(step); };
         add("This is TaskbarNet. Top row: upload, processor, memory. Bottom row: download, graphics card, graphics memory.", WholeMeter);
         add("Point at any number to see the top three apps using it.", 1);
-        add("Right-click the meter for settings. Drag it to move it.", WholeMeter);
+        add("Click the meter for settings. Drag it to move it.", WholeMeter);
         add(iconTuckedAway ? "If the meter ever hides, TaskbarNet's icon under the ^ arrow still shows every number." : "If the meter ever hides, this icon by the clock still shows every number.", TrayIcon);
         if (!startsWithWindows) { add("Want it here every time you sign in?", WholeMeter); steps[steps.Count - 1].Question = true; }
         return steps;
@@ -4241,7 +4286,7 @@ public static class InstallerArt {
 }
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.3.1";
+    public const string Version = "1.3.2";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
@@ -4510,7 +4555,7 @@ static class Program {
         using (HoverCard popup = new HoverCard()) {
             popup.SetContent("Upload · 0.02 MB/s", new List<UsageRow>(), Say.AdminNote, "Wi-Fi · Today: 3.8 GB down, 410 MB up", 13f, false, 1f);
             if (popup.Width > 320 || popup.Height < 5 * 26) return 26;   // two plain lines, no longer stretched to about 380 px
-            if (popup.BodyLines != 2 || popup.FooterTop + 26 > popup.Height) return 26;   // "Wi-Fi · Today" never on top of "Right-click the meter…"
+            if (popup.BodyLines != 2 || popup.FooterTop + 26 > popup.Height) return 26;   // "Wi-Fi · Today" never on top of "Click the meter…"
         }
         // Graphics memory on any brand: which adapter is the main one, shared or own memory, counter matching, names.
         GpuAdapter.Info integrated = new GpuAdapter.Info { Name = "i", Vendor = 0x8086, Dedicated = 128UL << 20, Shared = 16UL << 30 };
@@ -4874,8 +4919,27 @@ static class Program {
                 m.PointAt(-1);
             }
             m.TextColour(false);
+            // Code 28: pointing at a number really opens the top-3 popup (the pointer is faked; the popup is see-through).
+            HoverCard.Quiet = true;
+            Func<Point> realPointer = Meter.Pointer;
+            try {
+                int aim = m.CellVisible(2) ? 2 : 0;
+                Point spot = new Point(m.Left + m.CellCenterX(aim), m.Top + m.Height / 4);
+                Meter.Pointer = delegate { return spot; };
+                Stopwatch hover = Stopwatch.StartNew();
+                // As on Ali's PC: the hidden popup filed under ordinary windows (HWND_BOTTOM). Showing it must still put it on top.
+                Native.SetWindowPos(m.Card.Handle, new IntPtr(1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0400);
+                while (!m.Card.Visible && hover.ElapsedMilliseconds < 2000) { m.HoverTick(); Application.DoEvents(); Thread.Sleep(60); }
+                Program.TestLog("hover: card=" + m.Card.Visible + " onTop=" + m.Card.OnTop() + " after " + hover.ElapsedMilliseconds + " ms");
+                if (!m.Card.Visible || !m.Card.OnTop()) return 28;
+                spot = new Point(m.Left - 50, m.Top - 50);
+                m.HoverTick();
+                if (m.Card.Visible) return 28;
+            } finally { Meter.Pointer = realPointer; HoverCard.Quiet = false; }
             // Code 23: the menu at Windows 11's size (14 px text, 32 px rows) at each scaling, and the keyboard while it is open.
             foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f }) if (!m.MenuFits(scale)) return 23;
+            // A left click opens the menu; only a move past Windows' drag distance is a drag. The main menu has no empty left column.
+            if (Meter.DragStarted(new Point(100, 100), new Point(101, 100)) || !Meter.DragStarted(new Point(100, 100), new Point(130, 100)) || m.RightClickMenu.ShowImageMargin) return 23;
             foreach (ToolStripDropDownCloseReason reason in Enum.GetValues(typeof(ToolStripDropDownCloseReason)))
                 if (Meter.HandBack(reason, true, true) != (reason != ToolStripDropDownCloseReason.AppFocusChange) || Meter.HandBack(reason, false, true) || Meter.HandBack(reason, true, false)) return 23;
             List<IntPtr> handed = new List<IntPtr>();
