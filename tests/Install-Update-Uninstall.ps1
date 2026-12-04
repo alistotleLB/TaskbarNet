@@ -104,7 +104,9 @@ try {
     Check 'install: Start menu shortcut' (Test-Path $shortcut)
     Check 'install: did not start the app by itself (silent, not an update)' ((TestMeters).Count -eq 0)
     Check 'install: Start with Windows of the copy elsewhere now starts the installed copy' ((Get-ItemProperty $runKey).TaskbarNetTest -eq ('"' + $exe + '"')) "$((Get-ItemProperty $runKey).TaskbarNetTest)"
-    Check 'install: that copy''s settings came along (into the install folder, not the user folder)' ((Test-Path (Join-Path $home1 'settings.xml')) -and (Get-Content (Join-Path $home1 'settings.xml') -Raw) -match '<Interval>2000</Interval>' -and -not (Test-Path (Join-Path $roaming 'settings.xml')))
+    # Since 1.3.1 into this person's own file in the install folder (settings-<account id>.xml), written afresh, not copied.
+    $moved = @(Get-ChildItem $home1 -Filter 'settings-S-1-*.xml' -ErrorAction SilentlyContinue)
+    Check 'install: that copy''s settings came along (into the install folder, not the user folder)' ($moved.Count -eq 1 -and (Get-Content $moved[0].FullName -Raw) -match '<Interval>2000</Interval>' -and (Get-Content $moved[0].FullName -Raw) -match '<Version>2</Version>' -and -not (Test-Path (Join-Path $home1 'settings.xml')) -and -not (Test-Path (Join-Path $roaming 'settings.xml')))
 
     # ---- 2. Start it; it finds the newer version, downloads it, and restarts into it -----------------------------
     Start-Process $exe
@@ -125,6 +127,7 @@ try {
     Check 'update: the record says the new version' ((Get-ItemProperty $uninstKey).DisplayVersion -eq $newVersion)
     Check 'update: the new version checks again and is up to date' (Wait-Until { (LogText) -match ([regex]::Escape($newVersion) + ' update: Current') } 40)
     Check 'tour: not shown for settings that came from an older copy, nor after the update' (-not ((LogText) -match 'tour: start'))
+    Check 'no unexpected error was recorded in the install folder (errors.log)' (-not (Test-Path (Join-Path $home1 'errors.log')))
     Check 'update: the downloaded installer was tidied away' (Wait-Until { @(Get-ChildItem (Join-Path $local 'update') -ErrorAction SilentlyContinue).Count -eq 0 } 5) "$((Get-ChildItem (Join-Path $local 'update') -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
 
     # ---- 3. A portable copy (from the zip): says so, and does not update itself ----------------------------------
@@ -159,11 +162,14 @@ try {
     Start-Process $exe
     $null = Wait-Until { (TestMeters).Count -eq 1 } 10
     $code = Run-Hidden (Join-Path $home1 'Uninstall.exe') '/S' 30
-    Check 'uninstall: folder, app and uninstaller are gone' (Wait-Until { -not (Test-Path $home1) } 40) "$((Get-ChildItem $home1 -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
+    # Since 1.3.1 the settings an administrator-run meter saved in the install folder are kept too, so the folder stays
+    # with nothing but those in it.
+    Check 'uninstall: app and uninstaller are gone; only the settings files stay' (Wait-Until { -not (Test-Path $exe) -and -not (Test-Path (Join-Path $home1 'Uninstall.exe')) -and @(Get-ChildItem $home1 -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'settings*.xml' }).Count -eq 0 } 40) "$((Get-ChildItem $home1 -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
     Check 'uninstall: the running copy was closed' ((TestMeters).Count -eq 0)
     Check 'uninstall: record, shortcut and Start with Windows entry are gone' (-not (Test-Path $uninstKey) -and -not (Test-Path $shortcut) -and -not (Get-ItemProperty $runKey).TaskbarNetTest)
     Check 'uninstall: downloaded updates folder is gone' (-not (Test-Path $local))
-    Check 'uninstall: settings are kept' (Test-Path (Join-Path $roaming 'settings.xml'))
+    Check 'uninstall: settings are kept' ((Test-Path (Join-Path $roaming 'settings.xml')) -and @(Get-ChildItem $home1 -Filter 'settings-S-1-*.xml' -ErrorAction SilentlyContinue).Count -eq 1)
+    Check 'no unexpected error was recorded by the safety net (errors.log)' (-not (Test-Path (Join-Path $roaming 'errors.log')) -and -not (Test-Path (Join-Path $portable 'errors.log')))
     Check 'uninstall: the stand-in Program Files folder itself is untouched' (Test-Path $pf)
 } catch {
     Check "the test script itself" $false $_.Exception.Message

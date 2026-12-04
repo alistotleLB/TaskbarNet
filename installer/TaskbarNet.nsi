@@ -140,10 +140,14 @@ Function LaunchApp
     ; (a sandboxed test runner keeps its own registry; a copy started through Explorer would not see it).
     Exec '"$INSTDIR\TaskbarNet.exe"'
   !else
-    nsExec::Exec 'schtasks.exe /Query /TN "${APPID}"'
+    ; Windows' own schtasks.exe by its full path: started by name only, Windows would look first in this installer's
+    ; own folder (Downloads, or the update folder), where any program could have put a program of that name.
+    ; Each person has their own task, "TaskbarNet (name)" (see Meter.TaskName).
+    ReadEnvStr $R2 USERNAME   ; read when the installer runs ($%...% would be the name of whoever built it)
+    nsExec::Exec '"$SYSDIR\schtasks.exe" /Query /TN "${APPID} ($R2)"'
     Pop $0
     ${If} $0 == "0"
-      nsExec::Exec 'schtasks.exe /Run /TN "${APPID}"'
+      nsExec::Exec '"$SYSDIR\schtasks.exe" /Run /TN "${APPID} ($R2)"'
       Pop $0
     ${EndIf}
     ${If} $0 != "0"   ; no such task, or it could not be started (switched off, for example)
@@ -186,6 +190,11 @@ Section "Install"
   ${If} $0 == "busy"
     ${IfNot} ${Silent}
       MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${APPNAME} is still running. Right-click the meter and choose Exit, then choose Retry." IDRETRY retry
+    ${EndIf}
+    ; "Restart to update" has already closed the meter: start it again before giving up, so the person is never left
+    ; without it. Its About still offers the update.
+    ${If} $Update == "1"
+      Call LaunchApp
     ${EndIf}
     SetErrorLevel 2
     Abort "${APPNAME} is still running."
@@ -247,9 +256,10 @@ Section "Uninstall"
     SetErrorLevel 2
     Abort "${APPNAME} is still running."
   ${EndIf}
-  ; Start with Windows, in both its forms.
-  nsExec::Exec 'schtasks.exe /Delete /TN "${APPID}" /F'
-  Pop $0
+  ; Start with Windows, in both its forms: every person's sign-in task for this copy (the app removes them, by the
+  ; full path of Windows' own schtasks.exe), and this person's startup entry. Done only now that the app is known to
+  ; be closed and its file free (CloseApp above), so a removal that fails leaves Start with Windows as it was.
+  ExecWait '"$INSTDIR\TaskbarNet.exe" --remove-tasks'
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APPID}"
 
   Delete "$INSTDIR\TaskbarNet.exe"
@@ -260,8 +270,11 @@ Section "Uninstall"
   ${EndIf}
   Delete "$SMPROGRAMS\${SHOWNAME}.lnk"
   Delete "$INSTDIR\LICENSE.txt"
-  Delete "$INSTDIR\settings.xml"       ; only there if the meter ran as administrator; the settings in %APPDATA% are kept
-  Delete "$INSTDIR\settings.xml.tmp"
+  ; The settings are kept, as the page says: those in %APPDATA%, and those an administrator-run meter saved here
+  ; (settings-<account>.xml, and settings.xml from before 1.3.1). A reinstall finds them again. Only what is
+  ; never needed again goes.
+  Delete "$INSTDIR\settings*.tmp"
+  Delete "$INSTDIR\errors.log"
   Delete "$INSTDIR\${APPID}-task.xml"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\update"

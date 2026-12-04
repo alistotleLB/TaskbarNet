@@ -1,10 +1,11 @@
 # Builds into a work folder (never into the source folder, where a meter may be running) and runs the self-test,
 # watching the foreground window about every 5 ms.
-param([int]$Runs = 1, [string]$Project = (Split-Path $PSScriptRoot), [string]$Out = (Join-Path $env:TEMP 'TaskbarNet-tests\out'), [switch]$NoPackage, [switch]$NoBuild)
+param([int]$Runs = 1, [string]$Project = (Split-Path $PSScriptRoot), [string]$Out = (Join-Path $env:TEMP 'TaskbarNet-tests\out'), [switch]$NoPackage, [switch]$NoBuild, [switch]$AllowOldNsis)
 . (Join-Path $PSScriptRoot 'Foreground.ps1')
 if (-not $NoBuild) {
     $build = @{ OutDir = $Out }
     if ($NoPackage) { $build.NoPackage = $true }
+    if ($AllowOldNsis) { $build.AllowOldNsis = $true }   # local tests only, until NSIS 3.09+ is installed
     try { & (Join-Path $Project 'Build.ps1') @build } catch { "BUILD FAILED: $($_.Exception.Message)"; exit 1 }
 }
 $exe = Join-Path $Out 'TaskbarNet.exe'

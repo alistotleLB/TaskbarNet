@@ -2,6 +2,14 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.3.1 (4 December 2026)
+
+- A clearer network popup: the line that tells you how to turn on per-app network is no longer covered by the day's total.
+- Steadier: an unexpected hiccup in Windows no longer closes the meter or shows a technical error window.
+- Your settings are safer: a damaged or half-saved settings file no longer resets them, and uninstalling keeps them.
+- Shared PCs: each person now has their own Start with Windows setting and per-app network tracking.
+- General performance and stability improvements.
+
 ## 1.3.0 (3 December 2026)
 
 - A quick tour: the first time you start TaskbarNet, a few short steps show you around. Replay it from About.

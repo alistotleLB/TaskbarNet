@@ -8,7 +8,7 @@
 #   -NoPackage         build only the app (quick, while working on the code).
 #   -TestId            a test build with its own identity ("TaskbarNetTest"), for trying a real install, update and
 #                      uninstall beside the real app without touching it. Never publish a test build.
-param([string]$OutDir = $PSScriptRoot, [switch]$NoPackage, [switch]$TestId)
+param([string]$OutDir = $PSScriptRoot, [switch]$NoPackage, [switch]$TestId, [switch]$AllowOldNsis)
 $ErrorActionPreference = 'Stop'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $framework = Split-Path $compiler
@@ -105,8 +105,16 @@ function Find-Makensis {
     $places += (Join-Path ${env:ProgramFiles(x86)} 'NSIS\Bin\makensis.exe'), (Join-Path $env:ProgramFiles 'NSIS\Bin\makensis.exe')
     $cache = Join-Path $env:LOCALAPPDATA 'electron-builder\Cache'
     if (Test-Path -LiteralPath $cache) { $places += @(Get-ChildItem -Path (Join-Path $cache 'nsis-*\*\Bin\makensis.exe') -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | ForEach-Object FullName) }
-    foreach ($place in $places) { if ($place -and (Test-Path -LiteralPath $place)) { return $place } }
+    # The newest NSIS found wins: older ones have known holes when the installer runs as administrator.
+    $found = foreach ($place in $places) { if ($place -and (Test-Path -LiteralPath $place)) { [pscustomobject]@{ Path = $place; Version = (Get-NsisVersion $place) } } }
+    $best = $found | Sort-Object Version -Descending | Select-Object -First 1
+    if ($best) { return $best.Path }
     return $null
+}
+function Get-NsisVersion([string]$Path) {
+    $text = (& $Path /VERSION 2>$null | Select-Object -First 1)
+    if ("$text" -match '(\d+)\.(\d+)') { return [version]"$($Matches[1]).$($Matches[2])" }
+    return [version]'0.0'
 }
 $makensis = Find-Makensis
 $setup = Join-Path $dist 'TaskbarNet-Setup.exe'
@@ -114,6 +122,16 @@ if (-not $makensis) {
     if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force }   # never leave an old installer beside a new app
     Write-Warning 'The installer was NOT built: NSIS (makensis.exe) was not found. Install it (winget install NSIS.NSIS) and build again.'
     return
+}
+# NSIS before 3.09 leaves the uninstaller's temporary folder open to other programs while it runs as administrator
+# (CVE-2023-37378). Never build an installer for people with it. -AllowOldNsis is for local tests only: never publish such a build.
+$nsisVersion = Get-NsisVersion $makensis
+if ($nsisVersion -lt [version]'3.9') {
+    if (-not $AllowOldNsis -and -not $TestId) {   # a test build is never published
+        if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force }
+        throw "NSIS $nsisVersion is too old to build the installer safely (3.09 or newer is needed). Install the current NSIS: winget install NSIS.NSIS"
+    }
+    Write-Warning "Built with NSIS $nsisVersion, which is too old for a release. This installer is for local tests only."
 }
 # The installer's pictures are drawn by the app's own code, like the icon, so they always match it.
 $art = Join-Path ([IO.Path]::GetTempPath()) ('TaskbarNet-art-' + $PID)

@@ -91,15 +91,20 @@ public static class TaskbarScan {
     static void Prepare() {
         if (automation != null) return;
         IUIAutomation created = (IUIAutomation)new CUIAutomation();
-        IUIAutomationCondition any = null;
-        foreach (int type in ControlTypes) {
-            IUIAutomationCondition one = created.CreatePropertyCondition(ControlTypeId, type);
-            any = any == null ? one : created.CreateOrCondition(any, one);
+        try {
+            IUIAutomationCondition any = null;
+            foreach (int type in ControlTypes) {
+                IUIAutomationCondition one = created.CreatePropertyCondition(ControlTypeId, type);
+                any = any == null ? one : created.CreateOrCondition(any, one);
+            }
+            IUIAutomationCacheRequest cache = created.CreateCacheRequest();
+            cache.AddProperty(BoundingRectangle); cache.AddProperty(ProcessId); cache.AddProperty(IsOffscreen);
+            cache.SetElementMode(ElementModeNone);   // a snapshot only: no live link back to Explorer's elements
+            condition = any; request = cache; automation = created;
+        } catch (Exception) {
+            Marshal.ReleaseComObject(created);   // Windows failed part-way: keep nothing half-made, try again next scan
+            throw;
         }
-        IUIAutomationCacheRequest cache = created.CreateCacheRequest();
-        cache.AddProperty(BoundingRectangle); cache.AddProperty(ProcessId); cache.AddProperty(IsOffscreen);
-        cache.SetElementMode(ElementModeNone);   // a snapshot only: no live link back to Explorer's elements
-        condition = any; request = cache; automation = created;
     }
     public static List<Rectangle> Controls(IntPtr taskbar, int ownPid) {
         lock (gate) {
@@ -130,6 +135,9 @@ public static class TaskbarScan {
     }
 }
 public class Settings {
+    // The settings file's own format: 2 since 1.3.1 (files from before have no such field and read as 0). New versions
+    // only add fields, so an older build still opens a newer file.
+    public int Version = Meter.SettingsFormat;
     public string Adapter = "auto";
     public int Offset = 0;
     public bool Light = false;
@@ -393,7 +401,9 @@ public sealed class HardwareUsage {
     [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetMemoryInfo(IntPtr device, out GpuMemory memory);
     [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetName(IntPtr device, System.Text.StringBuilder name, uint length);
     [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetTemperature(IntPtr device, int sensor, out uint celsius);
+    [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlShutdown();
     bool nvmlReady, nvmlMissing, nvmlLoaded;
+    long nvmlRetryAt;   // after a failure the driver library is asked again at most once a minute (it is a heavy call)
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
     // Load the driver's own nvml.dll by full path first, so a stray copy beside the executable is never used.
     static bool LoadNvml() {
@@ -416,8 +426,13 @@ public sealed class HardwareUsage {
         Dictionary<string, double> result = new Dictionary<string, double>();
         uint size = 0, count;
         if (PdhGetFormattedCounterArrayW(counter, 0x8200, ref size, out count, IntPtr.Zero) != 0x800007D2 || size == 0) return result;
-        IntPtr buffer = Marshal.AllocHGlobal((int)size);
-        try {
+        lock (CounterGate) {
+            if (size > CounterBufferSize) {
+                if (CounterBuffer != IntPtr.Zero) Marshal.FreeHGlobal(CounterBuffer);
+                CounterBuffer = IntPtr.Zero; CounterBufferSize = 0;
+                CounterBuffer = Marshal.AllocHGlobal((int)size); CounterBufferSize = size;
+            }
+            IntPtr buffer = CounterBuffer;
             if (PdhGetFormattedCounterArrayW(counter, 0x8200, ref size, out count, buffer) != 0) return result;
             for (int i = 0; i < count; i++) {
                 // PDH_FMT_COUNTERVALUE_ITEM_W: name pointer, then CStatus at 8 and the double at 16 (24 bytes per item).
@@ -427,9 +442,12 @@ public sealed class HardwareUsage {
                 string instance = Marshal.PtrToStringUni(Marshal.ReadIntPtr(item, 0));
                 if (instance != null) result[instance] = BitConverter.Int64BitsToDouble(Marshal.ReadInt64(item, 16));
             }
-        } finally { Marshal.FreeHGlobal(buffer); }
+        }
         return result;
     }
+    static readonly object CounterGate = new object();
+    static IntPtr CounterBuffer;
+    static uint CounterBufferSize;
     // GPU engine utilisation through PDH, which reads only the counter needed; null if PDH is unavailable.
     Dictionary<string, double> ReadGpuPdh() {
         if (pdhFailed) return null;
@@ -459,6 +477,8 @@ public sealed class HardwareUsage {
             engines[engine] = usage + entry.Value;
         }
         if (engines.Count == 0 && adapterKey != null) AdapterMissed();
+        else if (engines.Count > 0) adapterMisses = 0;   // "five in a row", not "five ever"
+        if (adapterKey == null) NoMainCard();
         return engines.Count == 0 ? "—" : Percent(engines.Values.Max());
     }
     [DllImport("kernel32.dll")]
@@ -486,6 +506,13 @@ public sealed class HardwareUsage {
         if (++adapterMisses < 5 || Stopwatch.GetTimestamp() < redetectAt) return;
         adapterMisses = 0; redetectAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60;
         GpuAdapter.Redetect();
+    }
+    // Windows could not list the graphics cards (for example right after sign-in): ask again, at most once a minute,
+    // instead of leaving GPU and VRAM on a dash until the app restarts.
+    void NoMainCard() {
+        if (Stopwatch.GetTimestamp() < redetectAt) return;
+        redetectAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60;
+        if (GpuAdapter.Main == null) GpuAdapter.Redetect();
     }
     // Adds up the counter instances that belong to one adapter ("luid_0x…_0x…_phys_N").
     public static double SumFor(Dictionary<string, double> values, string adapterKey, out bool found) {
@@ -545,11 +572,12 @@ public sealed class HardwareUsage {
                 if (!LoadNvml()) { nvmlMissing = true; return "—"; }
                 nvmlLoaded = true;
             }
-            if (nvmlInit_v2() != 0) return "—";
+            if (Stopwatch.GetTimestamp() < nvmlRetryAt) return "—";
+            if (nvmlInit_v2() != 0) { nvmlRetryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60; return "—"; }
             nvmlReady = true;
         }
         uint count;
-        if (nvmlDeviceGetCount_v2(out count) != 0) return "—";
+        if (nvmlDeviceGetCount_v2(out count) != 0) { NvmlLost(); return "—"; }
         GpuMemory largest = new GpuMemory();
         IntPtr main = IntPtr.Zero;
         for (uint index = 0; index < count; index++) {
@@ -560,13 +588,20 @@ public sealed class HardwareUsage {
                 main = device;
             }
         }
-        if (largest.Total == 0) return "—";
+        if (largest.Total == 0) { NvmlLost(); return "—"; }
         var name = new System.Text.StringBuilder(128);
         if (nvmlDeviceGetName(main, name, 128) == 0) MainGpu = name.ToString();
         uint celsius;   // sensor 0 = NVML_TEMPERATURE_GPU (the GPU core)
         GpuTemperature = nvmlDeviceGetTemperature(main, 0, out celsius) == 0 ? (int)celsius : -1;
         VramUsed = largest.Used; VramTotal = largest.Total;
         return Percent(100.0 * largest.Used / largest.Total);
+    }
+    // The driver stopped answering (a driver update or restart): let go of it and start it again a minute later,
+    // so VRAM and the temperature come back without restarting the app.
+    void NvmlLost() {
+        try { nvmlShutdown(); } catch (Exception) { }
+        nvmlReady = false;
+        nvmlRetryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60;
     }
 
     static string Percent(double value) {
@@ -622,7 +657,11 @@ public sealed class HardwareUsage {
 // Per-application network totals from the Windows kernel network event provider.
 // Needs administrator rights; runs only while the popup is being used.
 public sealed class NetworkTrace {
-    const string SessionName = Program.Id + "Network";
+    // One trace per Windows session: two people signed in at once each get their own, and one starting never stops
+    // the other's. (Until 1.3.0 the name was the same for the whole PC: OldSessionName.)
+    static readonly string SessionName = Program.Id + "Network-" + CurrentSession();
+    const string OldSessionName = Program.Id + "Network";
+    static int CurrentSession() { using (Process p = Process.GetCurrentProcess()) return p.SessionId; }
     static readonly Guid Provider = new Guid("7DD42A49-5329-4832-8DFD-43D979153A88");
     static readonly long Stale = 4 * Stopwatch.Frequency;
     delegate void RecordCallback(IntPtr record);
@@ -642,13 +681,16 @@ public sealed class NetworkTrace {
     IntPtr logfile, namePtr;
     Thread thread;
     volatile bool running;
+    int generation;   // which Start() the reading thread belongs to
+    static readonly List<RecordCallback> StillCalled = new List<RecordCallback>();
     public long LastUse;
     public bool Running { get { return running; } }
 
     static void Zero(IntPtr pointer, int bytes) { for (int i = 0; i < bytes; i++) Marshal.WriteByte(pointer, i, 0); }
-    static IntPtr BuildProperties() {
+    static IntPtr BuildProperties() { return BuildProperties(SessionName); }
+    static IntPtr BuildProperties(string sessionName) {
         // EVENT_TRACE_PROPERTIES (64-bit layout) followed by the session name.
-        int propertiesSize = 120, total = propertiesSize + (SessionName.Length + 1) * 2;
+        int propertiesSize = 120, total = propertiesSize + (sessionName.Length + 1) * 2;
         IntPtr p = Marshal.AllocHGlobal(total);
         Zero(p, total);
         Marshal.WriteInt32(p, 0, total);            // Wnode.BufferSize
@@ -658,15 +700,19 @@ public sealed class NetworkTrace {
         Marshal.WriteInt32(p, 64, 0x100);           // LogFileMode: EVENT_TRACE_REAL_TIME_MODE
         Marshal.WriteInt32(p, 68, 1);               // FlushTimer (seconds)
         Marshal.WriteInt32(p, 116, propertiesSize); // LoggerNameOffset
-        byte[] name = System.Text.Encoding.Unicode.GetBytes(SessionName);
+        byte[] name = System.Text.Encoding.Unicode.GetBytes(sessionName);
         Marshal.Copy(name, 0, IntPtr.Add(p, propertiesSize), name.Length);
         return p;
     }
-    static bool IsLoopback(int id, IntPtr data, int length) {
+    internal static bool IsLoopback(int id, IntPtr data, int length) {
         if ((id == 10 || id == 11 || id == 42 || id == 43) && length >= 12) return Marshal.ReadByte(data, 8) == 127;
         if (length >= 24) {
-            for (int i = 8; i < 23; i++) if (Marshal.ReadByte(data, i) != 0) return false;
-            return Marshal.ReadByte(data, 23) == 1;
+            // ::ffff:127.x.x.x (an IPv4 loopback address written the IPv6 way)
+            bool mapped = Marshal.ReadByte(data, 18) == 0xFF && Marshal.ReadByte(data, 19) == 0xFF && Marshal.ReadByte(data, 20) == 127;
+            for (int i = 8; i < 18; i++) if (Marshal.ReadByte(data, i) != 0) return false;
+            if (mapped) return true;
+            for (int i = 18; i < 23; i++) if (Marshal.ReadByte(data, i) != 0) return false;
+            return Marshal.ReadByte(data, 23) == 1;   // ::1
         }
         return false;
     }
@@ -694,6 +740,7 @@ public sealed class NetworkTrace {
         lock (gate) {
             LastUse = Stopwatch.GetTimestamp();
             if (running) return null;
+            if (session != 0 || trace != 0 || thread != null) StopLocked();   // the last one ended by itself: close what it left
             if (IntPtr.Size != 8) return "Per-app network needs 64-bit Windows";
             callback = OnRecord;
             IntPtr properties = BuildProperties();
@@ -720,18 +767,25 @@ public sealed class NetworkTrace {
             lock (totalsLock) totals.Clear();
             lastSnapshot = null;
             ulong handle = trace;
-            thread = new Thread(delegate() { ProcessTrace(new ulong[] { handle }, 1, IntPtr.Zero, IntPtr.Zero); });
+            int mine = Interlocked.Increment(ref generation);
+            thread = new Thread(delegate() {
+                try { ProcessTrace(new ulong[] { handle }, 1, IntPtr.Zero, IntPtr.Zero); } catch (Exception) { }
+                // The trace ended by itself (stopped from outside): say so, so the next use starts it again.
+                if (Thread.VolatileRead(ref generation) == mine) running = false;
+            });
             thread.IsBackground = true;
+            running = true;   // before the thread starts, so a thread that ends at once can say so
             thread.Start();
-            running = true;
             return null;
         }
     }
     public void Stop() { lock (gate) StopLocked(); }
     // A session left behind by a crash or forced exit keeps running until stopped; clear it at start-up.
     public static void StopLeftover() {
-        IntPtr properties = BuildProperties();
-        try { ControlTraceW(0, SessionName, properties, 1); } finally { Marshal.FreeHGlobal(properties); }
+        foreach (string name in new[] { SessionName, OldSessionName }) {
+            IntPtr properties = BuildProperties(name);
+            try { ControlTraceW(0, name, properties, 1); } finally { Marshal.FreeHGlobal(properties); }
+        }
     }
     void StopLocked() {
         running = false;
@@ -741,10 +795,14 @@ public sealed class NetworkTrace {
             Marshal.FreeHGlobal(properties);
             session = 0;
         }
-        if (thread != null) { thread.Join(2000); thread = null; }
+        bool ended = true;
+        if (thread != null) { ended = thread.Join(2000); thread = null; }
         if (trace != 0) { CloseTrace(trace); trace = 0; }
-        if (logfile != IntPtr.Zero) { Marshal.FreeHGlobal(logfile); logfile = IntPtr.Zero; }
-        if (namePtr != IntPtr.Zero) { Marshal.FreeHGlobal(namePtr); namePtr = IntPtr.Zero; }
+        // Memory the reading thread may still be using is only freed once that thread has ended.
+        if (ended && logfile != IntPtr.Zero) Marshal.FreeHGlobal(logfile);
+        if (ended && namePtr != IntPtr.Zero) Marshal.FreeHGlobal(namePtr);
+        if (!ended && callback != null) StillCalled.Add(callback);   // Windows may still call it; never let it be collected
+        logfile = IntPtr.Zero; namePtr = IntPtr.Zero;
     }
     Dictionary<int, long[]> Snapshot() {
         Dictionary<int, long[]> copy = new Dictionary<int, long[]>();
@@ -949,17 +1007,28 @@ static class Fluent {
     // The Windows accent colour, lightened on dark surfaces so it stays readable (as Windows does).
     public static Color Accent(bool dark) {
         Color accent = dark ? Color.FromArgb(96, 205, 255) : Color.FromArgb(0, 95, 184);
+        int? abgr = AccentValue();
+        if (abgr.HasValue) {
+            accent = Color.FromArgb(abgr.Value & 0xFF, (abgr.Value >> 8) & 0xFF, (abgr.Value >> 16) & 0xFF);
+            if (dark) accent = Color.FromArgb((accent.R + 255 * 2) / 3, (accent.G + 255 * 2) / 3, (accent.B + 255 * 2) / 3);
+        }
+        return accent;
+    }
+    // The registry is read at most every 2 seconds, not on every paint and every ticked menu row.
+    static int? accentValue;
+    static long accentReadAt;
+    static int? AccentValue() {
+        long now = Stopwatch.GetTimestamp();
+        if (accentReadAt != 0 && now - accentReadAt < Stopwatch.Frequency * 2) return accentValue;
+        int? found = null;
         try {
             using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM")) {
                 object value = key == null ? null : key.GetValue("AccentColor");
-                if (value is int) {
-                    int abgr = (int)value;
-                    accent = Color.FromArgb(abgr & 0xFF, (abgr >> 8) & 0xFF, (abgr >> 16) & 0xFF);
-                    if (dark) accent = Color.FromArgb((accent.R + 255 * 2) / 3, (accent.G + 255 * 2) / 3, (accent.B + 255 * 2) / 3);
-                }
+                if (value is int) found = (int)value;
             }
         } catch (Exception) { }
-        return accent;
+        accentValue = found; accentReadAt = now;
+        return found;
     }
     // DWMWA_WINDOW_CORNER_PREFERENCE = 33 (2 = round), DWMWA_BORDER_COLOR = 34 (COLORREF).
     public static void Round(IntPtr window, Color border) {
@@ -1098,7 +1167,7 @@ public sealed class HoverCard : Form {
         int noteW = rows.Count == 0 ? noteLines.Max(line => TextRenderer.MeasureText(line, font, Size.Empty, flags).Width) : 0;
         if (footer.Length > 0) noteW = Math.Max(noteW, TextRenderer.MeasureText(footer, font, Size.Empty, flags).Width);
         int content = Math.Max(Math.Max(titleW, nameW + (int)(18 * scale) + valueW), Math.Max(noteW, (int)(170 * scale)));
-        int lines = rows.Count > 0 ? rows.Count : noteLines.Length;
+        int lines = BodyLines;
         int width = content + pad * 2, height = pad + rowHeight + headGap + lines * rowHeight + (footer.Length > 0 ? headGap + rowHeight : 0) + pad;
         if (width != Width || height != Height) Size = new Size(width, height);
     }
@@ -1140,11 +1209,12 @@ public sealed class HoverCard : Form {
             TextRenderer.DrawText(g, row.Name, font, new Rectangle(pad + 4, y, Math.Max(10, inner - valueWidth - 14), rowHeight), ink, left);
             TextRenderer.DrawText(g, row.Value, font, new Rectangle(pad, y, inner - 4, rowHeight), ink, right);
         }
-        if (footer.Length > 0) {
-            int y = top + Math.Max(1, rows.Count) * rowHeight + headGap;
-            TextRenderer.DrawText(g, footer, font, new Rectangle(pad, y, inner, rowHeight), dim, left);
-        }
+        if (footer.Length > 0) TextRenderer.DrawText(g, footer, font, new Rectangle(pad, FooterTop, inner, rowHeight), dim, left);
     }
+    // Rows of the list, or lines of the note when there is no list (the same count SetContent sizes the window by).
+    internal int BodyLines { get { return rows.Count > 0 ? rows.Count : Math.Max(1, note.Split('\n').Length); } }
+    // The footer sits below the last row or the last note line, never on top of it.
+    internal int FooterTop { get { return pad + rowHeight + headGap + BodyLines * rowHeight + headGap; } }
 }
 // The app's icon, drawn in code: an LED level meter (two rows of rounded segments) on a graphite tile,
 // ice-blue lit segments running to white, one coral segment at the end of the top row. The same mark
@@ -1385,10 +1455,19 @@ public static class Install {
     internal static int AfterInstall() {
         if (!Installed) return 1;
         string exe = Application.ExecutablePath, moved = "";
-        try {
-            string output;
-            if (Meter.RunSchtasks("/Query /TN \"" + Program.Id + "\" /XML", out output) == 0 && ShouldAdopt(TaskCommand(output), exe)) { moved = TaskCommand(output); Meter.CreateElevatedTask(); }
-        } catch (Exception) { }
+        // A sign-in task of this person's (their own, or the one for the whole PC from before 1.3.1) that starts another
+        // copy. Only a task that ALREADY starts with full rights is taken over: a task any program could have made is
+        // never turned into one that starts with full rights.
+        foreach (string name in new[] { Meter.TaskName, Meter.OldTaskName }) {
+            try {
+                string xml = Meter.TaskXml(name), command = TaskCommand(xml);
+                if (xml.Length == 0 || !Meter.RunsElevated(xml) || !Meter.IsMine(xml) || !ShouldAdopt(command, exe)) continue;
+                if (Meter.CreateElevatedTask() != null) continue;
+                if (moved.Length == 0) moved = command;
+                if (name == Meter.OldTaskName) { string o; Meter.RunSchtasks("/Delete /TN \"" + name + "\" /F", out o); }
+            } catch (Exception) { }
+        }
+        try { Meter.MoveOldTask(); } catch (Exception) { }   // the old task for this copy (an update from 1.3.0) gets the person's own name
         try {
             using (RegistryKey key = Registry.CurrentUser.OpenSubKey(Meter.RunPath, true)) {
                 string command = key == null ? "" : Convert.ToString(key.GetValue(Program.Id, ""));
@@ -1397,9 +1476,21 @@ public static class Install {
         } catch (Exception) { }
         try {
             // Into the install folder, never into the user's folders: this runs with the installer's administrator
-            // rights. The meter reads its settings from here whenever they are the newest (Meter.LoadSettings).
-            string old = moved.Length > 0 ? Path.Combine(Path.GetDirectoryName(moved), "settings.xml") : "", mine = Path.Combine(Folder, "settings.xml");
-            if (old.Length > 0 && File.Exists(old) && !File.Exists(mine)) File.Copy(old, mine);   // the copy keeps its date, so the newest settings win
+            // rights. The values are read and written afresh (never a raw copy of a file whose place came from the
+            // person's startup entry), and the new file carries today's date.
+            string old = moved.Length > 0 ? Path.Combine(Path.GetDirectoryName(moved), "settings.xml") : "", mine = Meter.AdminSettings;
+            bool found;
+            // The file that administrator-run meters shared until 1.3.0 becomes this person's own, and is set aside, so
+            // nobody else on the PC picks it up.
+            string shared = Path.Combine(Folder, "settings.xml");
+            if (File.Exists(shared)) {
+                if (!File.Exists(mine)) { Settings values = Meter.ReadSettings(new[] { shared }, "", out found); if (found) Meter.WriteSettings(mine, values); }
+                File.Copy(shared, shared + ".before-1.3.1", true); File.Delete(shared);
+            }
+            if (old.Length > 0 && File.Exists(old) && !File.Exists(mine)) {
+                Settings values = Meter.ReadSettings(new[] { old }, "", out found);
+                if (found) Meter.WriteSettings(mine, values);
+            }
         } catch (Exception) { }
         return 0;
     }
@@ -1438,6 +1529,8 @@ public static class Updates {
             // The installed copy fetches the new version straight away, in the background; "Restart to update" appears when it is ready.
             if (result == Phase.Available && SelfUpdating) result = Fetched() ? Phase.Ready : GetSetup();
             else if (result == Phase.Failed && Fetched()) result = Phase.Ready;   // a later check that fails does not throw away an update that is already waiting
+            else if (result == Phase.Current && SkippedTestTag && Fetched()) result = Phase.Ready;   // a test release on top changes nothing
+            else if (result == Phase.Current && held != null) { Release(); Tidy(); }   // the release was withdrawn: let go of its installer
             Now = result;   // said before the next check may begin, so an old answer never lands on top of a new "Checking"
             Interlocked.Exchange(ref busy, 0);
             Raise();
@@ -1447,13 +1540,19 @@ public static class Updates {
     internal static Phase Read(string json) {
         Dictionary<string, string> release = Json.Strings(json);
         string tag, notes;
-        if (!release.TryGetValue("tag_name", out tag) || Parts(tag) == null) throw new FormatException("No version number in GitHub's answer.");
+        if (!release.TryGetValue("tag_name", out tag)) throw new FormatException("No version number in GitHub's answer.");
+        // A test version ("v1.4.0-rc1", "v1.4.0+build") is never offered: nothing newer for this copy.
+        int cut = tag.Trim().IndexOfAny(new[] { '-', '+' });
+        SkippedTestTag = cut > 0 && Parts(tag.Trim().Substring(0, cut)) != null;
+        if (SkippedTestTag) return Phase.Current;
+        if (Parts(tag) == null) throw new FormatException("No version number in GitHub's answer.");
         Tag = tag.Trim();
         Latest = Tag.TrimStart('v', 'V');
         Notes = release.TryGetValue("body", out notes) ? notes : "";
         return Newer(Latest, Running) ? Phase.Available : Phase.Current;
     }
-    internal static string Running = Program.Version;   // the self-test pretends to be an older version here
+    internal static string Running = Program.Version;
+    internal static bool SkippedTestTag;   // the latest release was a test version: nothing changes, a waiting update stays   // the self-test pretends to be an older version here
     // Back to "not checked yet", letting go of a waiting installer (the self-test, between its cases).
     internal static void Reset() { Release(); DownloadFailed = false; Percent = 0; Latest = Notes = Tag = Error = ""; Now = Phase.Never; }
     // Every release carries the installer under the same file name, so its address follows from the version tag.
@@ -1505,7 +1604,7 @@ public static class Updates {
             using (System.Security.Cryptography.SHA256 fingerprint = System.Security.Cryptography.SHA256.Create()) kept = fingerprint.ComputeHash(keep);
             // It is started by the place Windows itself reports for the kept file, so a redirected folder cannot lead elsewhere.
             string real = FinalPath(keep);
-            if (real.Length == 0) real = file;
+            if (real.Length == 0) throw new IOException("Windows couldn't say where the download is kept.");   // never fall back to a name that could be redirected
             if (!sent.SequenceEqual(kept) || !IsSetup(real, Latest)) throw new InvalidDataException("Not the installer that was expected.");
             lock (gate) { held = keep; keep = null; SetupPath = real; }
             Percent = 100;
@@ -1543,7 +1642,7 @@ public static class Updates {
             if (Now != Phase.Ready || !Fetched()) return false;
             try {
                 ProcessStartInfo info = new ProcessStartInfo(SetupPath, "/S /update");
-                info.UseShellExecute = true; info.WorkingDirectory = Path.GetDirectoryName(SetupPath);
+                info.UseShellExecute = true; info.WorkingDirectory = Environment.SystemDirectory;   // never a folder other programs can write to
                 Process started = Process.Start(info);
                 if (started != null) started.Dispose();
                 return true;
@@ -1614,6 +1713,7 @@ public static class Updates {
         System.Net.HttpWebRequest request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(address);
         request.UserAgent = "TaskbarNet/" + Program.Version;
         request.Timeout = 30000; request.ReadWriteTimeout = 30000;
+        Stopwatch took = Stopwatch.StartNew();
         using (System.Net.WebResponse response = request.GetResponse()) {
             if (!Trusted(response.ResponseUri)) throw new System.Net.WebException("The download left GitHub.");
             long total = response.ContentLength, done = 0;
@@ -1623,6 +1723,8 @@ public static class Updates {
                 while ((read = from.Read(part, 0, part.Length)) > 0) {
                     done += read;
                     if (done > 100000000) throw new InvalidDataException("The download is far larger than the installer can be.");   // the installer is well under 1 MB
+                    // A download that only trickles in would otherwise hold up every later check until the app restarts.
+                    if (took.ElapsedMilliseconds > 600000) throw new TimeoutException("The download took longer than 10 minutes.");
                     to.Write(part, 0, read);
                     if (total > 0) progress((int)(done * 100 / total));
                 }
@@ -1814,6 +1916,7 @@ public static class Say {
         return text;
     }
     // Someone started TaskbarNet while it was already running: say where it is, because nothing else would happen.
+    public static DialogText OtherAccount() { return new DialogText("TaskbarNet runs for the person signed in", "It was started with another account's administrator rights. Start TaskbarNet again from the Start menu.", null); }
     public static DialogText AlreadyRunning() { return new DialogText("TaskbarNet is already running", "Look next to the clock on the taskbar. If the meter is hidden, its small icon is by the clock or under the ^ arrow.", null); }
     public static DialogText StartupLocked(string details) { return new DialogText("Couldn't change Start with Windows", "It was set up with administrator rights. Restart TaskbarNet as administrator, then try again.", details); }
     // What's new in one version: at most eight short items, or the standard line when a version only has fixes.
@@ -1864,7 +1967,16 @@ sealed class DialogLabel : Control {
         List<string> lines = new List<string>();
         foreach (string paragraph in text.Replace("\r", "").Split('\n')) {
             string line = "";
-            foreach (string word in paragraph.Split(' ')) {
+            foreach (string whole in paragraph.Split(' ')) {
+                string word = whole;
+                // A word wider than the whole line (a long link) is cut into pieces that fit.
+                while (word.Length > 1 && TextRenderer.MeasureText(word, font, Size.Empty, One).Width > width) {
+                    int fit = word.Length - 1;
+                    while (fit > 1 && TextRenderer.MeasureText(word.Substring(0, fit), font, Size.Empty, One).Width > width) fit--;
+                    if (line.Length > 0) { lines.Add(line); line = ""; }
+                    lines.Add(word.Substring(0, fit));
+                    word = word.Substring(fit);
+                }
                 string longer = line.Length == 0 ? word : line + " " + word;
                 if (line.Length > 0 && TextRenderer.MeasureText(longer, font, Size.Empty, One).Width > width) { lines.Add(line); line = word; }
                 else line = longer;
@@ -2410,25 +2522,42 @@ public class Meter : Form {
     // beside the executable in the install folder, because a program with full rights must not write into a folder
     // that other programs control (they could point that folder somewhere else). Settings are READ from whichever of
     // the two places was saved last (LoadSettings), so both ways of running show the same settings.
+    internal const int SettingsFormat = 2;
     internal static readonly string RoamingSettings = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), Program.Id, "settings.xml");
+    // The installed copy running as administrator keeps one file per person in the install folder (named by the
+    // person's Windows account id), so two people on one PC never share or overwrite each other's settings.
+    internal static string AdminSettingsName(string sid) { return "settings-" + sid + ".xml"; }
+    static string MySid() { try { using (WindowsIdentity me = WindowsIdentity.GetCurrent()) return me.User.Value; } catch (Exception) { return "unknown"; } }
+    internal static readonly string AdminSettings = Path.Combine(Install.Folder, AdminSettingsName(MySid()));
+    // "" = this copy does not save at all (a portable copy running as administrator: its folder is one that other
+    // programs control, and a program with full rights must not write there).
     internal static string SettingsFile(bool installed, bool admin, string folder, string roaming, bool folderWritable) {
-        string beside = Path.Combine(folder, "settings.xml");
-        if (installed) return admin ? beside : roaming;
-        return folderWritable ? beside : roaming;
+        if (installed) return admin ? Path.Combine(folder, AdminSettingsName(MySid())) : roaming;
+        if (admin) return "";
+        return folderWritable ? Path.Combine(folder, "settings.xml") : roaming;
     }
     static readonly string BesideSettings = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.xml");
-    static readonly string SettingsPath = ChooseSettingsPath();
+    internal static readonly string SettingsPath = ChooseSettingsPath();
     static string ChooseSettingsPath() {
         string folder = AppDomain.CurrentDomain.BaseDirectory;
-        bool writable = false;
-        if (!Install.Installed) try {
+        bool writable = false, admin = IsAdmin();
+        if (!Install.Installed && !admin) try {
             string probe = Path.Combine(folder, "settings.write-test");
             using (File.Create(probe, 1, FileOptions.DeleteOnClose)) { }
             writable = true;
         } catch (Exception) { }
-        string chosen = SettingsFile(Install.Installed, IsAdmin(), folder, RoamingSettings, writable);
-        try { Directory.CreateDirectory(Path.GetDirectoryName(chosen)); } catch (Exception) { }
+        string chosen = SettingsFile(Install.Installed, admin, Install.Folder, RoamingSettings, writable);
+        if (chosen.Length > 0) try { Directory.CreateDirectory(Path.GetDirectoryName(chosen)); } catch (Exception) { }
         return chosen;
+    }
+    // Every place this person's settings may be: where this copy saves, and the other way of running it. (The file that
+    // administrator-run meters shared before 1.3.1 is turned into the installing person's own by --installed.)
+    static IEnumerable<string> SettingsPlaces(string saved) {
+        List<string> places = new List<string>();
+        if (saved.Length > 0) places.Add(saved);
+        foreach (string other in new[] { RoamingSettings, Install.Installed ? AdminSettings : BesideSettings })
+            if (!places.Any(p => string.Equals(p, other, StringComparison.OrdinalIgnoreCase))) places.Add(other);
+        return places;
     }
     static readonly XmlSerializer SettingsXml = new XmlSerializer(typeof(Settings));
     bool saveWarned;
@@ -2515,9 +2644,10 @@ public class Meter : Form {
         settings = owner != null ? owner.settings : LoadSettings();
         if (owner == null && !Program.SelfTest) {
             // A changed version number means the app was just updated: What's new shows once. A new install is not an update.
-            announce = ShouldAnnounce(settings.LastVersion, settingsExisted);
+            // A copy that saves nothing (portable, as administrator) could never remember having shown these: it shows neither.
+            announce = settingsPath.Length > 0 && ShouldAnnounce(settings.LastVersion, settingsExisted);
             settings.LastVersion = Program.Version;
-            if (Tour.ShouldShow(settingsExisted, settings.TourSeen, announce)) tourAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 2;
+            if (settingsPath.Length > 0 && Tour.ShouldShow(settingsExisted, settings.TourSeen, announce)) tourAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 2;
             Updates.Changed += delegate { try { if (IsHandleCreated) BeginInvoke(new Action(UpdatesChanged)); } catch (Exception) { } };
             nextUpdateCheck = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 20;   // first check 20 s after start, so signing in is not slowed
         }
@@ -2569,7 +2699,7 @@ public class Meter : Form {
         MouseMove += delegate { if (!hoverTimer.Enabled) hoverTimer.Start(); };
         MouseLeave += delegate { HoverTick(); };
         if (owner == null) ThreadPool.QueueUserWorkItem(delegate {
-            try { string o; startupTask = RunSchtasks("/Query /TN \"" + Program.Id + "\"", out o) == 0; } catch (Exception) { }
+            try { if (isAdmin) MoveOldTask(); startupTask = HasTask(); } catch (Exception) { }
         });
         if (owner == null) Program.TestLog("start: installed=" + Install.Installed + " admin=" + isAdmin + " selfUpdating=" + Updates.SelfUpdating + " settings=" + settingsPath + " existed=" + settingsExisted + " interval=" + settings.Interval + " from=" + Install.Folder);
         Shown += delegate {
@@ -2599,7 +2729,9 @@ public class Meter : Form {
                 foreach (Meter other in secondaries.ToArray()) other.Close();
                 menuWatch.Stop(); menuWatch.Dispose();
                 tray.Visible = false; if (tray.Icon != null) tray.Icon.Dispose(); tray.Dispose();
-                network.Stop(); menu.Dispose();
+                try { network.Stop(); } catch (Exception) { }
+                menu.Dispose();
+                closing = true;
                 if (!Program.SelfTest) SaveSettings();   // keeps today's data total
             } else { menuWatch.Dispose(); tray.Dispose(); menu.Dispose(); primary.secondaries.Remove(this); }
         };
@@ -2647,46 +2779,145 @@ public class Meter : Form {
     protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x00080000 | 0x8 | (Program.TestQuiet ? 0x20 : 0); return c; } }
     bool settingsExisted;
     Settings LoadSettings() {
-        Settings loaded;
-        // Read from whichever place was saved last: the one this copy saves to, or the other one (see SettingsFile).
-        string from = settingsPath, other = string.Equals(settingsPath, BesideSettings, StringComparison.OrdinalIgnoreCase) ? RoamingSettings : BesideSettings;
-        try { if (File.Exists(other) && (!File.Exists(from) || File.GetLastWriteTimeUtc(other) > File.GetLastWriteTimeUtc(from))) from = other; } catch (Exception) { }
-        settingsExisted = File.Exists(from);
-        try { using (Stream s = File.OpenRead(from)) loaded = (Settings)SettingsXml.Deserialize(s); }
-        catch { loaded = new Settings(); }
+        bool found;
+        Settings loaded = ReadSettings(SettingsPlaces(settingsPath), settingsPath, out found);
+        settingsExisted = found;
+        return loaded;
+    }
+    // Reads the newest readable settings file. A damaged file never wins over a good older one; a damaged file in the
+    // place this copy saves to is kept as settings.bad.xml instead of being overwritten by the next save.
+    internal static Settings ReadSettings(IEnumerable<string> places, string saved, out bool found) {
+        found = false;
+        Settings loaded = null;
+        List<string> newestFirst = new List<string>();
+        foreach (string place in places) { try { if (File.Exists(place)) newestFirst.Add(place); } catch (Exception) { } }
+        newestFirst = newestFirst.OrderByDescending(p => { try { return File.GetLastWriteTimeUtc(p); } catch (Exception) { return DateTime.MinValue; } }).ToList();
+        foreach (string place in newestFirst) {
+            try {
+                using (Stream s = File.OpenRead(place)) loaded = (Settings)SettingsXml.Deserialize(s);
+                if (loaded != null) { found = true; break; }
+            } catch (Exception) {
+                loaded = null;
+                if (saved.Length > 0 && string.Equals(place, saved, StringComparison.OrdinalIgnoreCase))
+                    try { File.Copy(place, Path.Combine(Path.GetDirectoryName(place), "settings.bad.xml"), true); } catch (Exception) { }
+            }
+        }
+        if (loaded == null) loaded = new Settings();
+        loaded.Version = SettingsFormat;
         if (loaded.MonitorOffsets == null) loaded.MonitorOffsets = new List<MonitorOffset>();
         if (loaded.Interval != 500 && loaded.Interval != 1000 && loaded.Interval != 2000) loaded.Interval = 1000;
         if (!loaded.ShowNetwork && !loaded.ShowCpuGpu && !loaded.ShowMemory) loaded.ShowNetwork = loaded.ShowCpuGpu = loaded.ShowMemory = true;
         return loaded;
     }
+    bool closing;   // while closing, a failed save is not announced (the app is going away; a dialog would hold it open)
     void SaveSettings() {
-        try {
-            // Write a complete new file, then swap it in, so a crash mid-save never leaves a damaged settings.xml.
-            string temp = settingsPath + ".tmp";
-            lock (SettingsXml) {
-                using (Stream s = File.Create(temp)) SettingsXml.Serialize(s, settings);
-                if (File.Exists(settingsPath)) File.Replace(temp, settingsPath, null); else File.Move(temp, settingsPath);
-            }
-        } catch (Exception e) {
+        if (settingsPath.Length == 0) return;
+        try { WriteSettings(settingsPath, settings); }
+        catch (Exception e) {
             // Say so once per run: repeating it after every drag would be worse than losing the position.
-            if (!saveWarned) { saveWarned = true; AppDialog.Show(Say.SaveFailed(e.Message), DarkText()); }
+            if (!saveWarned && !closing) { saveWarned = true; AppDialog.Show(Say.SaveFailed(e.Message), DarkText()); }
+        }
+    }
+    // Writes a complete new file and forces it onto the disk, then swaps it in, so neither a crash nor a power cut
+    // mid-save leaves a damaged or empty settings file.
+    internal static void WriteSettings(string path, Settings values) {
+        string temp = path + ".tmp";
+        lock (SettingsXml) {
+            try {
+                using (FileStream s = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None)) { SettingsXml.Serialize(s, values); s.Flush(true); }
+                if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
+            } catch (Exception) {
+                try { File.Delete(temp); } catch (Exception) { }
+                throw;
+            }
         }
     }
     bool StartupEnabled() {
-        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunPath))
             return k != null && k.GetValue(Program.Id) != null;
     }
     volatile bool startupTask;   // an elevated "run at logon" scheduled task exists
     internal const string RunPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    internal static int RunSchtasks(string arguments, out string output) {
-        ProcessStartInfo info = new ProcessStartInfo("schtasks.exe", arguments);
+    // Windows' own schtasks.exe by its full path (never one found in the current folder), with a 15-second limit that
+    // really applies: both outputs are read in the background while the limit runs.
+    internal static int RunSchtasks(string arguments, out string output) { return RunTool(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), arguments, 15000, out output); }
+    internal static int RunTool(string program, string arguments, int limit, out string output) {
+        ProcessStartInfo info = new ProcessStartInfo(program, arguments);
         info.UseShellExecute = false; info.CreateNoWindow = true; info.RedirectStandardOutput = true; info.RedirectStandardError = true;
+        info.WorkingDirectory = Environment.SystemDirectory;
         using (Process process = Process.Start(info)) {
-            string text = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
-            if (!process.WaitForExit(15000)) { try { process.Kill(); } catch (Exception) { } output = text; return -1; }
-            output = text;
+            System.Threading.Tasks.Task<string> said = process.StandardOutput.ReadToEndAsync(), complained = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(limit)) { try { process.Kill(); } catch (Exception) { } output = "Windows' Task Scheduler didn't answer in time."; return -1; }
+            process.WaitForExit();
+            output = said.Result + complained.Result;
             return process.ExitCode;
         }
+    }
+    // ---- The sign-in task ----
+    // One task per person ("TaskbarNet (name)"), so on a PC with two people neither replaces nor removes the other's.
+    // Until 1.3.0 there was one task for the whole PC, named just "TaskbarNet" (OldTaskName); it is moved to the
+    // person's own name the next time the installed copy runs as administrator for them, or at the next install.
+    internal static string TaskNameFor(string user) {
+        string clean = new string((user ?? "").Where(c => c >= ' ' && "\\/:*?\"<>|".IndexOf(c) < 0).ToArray()).Trim();
+        return Program.Id + " (" + (clean.Length > 0 ? clean : "user") + ")";
+    }
+    internal static readonly string TaskName = TaskNameFor(Environment.UserName);
+    internal const string OldTaskName = Program.Id;
+    // Windows' description of a task, or "" when there is none.
+    internal static string TaskXml(string name) { string xml; return RunSchtasks("/Query /TN \"" + name + "\" /XML", out xml) == 0 ? xml : ""; }
+    // The account a task runs as, from its description.
+    internal static string TaskUser(string xml) {
+        xml = xml ?? "";
+        int principal = xml.IndexOf("<Principal", StringComparison.Ordinal);
+        int start = xml.IndexOf("<UserId>", principal < 0 ? 0 : principal, StringComparison.Ordinal), end = start < 0 ? -1 : xml.IndexOf("</UserId>", start, StringComparison.Ordinal);
+        return start >= 0 && end > start ? System.Net.WebUtility.HtmlDecode(xml.Substring(start + 8, end - start - 8)).Trim() : "";
+    }
+    internal static bool RunsElevated(string xml) { return (xml ?? "").IndexOf("<RunLevel>HighestAvailable</RunLevel>", StringComparison.Ordinal) >= 0; }
+    // A task's account is this person when it names their account id or their account name ("PC\name" or just "name").
+    internal static bool SameAccount(string taskUser, string myName, string mySid) {
+        taskUser = (taskUser ?? "").Trim();
+        if (taskUser.Length == 0) return false;
+        if (string.Equals(taskUser, mySid, StringComparison.OrdinalIgnoreCase) || string.Equals(taskUser, myName, StringComparison.OrdinalIgnoreCase)) return true;
+        string shortTask = taskUser.Substring(taskUser.LastIndexOf('\\') + 1), shortMine = (myName ?? "").Substring((myName ?? "").LastIndexOf('\\') + 1);
+        return (taskUser.IndexOf('\\') < 0 || (myName ?? "").IndexOf('\\') < 0) && string.Equals(shortTask, shortMine, StringComparison.OrdinalIgnoreCase);
+    }
+    internal static bool IsMine(string xml) { string name; try { using (WindowsIdentity me = WindowsIdentity.GetCurrent()) name = me.Name; } catch (Exception) { name = ""; } return SameAccount(TaskUser(xml), name, MySid()); }
+    // Does this person have a sign-in task: their own, or the old one made for them.
+    internal static bool HasTask() {
+        string mine = TaskXml(TaskName);
+        if (mine.Length > 0 && IsMine(mine) && RunsElevated(mine)) return true;
+        string old = TaskXml(OldTaskName);
+        return old.Length > 0 && IsMine(old) && RunsElevated(old);
+    }
+    // The task from before 1.3.1 that starts THIS copy for THIS person moves to their own name. Administrator only.
+    internal static void MoveOldTask() {
+        if (!Install.Installed || !IsAdmin()) return;
+        string old = TaskXml(OldTaskName);
+        if (old.Length == 0 || !IsMine(old) || !RunsElevated(old) || !string.Equals(Install.Clean(Install.TaskCommand(old)), Install.Clean(Application.ExecutablePath), StringComparison.OrdinalIgnoreCase)) return;
+        string o;
+        if (CreateElevatedTask() == null) RunSchtasks("/Delete /TN \"" + OldTaskName + "\" /F", out o);
+    }
+    // Removes this person's sign-in task (and the old one, when it was theirs). Null on success, otherwise the reason.
+    internal static string DeleteTask() {
+        string output, mine = TaskXml(TaskName);
+        if (mine.Length > 0 && IsMine(mine) && RunSchtasks("/Delete /TN \"" + TaskName + "\" /F", out output) != 0) return output.Trim();
+        string old = TaskXml(OldTaskName);
+        if (old.Length > 0 && IsMine(old) && RunSchtasks("/Delete /TN \"" + OldTaskName + "\" /F", out output) != 0) return output.Trim();
+        return null;
+    }
+    // Run by the uninstaller ("--remove-tasks"): every person's sign-in task that starts this copy is removed.
+    internal static int RemoveAllTasks() {
+        string list, o;
+        if (RunSchtasks("/Query /FO CSV /NH", out list) != 0) return 1;
+        string me = Install.Clean(Application.ExecutablePath);
+        foreach (string line in list.Split('\n')) {
+            string name = line.Trim();
+            if (!name.StartsWith("\"\\", StringComparison.Ordinal)) continue;
+            name = name.Substring(2, Math.Max(0, name.IndexOf('"', 1) - 2));
+            if (name.IndexOf('\\') >= 0 || !(name == OldTaskName || name.StartsWith(Program.Id + " (", StringComparison.Ordinal))) continue;
+            if (string.Equals(Install.Clean(Install.TaskCommand(TaskXml(name))), me, StringComparison.OrdinalIgnoreCase)) RunSchtasks("/Delete /TN \"" + name + "\" /F", out o);
+        }
+        return 0;
     }
     void SetRunKey(bool on) {
         using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunPath)) {
@@ -2706,9 +2937,12 @@ public class Meter : Form {
         // Windows reads the task's description from a file. It is written into the install folder, where only
         // administrators can write (the task is only ever made by the installed copy, as administrator), and never
         // into the temp folder, where another program could swap it before Windows reads it.
+        // Two accounts with the same name (PC\ali and WORK\ali) would share one task name: never replace the other's.
+        string existing = TaskXml(TaskName);
+        if (existing.Length > 0 && !IsMine(existing)) return "Another account on this PC already uses the name " + TaskName + ".";
         string file = Path.Combine(Install.Folder, Program.Id + "-task.xml"), output;
         File.WriteAllText(file, xml, System.Text.Encoding.Unicode);
-        int code = RunSchtasks("/Create /TN \"" + Program.Id + "\" /XML \"" + file + "\" /F", out output);
+        int code = RunSchtasks("/Create /TN \"" + TaskName + "\" /XML \"" + file + "\" /F", out output);
         try { File.Delete(file); } catch (Exception) { }
         return code == 0 ? null : output.Trim();
     }
@@ -2721,24 +2955,40 @@ public class Meter : Form {
     // otherwise as the user); or "admin" (as administrator at sign-in, asked for from "Show which apps use the network…").
     // Since 1.3.0 the menu offers only Off and On; the administrator start is set up in that one step.
     internal static string StartupMode(string asked, bool installed, bool admin) { return asked == "on" && installed && admin ? "admin" : asked; }
+    volatile bool startupBusy;   // Task Scheduler is being asked; another choice waits until it answers
+    // Runs slow work (Task Scheduler) off the meter's thread, then the rest back on it. work returns null or a reason.
+    void OffThread(Func<string> work, Action<string> then) {
+        startupBusy = true;
+        ThreadPool.QueueUserWorkItem(delegate {
+            string result;
+            try { result = work(); } catch (Exception e) { result = e.Message; }
+            try { BeginInvoke(new Action(delegate { startupBusy = false; then(result); })); } catch (Exception) { startupBusy = false; }
+        });
+    }
     void SetStartup(string asked) {
+        if (startupBusy) return;
         string mode = StartupMode(asked, Install.Installed, isAdmin);
         try {
-            string output;
             if (mode == "on" && startupTask) return;   // already starts at sign-in, as administrator
             if (mode == "admin") {
                 AdminStart step = AdminStartFor(Install.Installed, isAdmin);
                 if (step == AdminStart.NeedsInstall) { if (AppDialog.Show(Say.AdminNeedsInstall(), DarkText()) == 0) OpenPage(Updates.Page + "/releases/latest"); return; }
                 if (step == AdminStart.NeedsAdmin) { AppDialog.Show(Say.AdminFirst(), DarkText()); return; }
-                string error = CreateElevatedTask();
-                if (error != null) { AppDialog.Show(Say.StartupFailed(false, error), DarkText()); return; }
-                startupTask = true; SetRunKey(false);
+                OffThread(CreateElevatedTask, delegate(string error) {
+                    if (error != null) { AppDialog.Show(Say.StartupFailed(false, error), DarkText()); return; }
+                    startupTask = true;
+                    try { SetRunKey(false); } catch (Exception) { }
+                });
                 return;
             }
             if (startupTask) {
                 if (!isAdmin) { if (AppDialog.Show(Say.StartupNeedsAdmin(), DarkText()) == 0) RestartElevated(); return; }
-                if (RunSchtasks("/Delete /TN \"" + Program.Id + "\" /F", out output) != 0) { AppDialog.Show(Say.StartupLocked(output), DarkText()); return; }
-                startupTask = false;
+                OffThread(DeleteTask, delegate(string error) {
+                    if (error != null) { AppDialog.Show(Say.StartupLocked(error), DarkText()); return; }
+                    startupTask = false;
+                    try { SetRunKey(mode == "on"); } catch (Exception e) { AppDialog.Show(Say.StartupFailed(mode == "off", e.Message), DarkText()); }
+                });
+                return;
             }
             SetRunKey(mode == "on");
         } catch (Exception e) { AppDialog.Show(Say.StartupFailed(mode == "off", e.Message), DarkText()); }
@@ -2848,7 +3098,7 @@ public class Meter : Form {
         parent.DropDownItems.Add(Choice(text, settings.Interval == milliseconds, delegate { settings.Interval = milliseconds; timer.Interval = milliseconds; sampler.Reset(); }));
     }
     void CopyStats() {
-        string vram = hardware.Vram + (hardware.VramTotal > 0 ? " (" + ProcessUsage.Bytes(hardware.VramUsed) + " of " + ProcessUsage.Bytes(hardware.VramTotal) + (hardware.VramShared ? " shared" : "") + ")" : "");
+        string vram = hardware.Vram + (hardware.Vram != "—" && hardware.VramTotal > 0 ? " (" + ProcessUsage.Bytes(hardware.VramUsed) + " of " + ProcessUsage.Bytes(hardware.VramTotal) + (hardware.VramShared ? " shared" : "") + ")" : "");
         string text = "TaskbarNet " + Program.Version + "\r\nConnection: " + rate.Name + "\r\nUpload: " + Format(rate.Up) + " MB/s\r\nDownload: " + Format(rate.Down) + " MB/s\r\nCPU: " + hardware.Cpu + "\r\nGPU: " + hardware.Gpu +
             "\r\nGPU name: " + (GpuAdapter.ShortName ?? hardware.MainGpu) + (GpuTemperatureText().Length > 0 ? "\r\nGPU temperature: " + GpuTemperatureText() : "") + "\r\n" + TodayText() + "\r\nRAM: " + hardware.Ram + " (" + ProcessUsage.Bytes(hardware.RamUsed) + " of " + ProcessUsage.Bytes(hardware.RamTotal) + ")\r\nVRAM: " + vram;
         // Say what happened: the menu has closed by now and nothing else shows that the copy worked.
@@ -2857,7 +3107,7 @@ public class Meter : Form {
         ShowNotice(copied ? "Copied" : "Couldn't copy");
     }
     void OpenFolder() {
-        try { Process opened = Process.Start("explorer.exe", "\"" + AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\') + "\""); if (opened != null) opened.Dispose(); }
+        try { Process opened = Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\') + "\""); if (opened != null) opened.Dispose(); }
         catch (Exception) { }
     }
     void BuildMenu() {
@@ -3080,7 +3330,7 @@ public class Meter : Form {
     }
     // Through Explorer, so the browser opens with the user's ordinary rights even when the meter runs as administrator.
     static void OpenPage(string address) {
-        try { Process opened = Process.Start("explorer.exe", "\"" + address + "\""); if (opened != null) opened.Dispose(); }
+        try { Process opened = Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + address + "\""); if (opened != null) opened.Dispose(); }
         catch (Exception) { }
     }
     static string Format(double n) { return n.ToString("0.00", CultureInfo.InvariantCulture); }
@@ -3090,7 +3340,7 @@ public class Meter : Form {
         hardware.Refresh();
         long nowStamp = Stopwatch.GetTimestamp();
         if (nextUpdateCheck != 0 && nowStamp > nextUpdateCheck) { nextUpdateCheck = nowStamp + Stopwatch.Frequency * 86400; Updates.Check(); }   // once a day
-        if (network.Running && nowStamp - network.LastUse > Stopwatch.Frequency * 30) { network.LastUse = nowStamp; ThreadPool.QueueUserWorkItem(delegate { network.Stop(); }); }
+        if (network.Running && nowStamp - network.LastUse > Stopwatch.Frequency * 30) { network.LastUse = nowStamp; ThreadPool.QueueUserWorkItem(delegate { try { network.Stop(); } catch (Exception e) { Program.Trouble("network stop", e); } }); }
         SyncSecondaries();
         RefreshTheme(nowStamp); UpdateTrayIcon();
         if (Interlocked.CompareExchange(ref sampling, 1, 0) == 0) {
@@ -3122,7 +3372,7 @@ public class Meter : Form {
     void AddUsage(Rate fresh) {
         string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         lock (SettingsXml) {
-            if (settings.UsageDate != today) { settings.UsageDate = today; settings.UsageUp = 0; settings.UsageDown = 0; }
+            if (settings.UsageDate != today) { settings.UsageDate = today; settings.UsageUp = 0; settings.UsageDown = 0; return; }
             settings.UsageUp += fresh.BytesUp; settings.UsageDown += fresh.BytesDown;
         }
     }
@@ -3364,7 +3614,7 @@ public class Meter : Form {
             && full.Left <= bounds.Left && full.Top <= bounds.Top && full.Right >= bounds.Right && full.Bottom >= bounds.Bottom;
         if (fullscreen && !menuOpen && !dragging && !IsShellFlyout(pid)) { if (Visible) Hide(); placement = "Fullscreen app"; return; }
         float scale = 1f;
-        try { scale = Native.GetDpiForWindow(taskbar) / 96f; } catch { using (Graphics g = CreateGraphics()) scale = g.DpiX / 96f; }
+        try { scale = Native.GetDpiForWindow(taskbar) / 96f; } catch (Exception) { }
         if (scale <= 0) scale = 1f;
         string upText = RateText(rate.Up), downText = RateText(rate.Down);
         int width = MeasureWidth(scale, upText, downText), height = Math.Min(r.Bottom - r.Top, (int)(34 * scale));
@@ -3392,17 +3642,24 @@ public class Meter : Form {
         RefreshTheme(Stopwatch.GetTimestamp());
         if (trayDirty && primary == null) UpdateTrayIcon();
         string renderKey = string.Join("|", new[] { nextBounds.ToString(), DarkText().ToString(), ColumnKey(), pointCell.ToString(CultureInfo.InvariantCulture), tourCell.ToString(CultureInfo.InvariantCulture), upText, downText, hardware.Cpu, hardware.Gpu, hardware.Ram, hardware.Vram });
-        if (!Visible || renderKey != lastRenderKey) { RenderLayered(); lastRenderKey = renderKey; }
+        if (!Visible || renderKey != lastRenderKey) lastRenderKey = RenderLayered() ? renderKey : null;
         if (!Visible) Show();
         RaiseMeter();
     }
+    // Asked 4 times a second while a full-screen app is in front, so the answer for the same program is remembered.
+    static uint flyoutPid;
+    static bool flyoutAnswer;
     static bool IsShellFlyout(uint pid) {
+        if (pid == flyoutPid && pid != 0) return flyoutAnswer;
+        bool answer = false;
         try {
             using (Process process = Process.GetProcessById((int)pid)) {
                 string name = process.ProcessName;
-                return name == "StartMenuExperienceHost" || name == "SearchHost" || name == "ShellExperienceHost";
+                answer = name == "StartMenuExperienceHost" || name == "SearchHost" || name == "ShellExperienceHost";
             }
-        } catch (ArgumentException) { return false; }
+        } catch (Exception) { return false; }   // the program closed in between: not a flyout, and nothing to remember
+        flyoutPid = pid; flyoutAnswer = answer;
+        return answer;
     }
     void OnShellEvent(IntPtr hook, uint eventType, IntPtr window, int objectId, int childId, uint thread, uint time) {
         if (window == IntPtr.Zero || childId != 0 || IsDisposed) return;
@@ -3440,9 +3697,10 @@ public class Meter : Form {
                 if (rects.Count > 0) lock (layoutLock) {
                     occupied = rects.ToArray(); layoutOwner = taskbar; layoutBounds = barBounds;
                 }
-            } catch (COMException) { }
+            } catch (COMException) { }              // the usual answers of a busy Explorer: try again at the next scan
               catch (InvalidCastException) { }
               catch (InvalidOperationException) { }
+              catch (Exception e) { Program.Trouble("taskbar scan", e); }   // anything else is recorded, and never ends the app
             finally { Interlocked.Exchange(ref scanning, 0); }
         });
     }
@@ -3473,6 +3731,11 @@ public class Meter : Form {
             surfaceBitmap = Native.CreateDIBSection(screen, ref info, 0, out surfaceBits, IntPtr.Zero, 0);
             if (surfaceBitmap == IntPtr.Zero || surfaceBits == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
             surfaceOld = Native.SelectObject(surfaceDc, surfaceBitmap);
+        } catch (Exception) {
+            // Windows refused (for example while graphics memory is short). Leave nothing half-built, so the
+            // next frame asks again instead of failing on every redraw from now on.
+            FreeSurface();
+            throw;
         } finally { Native.ReleaseDC(IntPtr.Zero, screen); }
     }
     void FreeSurface() {
@@ -3525,9 +3788,12 @@ public class Meter : Form {
     // WinForms background/paint passes must not erase it during mouse interactions.
     protected override void OnPaintBackground(PaintEventArgs e) { }
     protected override void OnPaint(PaintEventArgs e) { }
-    void RenderLayered() {
-        if (!IsHandleCreated || Width <= 0 || Height <= 0) return;
-        byte[] pixels = RenderPixels();
+    // False when this frame could not be drawn; the next one tries again.
+    bool RenderLayered() {
+        if (!IsHandleCreated || Width <= 0 || Height <= 0) return false;
+        byte[] pixels;
+        try { pixels = RenderPixels(); }
+        catch (Exception e) { Program.Trouble("drawing", e); return false; }
         Native.GdiFlush();
         Marshal.Copy(pixels, 0, surfaceBits, pixels.Length);
         IntPtr screen = Native.GetDC(IntPtr.Zero);
@@ -3535,14 +3801,22 @@ public class Meter : Form {
             Native.Position position = new Native.Position(Left, Top), origin = new Native.Position(0,0);
             Native.Dimensions size = new Native.Dimensions(Width,Height);
             Native.Blend blend = new Native.Blend { Operation=0, Flags=0, Alpha=(byte)(Program.TestQuiet ? 0 : 255), Format=1 };   // a quiet live test draws nothing
-            if (!Native.UpdateLayeredWindow(Handle, screen, ref position, ref size, surfaceDc, ref origin, 0, ref blend, 2))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            // Windows can refuse for a moment (a display change, a locked screen): skip this frame, the next one draws again.
+            return Native.UpdateLayeredWindow(Handle, screen, ref position, ref size, surfaceDc, ref origin, 0, ref blend, 2);
         } finally { Native.ReleaseDC(IntPtr.Zero, screen); }
     }
+    static readonly Dictionary<uint, Media.SolidColorBrush> Brushes = new Dictionary<uint, Media.SolidColorBrush>();
     static Media.SolidColorBrush Solid(byte a, byte r, byte g, byte b) {
-        Media.SolidColorBrush brush = new Media.SolidColorBrush(Media.Color.FromArgb(a, r, g, b));
-        brush.Freeze();
-        return brush;
+        uint key = ((uint)a << 24) | ((uint)r << 16) | ((uint)g << 8) | b;
+        lock (Brushes) {
+            Media.SolidColorBrush brush;
+            if (!Brushes.TryGetValue(key, out brush)) {
+                brush = new Media.SolidColorBrush(Media.Color.FromArgb(a, r, g, b));
+                brush.Freeze();
+                Brushes[key] = brush;
+            }
+            return brush;
+        }
     }
     // Values turn amber from 80% and red from 92% so heavy load stands out at a glance.
     Media.Brush LoadBrush(string text, Media.Brush normal) {
@@ -3789,6 +4063,7 @@ public sealed class TourCard : Form {
     }
     Point notchAt;
     internal Point NotchTip; internal bool NotchAbove;
+    internal int NotchTipX { get { return NotchTip.X; } }
     // Hidden while the meter is hidden (a full-screen app in front), and back with it.
     public void Away() { if (Visible) Hide(); if (notch.Visible) notch.Hide(); }
     void Arrange() {
@@ -3966,7 +4241,7 @@ public static class InstallerArt {
 }
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.3.0";
+    public const string Version = "1.3.1";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
@@ -3995,6 +4270,133 @@ static class Program {
     public static readonly bool TestQuiet = false;
     public static void TestLog(string line) { }
 #endif
+    // ---- The safety net's record ----
+    // Unexpected errors are written to errors.log beside the settings (at most 20 per run, the file kept under 100 KB).
+    // A portable copy running as administrator saves nothing, so it writes nothing either. The self-test only counts them.
+    public static int Troubles;
+    public static string LastTrouble = "";
+    public static void Trouble(string where, Exception e) {
+        int count = Interlocked.Increment(ref Troubles);
+        LastTrouble = where + ": " + (e == null ? "unknown" : e.GetType().Name + ": " + e.Message);
+        TestLog("trouble: " + LastTrouble);
+        if (SelfTest || count > 20) return;
+        try {
+            string settings = Meter.SettingsPath;
+            if (settings.Length == 0) return;
+            string log = Path.Combine(Path.GetDirectoryName(settings), "errors.log");
+            if (File.Exists(log) && new FileInfo(log).Length > 100000) File.Delete(log);
+            File.AppendAllText(log, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " " + Version + " " + where + "\r\n" + (e == null ? "" : e.ToString()) + "\r\n\r\n");
+        } catch (Exception) { }
+    }
+    // ---- Whose taskbar this is ----
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int what, out IntPtr buffer, out int bytes);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr memory);
+    // The account name of the person signed in to this Windows session (WTSUserName = 5); "" when Windows can't say.
+    static string SignedInPerson() {
+        try {
+            int session;
+            using (Process me = Process.GetCurrentProcess()) session = me.SessionId;
+            IntPtr buffer; int bytes;
+            if (!WTSQuerySessionInformationW(IntPtr.Zero, session, 5, out buffer, out bytes) || buffer == IntPtr.Zero) return "";
+            try { return Marshal.PtrToStringUni(buffer) ?? ""; } finally { WTSFreeMemory(buffer); }
+        } catch (Exception) { return ""; }
+    }
+    // Compares account names without the PC or domain part. When Windows can't say who is signed in, the meter runs.
+    internal static bool SamePerson(string signedIn, string running) {
+        if (string.IsNullOrEmpty(signedIn) || string.IsNullOrEmpty(running)) return true;
+        string mine = running.Substring(running.LastIndexOf('\\') + 1);
+        return string.Equals(signedIn.Trim(), mine.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint id);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    // The account id of the program that draws the taskbar (Explorer); null when Windows doesn't let us see it.
+    static SecurityIdentifier TaskbarOwner() {
+        IntPtr bar = Native.FindWindow("Shell_TrayWnd", null), process = IntPtr.Zero, token = IntPtr.Zero;
+        if (bar == IntPtr.Zero) return null;
+        try {
+            uint pid;
+            Native.GetWindowThreadProcessId(bar, out pid);
+            process = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+            if (process == IntPtr.Zero || !OpenProcessToken(process, 0x0008, out token)) return null;   // TOKEN_QUERY
+            using (WindowsIdentity owner = new WindowsIdentity(token)) return owner.User;
+        } catch (Exception) { return null; }
+        finally { if (token != IntPtr.Zero) CloseHandle(token); if (process != IntPtr.Zero) CloseHandle(process); }
+    }
+    // By account id when Windows shows whose taskbar it is (a renamed account still matches); otherwise by the account
+    // name of the session; when neither can be told, the meter runs.
+    static bool ForSignedInPerson() {
+        string running; SecurityIdentifier me;
+        try { using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) { running = identity.Name; me = identity.User; } } catch (Exception) { return true; }
+        SecurityIdentifier owner = TaskbarOwner();
+        if (owner != null && me != null) return owner.Equals(me);
+        return SamePerson(SignedInPerson(), running);
+    }
+    // Code 27: the fixes from the technical audit of 4 December 2026 (1.3.1).
+    static int AuditFixesCheck() {
+        // The safety net records an error and lets the caller carry on.
+        int before = Troubles;
+        Trouble("self-test", new TimeoutException("a made-up error"));
+        if (Troubles != before + 1 || LastTrouble.IndexOf("TimeoutException", StringComparison.Ordinal) < 0) return 27;
+        Troubles = before; LastTrouble = "";
+        // Settings: the newest READABLE file wins; a damaged one in the saving place is kept as settings.bad.xml.
+        string folder = Path.Combine(Path.GetTempPath(), "TaskbarNet-selftest-" + Process.GetCurrentProcess().Id);
+        try {
+            Directory.CreateDirectory(folder);
+            string good = Path.Combine(folder, "good.xml"), broken = Path.Combine(folder, "settings.xml"), empty = Path.Combine(folder, "empty.xml");
+            Settings values = new Settings(); values.Offset = 123; values.Version = 0;
+            Meter.WriteSettings(good, values);
+            if (File.Exists(good + ".tmp") || new Settings().Version != Meter.SettingsFormat) return 27;
+            File.SetLastWriteTimeUtc(good, DateTime.UtcNow.AddMinutes(-10));
+            File.WriteAllText(broken, "<Settings><Offset>9");   // cut off half-way, and newer
+            File.WriteAllText(empty, "");
+            bool found;
+            Settings read = Meter.ReadSettings(new[] { broken, good, empty }, broken, out found);
+            if (!found || read.Offset != 123 || read.Version != Meter.SettingsFormat || !File.Exists(Path.Combine(folder, "settings.bad.xml"))) return 27;
+            read = Meter.ReadSettings(new[] { broken, empty }, "", out found);
+            if (found || read.Offset != 0 || read.MonitorOffsets == null) return 27;
+            bool threw = false;
+            try { Meter.WriteSettings(Path.Combine(folder, "missing", "settings.xml"), values); } catch (Exception) { threw = true; }
+            if (!threw || File.Exists(Path.Combine(folder, "missing", "settings.xml.tmp"))) return 27;
+        } finally { try { Directory.Delete(folder, true); } catch (Exception) { } }
+        // Sign-in tasks: one per person, read from Windows' description.
+        if (Meter.TaskNameFor("Ali") != Id + " (Ali)" || Meter.TaskNameFor("a:b*c") != Id + " (abc)" || Meter.TaskNameFor("") != Id + " (user)") return 27;
+        string xml = "<Task><Principals><Principal id=\"Author\"><UserId>S-1-5-21-1</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals></Task>";
+        if (Meter.TaskUser(xml) != "S-1-5-21-1" || !Meter.RunsElevated(xml) || Meter.RunsElevated("<RunLevel>LeastPrivilege</RunLevel>")) return 27;
+        if (!Meter.SameAccount("S-1-5-21-1", @"PC\ali", "S-1-5-21-1") || !Meter.SameAccount(@"pc\ALI", @"PC\ali", "S-1") || !Meter.SameAccount("ali", @"PC\ali", "S-1")
+            || Meter.SameAccount(@"PC\bob", @"PC\ali", "S-1") || Meter.SameAccount(@"OTHER\ali", @"PC\ali", "S-1") || Meter.SameAccount("", @"PC\ali", "S-1")) return 27;
+        // Whose taskbar: the account name without the PC part; when Windows can't say, the meter runs.
+        if (!SamePerson("ali", @"PC\Ali") || SamePerson("bob", @"PC\ali") || !SamePerson("", @"PC\ali")) return 27;
+        // A test release ("v1.4.0-rc1") is never offered, and never makes the check fail.
+        string[] keep = { Updates.Tag, Updates.Latest, Updates.Notes };
+        try { if (Updates.Read("{\"tag_name\":\"v99.0.0-rc1\",\"body\":\"x\"}") != Updates.Phase.Current || !Updates.SkippedTestTag || Updates.Latest == "99.0.0-rc1") return 27; }
+        catch (Exception) { return 27; }
+        Updates.Tag = keep[0]; Updates.Latest = keep[1]; Updates.Notes = keep[2];
+        // Loopback written the IPv6 way (::ffff:127.0.0.1 and ::1) is not internet traffic; another address is.
+        IntPtr data = Marshal.AllocHGlobal(40);
+        try {
+            Func<byte[], bool> loop = delegate(byte[] address) {
+                for (int i = 0; i < 40; i++) Marshal.WriteByte(data, i, 0);
+                for (int i = 0; i < 16; i++) Marshal.WriteByte(data, 8 + i, address[i]);
+                return NetworkTrace.IsLoopback(26, data, 40);
+            };
+            byte[] mapped = new byte[16]; mapped[10] = 0xFF; mapped[11] = 0xFF; mapped[12] = 127; mapped[15] = 1;
+            byte[] one = new byte[16]; one[15] = 1;
+            byte[] outside = new byte[16]; outside[10] = 0xFF; outside[11] = 0xFF; outside[12] = 8; outside[13] = 8;
+            if (!loop(mapped) || !loop(one) || loop(outside)) return 27;
+        } finally { Marshal.FreeHGlobal(data); }
+        // A long link in release text is cut so it never runs past the edge.
+        using (Font font = new Font("Segoe UI", 14f, FontStyle.Regular, GraphicsUnit.Pixel)) {
+            List<string> lines = DialogLabel.Lines("See https://github.com/alistotleLB/TaskbarNet/releases/tag/v1.3.1-with-a-very-long-address-indeed for details", font, 200);
+            if (lines.Count < 3 || lines.Any(line => TextRenderer.MeasureText(line, font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width > 200)) return 27;
+        }
+        // A program that does not answer is stopped when the time is up (Task Scheduler's 15 s), not waited for without end.
+        Stopwatch waited = Stopwatch.StartNew();
+        string said;
+        int code = Meter.RunTool(Path.Combine(Environment.SystemDirectory, "PING.EXE"), "-n 8 127.0.0.1", 400, out said);
+        if (code != -1 || waited.ElapsedMilliseconds > 4000) return 27;
+        return 0;
+    }
     // The self-test (--self-test <picture.png>): exit code 0 when every check passes, otherwise the number of the check.
     static int SelfTestRun(string[] args) {
         SelfTest = true;
@@ -4108,6 +4510,7 @@ static class Program {
         using (HoverCard popup = new HoverCard()) {
             popup.SetContent("Upload · 0.02 MB/s", new List<UsageRow>(), Say.AdminNote, "Wi-Fi · Today: 3.8 GB down, 410 MB up", 13f, false, 1f);
             if (popup.Width > 320 || popup.Height < 5 * 26) return 26;   // two plain lines, no longer stretched to about 380 px
+            if (popup.BodyLines != 2 || popup.FooterTop + 26 > popup.Height) return 26;   // "Wi-Fi · Today" never on top of "Right-click the meter…"
         }
         // Graphics memory on any brand: which adapter is the main one, shared or own memory, counter matching, names.
         GpuAdapter.Info integrated = new GpuAdapter.Info { Name = "i", Vendor = 0x8086, Dedicated = 128UL << 20, Shared = 16UL << 30 };
@@ -4231,8 +4634,9 @@ static class Program {
         // Where settings are saved: a copy running as administrator never saves into the user's own folders
         // (which other programs control), and a portable copy keeps them beside itself when it can.
         string roamingFile = @"C:\Users\Sam\AppData\Roaming\TaskbarNet\settings.xml";
-        if (Meter.SettingsFile(true, true, home, roamingFile, false) != home + @"\settings.xml" || Meter.SettingsFile(true, false, home, roamingFile, true) != roamingFile) return 20;
-        if (Meter.SettingsFile(false, false, @"D:\Portable\TaskbarNet", roamingFile, true) != @"D:\Portable\TaskbarNet\settings.xml" || Meter.SettingsFile(false, true, @"D:\Portable\TaskbarNet", roamingFile, true) != @"D:\Portable\TaskbarNet\settings.xml" || Meter.SettingsFile(false, false, @"D:\Portable\TaskbarNet", roamingFile, false) != roamingFile) return 20;
+        string adminFile = Meter.SettingsFile(true, true, home, roamingFile, false);
+        if (!adminFile.StartsWith(home + @"\settings-S-1-", StringComparison.OrdinalIgnoreCase) || !adminFile.EndsWith(".xml", StringComparison.Ordinal) || Meter.SettingsFile(true, false, home, roamingFile, true) != roamingFile) return 20;
+        if (Meter.SettingsFile(false, false, @"D:\Portable\TaskbarNet", roamingFile, true) != @"D:\Portable\TaskbarNet\settings.xml" || Meter.SettingsFile(false, true, @"D:\Portable\TaskbarNet", roamingFile, true) != "" || Meter.SettingsFile(false, false, @"D:\Portable\TaskbarNet", roamingFile, false) != roamingFile) return 20;
         if (Meter.AdminStartFor(false, true) != Meter.AdminStart.NeedsInstall || Meter.AdminStartFor(false, false) != Meter.AdminStart.NeedsInstall || Meter.AdminStartFor(true, false) != Meter.AdminStart.NeedsAdmin || Meter.AdminStartFor(true, true) != Meter.AdminStart.Create) return 20;
         // What a portable copy says instead: a short heading, the installer first, the way out last, and it fits.
         DialogText needsInstall = Say.AdminNeedsInstall();
@@ -4500,7 +4904,7 @@ static class Program {
                 if (Native.GetForegroundWindow() == open.Handle || open.TakesKeyboardWhenShown) return 18;
                 open.Press(open.next); pump(3);
                 Point downloadAt = new Point(m.Left + m.CellCenterX(1), 0);
-                if (open.Index != 1 || m.TourCell != (m.CellVisible(1) ? 1 : -1) || (m.CellVisible(1) && Math.Abs(open.NotchTip.X - downloadAt.X) > 1)) return 25;
+                if (open.Index != 1 || m.TourCell != (m.CellVisible(1) ? 1 : -1) || (m.CellVisible(1) && Math.Abs(open.NotchTipX - downloadAt.X) > 1)) return 25;
                 if (m.CellVisible(1)) {
                     Rectangle spot = m.HighlightBounds(1);
                     using (Bitmap lit = m.RenderBitmap()) if (lit.GetPixel(spot.Left + 1, spot.Top + spot.Height / 2).A < 8) return 25;
@@ -4521,6 +4925,10 @@ static class Program {
                 open.Press(open.skip); pump(3);
                 if (!open.IsDisposed || m.OpenTour != null) return 25;
             } finally { TourCard.Quiet = false; if (m.OpenTour != null) m.OpenTour.Close(); }
+            int fixes = AuditFixesCheck();
+            if (fixes != 0) return fixes;
+            // Nothing in the whole test ran into the safety net (it would hide a real error from the test).
+            if (Troubles != 0) { try { File.WriteAllText(args[1] + ".error.txt", "safety net: " + LastTrouble); } catch (Exception) { } return 27; }
             using (Bitmap b = m.RenderBitmap()) {
             bool transparent=false, smooth=false;
             for (int y=0;y<b.Height;y++) for(int x=0;x<b.Width;x++) { int alpha=b.GetPixel(x,y).A; if(alpha==0) return 4; if(alpha==1) transparent=true; if(alpha>1 && alpha<255) smooth=true; }
@@ -4595,14 +5003,29 @@ static class Program {
         }
         // Run once by the installer, after it has copied the app: startup entries left by a copy elsewhere now start this one. No window.
         if (args.Length > 0 && args[0] == "--installed") return Install.AfterInstall();
+        // Run by the uninstaller before it deletes the app: every person's sign-in task for this copy goes. No window.
+        if (args.Length > 0 && args[0] == "--remove-tasks") { try { return Meter.RemoveAllTasks(); } catch (Exception) { return 1; } }
         if (TestQuiet) AppDialog.Quiet = true;
-        KeepAdminAsked = args.Contains(Meter.KeepAdminSwitch);
+        KeepAdminAsked = args.Length > 1 && args[0] == "--relaunch" && args.Contains(Meter.KeepAdminSwitch);
+        // The meter belongs to the person signed in to Windows. Started with another account's administrator rights
+        // (a password typed for someone else), it would run as that account on this person's taskbar. Checked before
+        // the single-copy lock, which another account could not open anyway.
+        if (!ForSignedInPerson()) {
+            Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+            AppDialog.Show(Say.OtherAccount(), Meter.LightTaskbar());
+            return 0;
+        }
         bool first;
-        using (Mutex mutex = new Mutex(true, @"Local\" + Id + ".AliFarhat.v1", out first)) {
+        Mutex mutex;
+        // A copy running as administrator owns a lock that a normal copy may not open: that also means "already running".
+        try { mutex = new Mutex(true, @"Local\" + Id + ".AliFarhat.v1", out first); }
+        catch (UnauthorizedAccessException) { mutex = null; first = false; }
+        using (mutex) {
             if (!first) {
                 TestLog("main: another copy is already running");
-                if (args.Length > 0 && args[0] == "--relaunch") {
-                    try { first = mutex.WaitOne(10000); } catch (AbandonedMutexException) { first = true; }
+                // Restarted as administrator: wait for the old copy to finish closing (it saves and stops its tracing first).
+                if (args.Length > 0 && args[0] == "--relaunch" && mutex != null) {
+                    try { first = mutex.WaitOne(60000); } catch (AbandonedMutexException) { first = true; }
                 }
                 if (!first) {
                     int started;
@@ -4614,6 +5037,14 @@ static class Program {
                 }
             }
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+            // The safety net: an unexpected error is written to errors.log and the meter carries on. It never ends the
+            // app silently, and WinForms' own grey error window never appears on the taskbar.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e) { Trouble("window", e.Exception); };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e) {
+                Trouble("ended", e.ExceptionObject as Exception);
+                try { NetworkTrace.StopLeftover(); } catch (Exception) { }   // Windows' trace would otherwise keep running
+            };
             Application.Run(new Meter(args.Length >= 2 && args[0] == "--status" ? args[1] : null));
             TestLog("main: the meter closed");
             System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown();   // see the end of the self-test

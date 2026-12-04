@@ -1,4 +1,4 @@
-# Proves that the newer self-test checks (18, 20 to 26) and the build guard can fail: each case is a copy of the source
+# Proves that the newer self-test checks (18, 20 to 27) and the build guard can fail: each case is a copy of the source
 # with one deliberate mistake, built in a work folder, which must end with the expected code.
 param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'))
 . (Join-Path $PSScriptRoot 'Foreground.ps1')
@@ -17,7 +17,20 @@ $cases = @(
     @{ want = 21; name = 'the waiting installer is not kept from being swapped'; old = 'lock (gate) { held = keep; keep = null; SetupPath = real; }'; new = 'lock (gate) { keep.Dispose(); keep = null; SetupPath = real; }' },
     @{ want = 21; name = 'a download that was changed on disk is accepted (fingerprints not compared)'; old = 'if (!sent.SequenceEqual(kept) || !IsSetup(real, Latest)) throw'; new = 'if (!IsSetup(real, Latest)) throw' },
     @{ want = 21; name = 'the kept installer can still be written to by others'; old = 'keep = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);'; new = 'keep = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);' },
-    @{ want = 20; name = 'a meter running as administrator saves settings in the user folder'; old = 'if (installed) return admin ? beside : roaming;'; new = 'if (installed) return roaming;' },
+    @{ want = 20; name = 'a meter running as administrator saves settings in the user folder'; old = 'if (installed) return admin ? Path.Combine(folder, AdminSettingsName(MySid())) : roaming;'; new = 'if (installed) return roaming;' },
+    @{ want = 20; name = 'a portable copy running as administrator saves in its own folder'; old = '        if (admin) return "";'; new = '' },
+    @{ want = 26; name = 'the popup footer is drawn over the second note line'; old = "internal int BodyLines { get { return rows.Count > 0 ? rows.Count : Math.Max(1, note.Split('\n').Length); } }"; new = 'internal int BodyLines { get { return Math.Max(1, rows.Count); } }' },
+    @{ want = 27; name = 'a damaged newer settings file wins over a good older one'; old = 'foreach (string place in newestFirst) {'; new = 'foreach (string place in newestFirst.Take(1)) {' },
+    @{ want = 27; name = 'a damaged settings file is overwritten, not kept'; old = 'try { File.Copy(place, Path.Combine(Path.GetDirectoryName(place), "settings.bad.xml"), true); } catch (Exception) { }'; new = '{ }' },
+    @{ want = 27; name = 'a test release makes every update check fail'; old = 'if (SkippedTestTag) return Phase.Current;'; new = '' },
+    @{ want = 27; name = 'a test release throws away a waiting update'; old = 'SkippedTestTag = cut > 0 && Parts(tag.Trim().Substring(0, cut)) != null;'; new = 'SkippedTestTag = false; if (cut > 0 && Parts(tag.Trim().Substring(0, cut)) != null) return Phase.Current;' },
+    @{ want = 27; name = 'the time limit for Task Scheduler never applies'; old = 'if (!process.WaitForExit(limit)) {'; new = 'process.WaitForExit(); if (limit < 0) {' },
+    @{ want = 27; name = 'a long link runs past the edge of a dialog'; old = 'while (word.Length > 1 && TextRenderer.MeasureText(word, font, Size.Empty, One).Width > width) {'; new = 'while (word.Length < 0) {' },
+    @{ want = 27; name = 'one sign-in task for the whole PC again'; old = 'return Program.Id + " (" + (clean.Length > 0 ? clean : "user") + ")";'; new = 'return Program.Id;' },
+    @{ want = 27; name = 'any task counts as starting with full rights'; old = '"<RunLevel>HighestAvailable</RunLevel>", StringComparison.Ordinal) >= 0; }'; new = '"<RunLevel>", StringComparison.Ordinal) >= 0; }' },
+    @{ want = 27; name = 'a meter started with another account runs anyway'; old = 'return string.Equals(signedIn.Trim(), mine.Trim(), StringComparison.OrdinalIgnoreCase);'; new = 'return true;' },
+    @{ want = 27; name = 'IPv4 loopback written the IPv6 way counts as internet'; old = '            if (mapped) return true;'; new = '' },
+    @{ want = 27; name = 'the safety net does not record errors'; old = 'int count = Interlocked.Increment(ref Troubles);'; new = 'int count = Troubles + 1;' },
     @{ want = 21; name = 'no percentage while downloading'; old = ' + Percent + "%";'; new = ';' },
     @{ want = 21; name = '"Restart to update" can be pressed before the download is complete'; old = 'restart, true, phase == Updates.Phase.Downloading));'; new = 'restart, true, false));' },
     @{ want = 21; name = 'a failed download is not reported'; old = 'DownloadFailed = true; return Phase.Available;'; new = 'return Phase.Available;' },

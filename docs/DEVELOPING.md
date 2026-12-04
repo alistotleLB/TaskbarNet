@@ -34,7 +34,7 @@ One build makes three things:
 | `dist\TaskbarNet-Setup.exe` | The installer. |
 | `dist\TaskbarNet-Portable.zip` | The portable copy: the same `TaskbarNet.exe`, the licence and a short note. |
 
-The installer needs **NSIS** (`makensis.exe`). Build.ps1 looks for an installed NSIS first, then for the copy that electron-builder keeps in `%LOCALAPPDATA%\electron-builder\Cache`. Without NSIS the app and the zip are still built, and the build says that the installer is missing (`winget install NSIS.NSIS`).
+The installer needs **NSIS** (`makensis.exe`). Build.ps1 looks for an installed NSIS first, then for the copy that electron-builder keeps in `%LOCALAPPDATA%\electron-builder\Cache`. Without NSIS the app and the zip are still built, and the build says that the installer is missing (`winget install NSIS.NSIS`). It uses the newest NSIS it finds and refuses anything older than 3.09, which has a known hole when the installer runs as administrator (CVE-2023-37378); `-AllowOldNsis` builds one anyway for local tests only.
 
 Useful switches of Build.ps1:
 
@@ -67,6 +67,7 @@ If you downloaded the source as a ZIP, Windows may ask before it runs the `.bat`
 | `--make-icon <file.ico>` | Writes the icon file. Used by Build.ps1. |
 | `--make-installer-art <folder>` | Writes the installer's pictures. Used by Build.ps1. |
 | `--installed` | Run once by the installer after it has copied the app (see [Installed and portable](#installed-and-portable)). No window. |
+| `--remove-tasks` | Run by the uninstaller: removes every person's sign-in task that starts this copy. No window. |
 | `--exit` | Asks the running meter to close. The installer and the uninstaller use it. |
 
 Output paths must be writable.
@@ -104,9 +105,12 @@ Auto-hide taskbars, full-screen transitions and display changes depend on Explor
 Where **settings.xml** is saved (`Meter.SettingsFile`):
 
 - A portable copy saves it next to TaskbarNet.exe, or in `%APPDATA%\TaskbarNet` if its folder cannot be written.
-- The installed copy saves it in `%APPDATA%\TaskbarNet`. While it runs as administrator it saves it next to TaskbarNet.exe in the install folder instead: a program with full rights must not write into a folder that other programs control.
+- The installed copy saves it in `%APPDATA%\TaskbarNet`. While it runs as administrator it saves it in the install folder instead, one file per person (`settings-<account id>.xml`): a program with full rights must not write into a folder that other programs control, and two people on one PC must not share one file.
+- A portable copy running as administrator saves nothing: its folder is one that other programs control.
 
-Settings are read from whichever of the two places was saved last, so both ways of running show the same settings. New versions only add fields, so an older build can still open a newer file.
+Settings are read from the newest of these places that can be read, so both ways of running show the same settings. A damaged file never wins over a good older one; a damaged file in the place the copy saves to is kept as `settings.bad.xml`. Each save is forced onto the disk before it replaces the old file. The file has a `Version` field (2 since 1.3.1). New versions only add fields, so an older build can still open a newer file. The uninstaller keeps every settings file.
+
+Unexpected errors are written to `errors.log` beside the settings file (at most 20 per run); the meter keeps running and never shows WinForms' own error window.
 
 ## Installed and portable
 
@@ -124,6 +128,10 @@ The same `TaskbarNet.exe` is in the installer and in the portable zip. Where it 
 
 **Why the administrator start is for the installed copy only.** Since 1.3.0 it is set up in one step: "Show which apps use the network..." restarts the app as administrator with `--relaunch --keep-admin`, and the new copy (which has the rights) makes the startup task, but only when it is the installed copy and really runs as administrator (`Meter.MakeTaskOnStart`). "Start with Windows" offers only Off and On; On keeps the administrator start for an installed copy that runs as administrator. The scheduled task starts the app with full rights at every sign-in, which is what makes per-app network speed work from the moment you sign in. A program that starts with full rights must not be replaceable by other programs. Windows already guarantees that for Program Files: ordinary programs cannot change files there, and cannot swap the folder for another one either.
 
+**One task per person.** Since 1.3.1 each person's task is named `TaskbarNet (account name)` (`Meter.TaskName`), so on a PC with two people neither replaces nor removes the other's. The task from before, named just `TaskbarNet`, is moved to the person's own name the next time the installed copy runs as administrator for them, or at the next install. The per-app network trace is per Windows session too. A meter started with another account's administrator rights (a password typed for someone else) says so and closes: it belongs to the person signed in.
+
+**Programs are always started by their full path** (`%WINDIR%\System32\schtasks.exe`, `%WINDIR%\explorer.exe`, in the app and in the installer). Started by name only, Windows would look first in the starting program's own folder, which for an installer is Downloads or the update folder.
+
 **The app never changes the permissions of any folder.** Until 1.1.1 it protected whatever folder it was started from, which could have locked somebody's Downloads or Desktop. That code is gone, and Build.ps1 stops the build if such a call comes back.
 
 **The installer** (`installer\TaskbarNet.nsi`):
@@ -136,11 +144,9 @@ The same `TaskbarNet.exe` is in the installer and in the portable zip. Where it 
 
 **How the installer looks.** The first and the last page are a light Windows page. Across the top is a close-up of a dark taskbar with the meter on it (sample readings), with a thin ice-blue line under it; below are the icon and name, a heading and two sentences. The "Installing" and "Remove" pages have a graphite strip across the top. The main button uses Windows' own dark button style. The pictures are drawn by the app once per Windows scaling (100% to 250%) and the installer unpacks the one for the screen; places and sizes are in dialog units, so the layout grows with the text scaling. The page's labels are made solid on purpose: NSIS makes its own labels see-through, and a picture of the window (`tests\Installer-Pictures.ps1`) can miss those.
 
-**The uninstaller** closes the app, removes it, the shortcut, both kinds of Start with Windows entry and any downloaded update. It keeps the settings in `%APPDATA%\TaskbarNet`. It only ever acts on the folder in Program Files that the installer recorded; a copy of it started from somewhere else does nothing.
+**The uninstaller** closes the app, removes it, the shortcut, both kinds of Start with Windows entry and any downloaded update. It keeps every settings file, in `%APPDATA%\TaskbarNet` and in the install folder (the folder then stays, holding only those). It only ever acts on the folder in Program Files that the installer recorded; a copy of it started from somewhere else does nothing.
 
 **Things that run with administrator rights stay out of folders that other programs control.** The startup task's description is written into the install folder (not the temp folder) before Windows reads it; an administrator-run meter saves its settings and its downloaded update in the install folder; and the uninstaller removes a downloaded update from the user's folder by file name only, never a whole folder tree.
-
-`Install.bat` and `Install.ps1` are the older way of putting a build into a fixed folder. They are still in the repository, but the installer replaces them.
 
 ## Updates
 
