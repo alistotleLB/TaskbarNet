@@ -119,7 +119,7 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
 
 TaskbarNet reads the numbers from Windows on your own PC and shows them. It collects nothing and sends nothing. To show your week, it keeps a small file on your own PC with how much data each app used on each of the last seven days; older days are deleted as new ones come in. Uninstalling removes it. Two files can stay behind for longer: if you stop running TaskbarNet as administrator, the file from that time stays until you uninstall; and on a shared PC, the files of other Windows accounts stay after you uninstall.
 
-The only time it goes online is to ask GitHub whether a newer version exists: shortly after it starts, once a day, and when you press **Check for updates**. If there is one, the installed version also downloads it from GitHub, so that you can update with one click.
+The only time it goes online is to ask GitHub whether a newer version exists: shortly after it starts, once a day, and when you press **Check for updates**. If there is one, it also reads from GitHub what's new in it, and the installed version downloads it, so that you can update with one click.
 
 ## Questions
 

@@ -1,4 +1,4 @@
-﻿# Proves that the newer self-test checks (18, 20 to 29, 31) and the build guard can fail: each case is a copy of the source
+﻿# Proves that the newer self-test checks (18, 20 to 29, 31, 33) and the build guard can fail: each case is a copy of the source
 # with one deliberate mistake, built in a work folder, which must end with the expected code.
 param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'), [int]$Part = 1, [int]$Of = 1, [int]$Code = 0)
 # -Part 2 -Of 4 runs the second quarter of the cases, so four windows can share the work; -Code 29 runs only that check's cases.
@@ -116,7 +116,33 @@ $cases = @(
     @{ want = 31; name = 'the popup total still has the left-out app in it'; old = 'known == null ? null : known.Without(leftOut);'; new = 'known;' },
     @{ want = 31; name = 'the meter''s own count stands in for a total without an app'; old = 'if (shown != known) return lead'; new = 'if (false) return lead' },
     @{ want = 31; name = 'the popup shows an incomplete total as the whole'; old = 'known.Partial ? double.MaxValue : DataRecord.TodayAge'; new = 'DataRecord.TodayAge' },
-    @{ want = 31; name = 'the note about the home network is not spoken'; old = 'AccessibleName = Heading; AccessibleDescription = Note;'; new = 'AccessibleName = Heading;' }
+    @{ want = 31; name = 'the note about the home network is not spoken'; old = 'AccessibleName = Heading; AccessibleDescription = Note;'; new = 'AccessibleName = Heading;' },
+    @{ want = 33; name = 'only the newest version is listed'; old = 'bool wanted = string.IsNullOrEmpty(from) ? Updates.Same(version, upTo) : Updates.Newer(version, from) && !Updates.Newer(version, upTo);'; new = 'bool wanted = Updates.Same(version, upTo);' },
+    @{ want = 33; name = 'versions after the new one are listed too'; old = 'Updates.Newer(version, from) && !Updates.Newer(version, upTo);'; new = 'Updates.Newer(version, from);' },
+    @{ want = 33; name = 'the version the user already had is listed again'; old = 'Updates.Newer(version, from) && !Updates.Newer(version, upTo);'; new = '!Updates.Newer(from, version) && !Updates.Newer(version, upTo);' },
+    @{ want = 33; name = 'the versions stand in the file''s order, not newest first'; old = '        found.Sort((a, b) => Updates.Newer(a.Version, b.Version) ? -1 : Updates.Newer(b.Version, a.Version) ? 1 : 0);'; new = '' },
+    @{ want = 33; name = 'the general line is repeated for every version'; old = 'one.Items.Where(item => !Changelog.IsGeneral(item)).Take(8)'; new = 'one.Items.Take(8)' },
+    @{ want = 33; name = 'versions have no heading of their own'; old = 'if (several) text.News.Add(new NewsLine(NewsLine.Sort.Heading,'; new = 'if (false) text.News.Add(new NewsLine(NewsLine.Sort.Heading,' },
+    @{ want = 33; name = 'the version before the update is not written down'; old = 'if (updated) kept.NewsFrom = '; new = 'if (updated) kept.LastVersion = ' },
+    @{ want = 33; name = 'going back to an older version counts as an update'; old = ' && !Updates.Newer(lastVersion, Program.Version); }'; new = '; }' },
+    @{ want = 19; name = 'What''s new shows on a fresh install'; old = 'return settingsExisted && lastVersion != Program.Version'; new = 'return lastVersion != Program.Version' },
+    @{ want = 33; name = 'About opens only this version''s list'; old = 'return Say.WhatsNew(Program.Version, from, Changelog.Mine(from)); }'; new = 'return Say.WhatsNew(Program.Version, from, Changelog.Mine("")); }' },
+    @{ want = 33; name = 'the new version''s own CHANGELOG.md is never asked for'; old = 'if (result == Phase.Available) ReadNews();'; new = 'if (result == Phase.Available) { Notes = Notes + ""; News = new List<VersionNews> { new VersionNews(Latest, Changelog.Bullets(Notes)) }; }' },
+    @{ want = 33; name = 'the list comes from the newest source, not from the release''s tag'; old = '+ Uri.EscapeDataString(tag) + "/CHANGELOG.md";'; new = '+ "main/CHANGELOG.md";' },
+    @{ want = 21; name = 'no release text when CHANGELOG.md can''t be read'; old = 'News = only.Items.Count > 0 ? new List<VersionNews> { only } : new List<VersionNews>();'; new = 'News = new List<VersionNews>();' },
+    @{ want = 33; name = 'a CHANGELOG.md that doesn''t name the new version is used'; old = 'if (found.Count > 0 && Same(found[0].Version, Latest)) {'; new = 'if (found.Count > 0) {' },
+    @{ want = 33; name = 'CHANGELOG.md is fetched again at every check'; old = '        if (newsRead == Latest) return;'; new = '' },
+    @{ want = 33; name = 'an endless answer is read to the end'; old = 'if (all.Length > most) throw'; new = 'if (false) throw' },
+    @{ want = 33; name = 'an answer that only trickles in is waited for'; old = 'if (took.ElapsedMilliseconds > limit) throw new TimeoutException("The answer'; new = 'if (false) throw new TimeoutException("The answer' },
+    @{ want = 33; name = 'a long list is cut off instead of scrolling'; old = '        Scrolls = Whole > most;'; new = '        Scrolls = false; most = Math.Min(most, Whole);' },
+    @{ want = 33; name = 'the list makes the dialog taller than the screen'; old = 'Math.Min(S(420), room - y - S(24) - S(32) - pad)'; new = 'S(420)' },
+    @{ want = 33; name = 'the keyboard does not scroll the list'; old = 'if (news != null && news.Key(key)) return true;'; new = '' },
+    @{ want = 33; name = 'the mouse wheel scrolls the wrong way'; old = 'carry -= delta / 120.0'; new = 'carry += delta / 120.0' },
+    @{ want = 33; name = 'the end of the list can''t be reached'; old = 'Scrolls ? Whole - Height : 0, y)'; new = 'Scrolls ? Whole - Height - step * 3 : 0, y)' },
+    @{ want = 33; name = 'the scroll bar moves but the text stays'; old = 'bar.ValueChanged += delegate { sheet.Top = -bar.Value; };'; new = 'bar.ValueChanged += delegate { };' },
+    @{ want = 33; name = 'an endless line holds up the window'; old = 'item.Length > 600 ? item.Substring(0, 600) + "…" : item'; new = 'item' },
+    @{ want = 33; name = 'the closing line looks like part of the oldest version'; old = 'line.Kind == NewsLine.Sort.Closing ? Fluent.Dim(dark) : Fluent.Ink(dark)'; new = 'Fluent.Ink(dark)' },
+    @{ want = 33; name = 'a screen reader is not told the changes'; old = 'new[] { text.Body }.Concat(text.News.Select(line => line.Text))'; new = 'new[] { text.Body }' }
 )
 $cases = @($cases | Where-Object { -not $Code -or $_.want -eq $Code })
 if ($Of -gt 1) { $all = $cases; $cases = @(for ($i = $Part - 1; $i -lt $all.Count; $i += $Of) { $all[$i] }) }

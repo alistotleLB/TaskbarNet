@@ -8,7 +8,7 @@ This page is for people who want to build TaskbarNet or change it. If you only w
 - **Build.ps1** compiles it with the .NET Framework compiler that ships with Windows (`csc.exe`, C# 5). There are no packages to download and nothing to install.
 - **app.manifest** holds the version for Windows and the per-screen scaling setting.
 - **TaskbarNet.ico** is made by the build. The icon is drawn in code (class `AppIcon`); never edit the file by hand.
-- **CHANGELOG.md** is built into the app and is what the "What's new" window shows.
+- **CHANGELOG.md** is built into the app and is what the "What's new" window shows, after an update and (read from GitHub) before one. Keep its shape: `## 1.2.0 (date)`, then one `- ` line for each change; a change must fit on one line of the file.
 - **installer\TaskbarNet.nsi** is the installer (NSIS, Modern UI 2). **installer\Look.nsh** and **installer\LookPages.nsh** hold its look; its pictures are drawn by the app (`--make-installer-art`, class `InstallerArt`), like the icon. **installer\Portable - read me.txt** goes into the portable zip.
 - **tests\\** holds the test scripts; see [tests/README.md](../tests/README.md).
 
@@ -42,7 +42,7 @@ Useful switches of Build.ps1:
 - `-NoPackage` builds only the app.
 - `-TestId` makes a test build (see [Trying an install without touching the real one](#trying-an-install-without-touching-the-real-one)).
 
-The self-test opens no window you can see and takes a few seconds. Exit code `0` means every check passed; any other number names the check that failed (search the source for `return <number>` in the self-test). It also saves a picture of the meter to the path you give it. Code `20` is the installed-or-portable rule, code `21` is downloading an update and "Restart to update". Added in 1.3.0: `22` starting a second copy, `23` the menu (Windows 11 size at each scaling, the keyboard), `24` the hover highlight, `25` the first-run tour, `26` the one-step network window and its tick box, `30` an error inside the test itself (written to `<picture>.error.txt`; the test never opens WinForms' error window). Added in 1.3.2: `28` pointing at a number opens the top-3 popup above every window; `23` also covers a left click opening the menu. Added in 1.4.0: `29` the daily per-app figures (sums, both top threes, names, the seven days kept, the file, the free hours); `29` also reads and keeps days from made-up answers in Windows' place (`DataRecord.Ask`, `DataRecord.Now`): incomplete, empty and failed answers, midnight, another PC's file; `31` the "Data used by apps" window (scale, a click and the arrow keys, a day that can't be read, midnight while it is open, free hours, a small screen, what a screen reader is told, the meter staying usable beside it); `32` no turn at the taskbar within 90 seconds. Run the self-test on a normal build: a test build (`-TestId`) ends with `23` by design, because it never takes the keyboard. The self-test meter and tray icon are invisible and click-through, and the test scripts run at low priority and fail if any test window comes to the front.
+The self-test opens no window you can see and takes a few seconds. Exit code `0` means every check passed; any other number names the check that failed (search the source for `return <number>` in the self-test). It also saves a picture of the meter to the path you give it. Code `20` is the installed-or-portable rule, code `21` is downloading an update and "Restart to update". Added in 1.3.0: `22` starting a second copy, `23` the menu (Windows 11 size at each scaling, the keyboard), `24` the hover highlight, `25` the first-run tour, `26` the one-step network window and its tick box, `30` an error inside the test itself (written to `<picture>.error.txt`; the test never opens WinForms' error window). Added in 1.3.2: `28` pointing at a number opens the top-3 popup above every window; `23` also covers a left click opening the menu. Added in 1.4.0: `29` the daily per-app figures (sums, both top threes, names, the seven days kept, the file, the free hours); `29` also reads and keeps days from made-up answers in Windows' place (`DataRecord.Ask`, `DataRecord.Now`): incomplete, empty and failed answers, midnight, another PC's file; `31` the "Data used by apps" window (scale, a click and the arrow keys, a day that can't be read, midnight while it is open, free hours, a small screen, what a screen reader is told, the meter staying usable beside it); `32` no turn at the taskbar within 90 seconds. Added in 1.4.1: `33` What's new covers every version since the one the user has or had (which versions and in what order, the general line once at the end, the version it was updated from, the list from GitHub and what stands in for it, the limits on reading, and the list scrolling by wheel and keys). Run the self-test on a normal build: a test build (`-TestId`) ends with `23` by design, because it never takes the keyboard. The self-test meter and tray icon are invisible and click-through, and the test scripts run at low priority and fail if any test window comes to the front.
 
 Build.ps1 also guards two rules and stops the build if either is broken:
 
@@ -159,7 +159,7 @@ The same `TaskbarNet.exe` is in the installer and in the portable zip. Where it 
 
 ## Updates
 
-The app asks `api.github.com` for the latest release of this repository 20 seconds after it starts, once a day, and when **Check for updates** is pressed in About. The release tag is the version; the release text is what "See what's new" shows before updating.
+The app asks `api.github.com` for the latest release of this repository 20 seconds after it starts, once a day, and when **Check for updates** is pressed in About. The release tag is the version.
 
 When a newer version exists:
 
@@ -170,7 +170,16 @@ Windows asks for permission when the installer starts, as it does for any instal
 
 Downloads are accepted from GitHub's own servers over an encrypted connection only (`github.com` and `*.githubusercontent.com`). Nothing else is sent or fetched.
 
-**For a release** this means: the tag is `vX.Y.Z`, and the two files are attached under exactly these names, without a version number in them: `TaskbarNet-Setup.exe` and `TaskbarNet-Portable.zip`. The app works out the installer's address from the tag, and the README can link to `releases/latest/download/TaskbarNet-Setup.exe`.
+### What's new
+
+Both What's new windows list **every version after the one the user has**, newest first, each under its own heading (`Changelog.Since`, `Say.WhatsNew`). Versions that never had a release of their own are in it too. A version with nothing but "General performance and stability improvements." gets no heading; that line shows once, at the very end. A single version shows without a heading, as the window's title names it.
+
+- **After an update** it comes from the `CHANGELOG.md` inside the app. `settings.xml` keeps `LastVersion` (the version that ran last); when a newer one starts, that becomes `NewsFrom`, the window shows once, and "See what's new" in About opens the same list again. Nothing shows on a fresh install, over the first-run tour, or after going back to an older version. Settings without a readable version come from before 1.2.0, so their list starts after 1.1.1.
+- **Before an update** it comes from the new version's own `CHANGELOG.md`, read at its release tag from `raw.githubusercontent.com` as soon as a newer version is found (`Updates.ReadNews`). It is read once per version, in at most 20 seconds and at most a million characters. When it cannot be read, or does not name the new version, the release text stands in and shows the newest version only; the next check tries again. With neither, the link opens the release page.
+
+The list scrolls when it would make the window taller than 420 px of text or than the screen: by mouse wheel, arrow keys, Page Up, Page Down, Home, End, or the scroll bar (`DialogNews`).
+
+**For a release** this means: the tag is `vX.Y.Z`, `CHANGELOG.md` at that tag has a heading for exactly that version, and the two files are attached under exactly these names, without a version number in them: `TaskbarNet-Setup.exe` and `TaskbarNet-Portable.zip`. The app works out the installer's address from the tag, and the README can link to `releases/latest/download/TaskbarNet-Setup.exe`.
 
 Links open through `explorer.exe`, so the browser never inherits administrator rights from the meter.
 
@@ -184,15 +193,17 @@ A test build also reads a few switches from `HKCU\Software\TaskbarNetTest`. They
 |-------|--------------|
 | `Quiet` = `0` | Shows the test meter. Without it a test build never puts anything on screen: the meter draws nothing, lets the mouse through, shows no icon by the clock and no dialogs. |
 | `Root` | A folder that counts as protected, standing in for Program Files. |
-| `Feed` | A local address used in place of GitHub. It must serve `latest.json` and `TaskbarNet-Setup.exe`. |
+| `Feed` | A local address used in place of GitHub. It must serve `latest.json` and `TaskbarNet-Setup.exe`, and `CHANGELOG.md` for the full list of changes. |
 | `AutoUpdate` = `1` | Presses "Restart to update" by itself when the download is ready. |
 | `Log` | A file that records what the app did. |
 
-A test build also has two switches for looking at the "Data used by apps" window:
+A test build also has switches for looking at the "Data used by apps" window and at What's new:
 
 | Switch | What it does |
 |--------|--------------|
 | `--data-window real` or `--data-window sample` (add `light` for the light look, `free` for free hours from 11 pm to 7 am) | Opens only that window, full size but **behind every other window and without taking the keyboard**, so it can be looked at and tried while someone works on the PC. Closing it ends the program. |
 | `--data-pictures <folder> <scale>` | Saves a picture of each of its states (full, long names, empty, unreadable or incomplete day, low screen...) in dark and light, with made-up data and no window. |
+| `--news-window <version>` (add `light` for the light look) | Opens What's new as after an update from that version, **behind every other window and without taking the keyboard**. For a long list: `--news-window 1.0.0`. |
+| `--news-pictures <folder> <scale>` | Saves a picture of each of its states (one version, fixes only, two versions, a long list at its top, middle and end, a low screen) in dark and light, with no window. |
 
 Never publish a test build.

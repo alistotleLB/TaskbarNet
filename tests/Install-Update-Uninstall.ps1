@@ -77,7 +77,10 @@ try {
     $null = New-Item $testKey -Force
     Set-ItemProperty $testKey Root $pf; Set-ItemProperty $testKey Log $log
     Set-ItemProperty $testKey Feed "http://127.0.0.1:$port/"; Set-ItemProperty $testKey AutoUpdate '1'
-    $state = [hashtable]::Synchronized(@{ tag = "v$newVersion"; setup = $newSetup; stop = $false; hits = 0 })
+    # What's new must list every version after the old copy's, newest first: read here from CHANGELOG.md in another way than the app does.
+    $sections = [regex]::Split([IO.File]::ReadAllText((Join-Path $Project 'CHANGELOG.md')), '(?m)^## ') | Select-Object -Skip 1
+    $expected = @($sections | ForEach-Object { [pscustomobject]@{ version = ($_ -split '\s')[0]; own = @([regex]::Matches($_, '(?m)^- (?!General performance)')).Count } } | Where-Object { [version]$_.version -gt [version]'1.1.9' -and [version]$_.version -le [version]$newVersion } | Sort-Object { [version]$_.version } -Descending)
+    $state = [hashtable]::Synchronized(@{ tag = "v$newVersion"; changes = (Join-Path $Project 'CHANGELOG.md'); setup = $newSetup; stop = $false; hits = 0 })
     $feed = [PowerShell]::Create()
     $null = $feed.AddScript({
         param($port, $state)
@@ -90,6 +93,8 @@ try {
                 if ($context.Request.Url.AbsolutePath -eq '/latest.json') {
                     $bytes = [Text.Encoding]::UTF8.GetBytes('{ "tag_name": "' + $state.tag + '", "body": "- Test: the update arrived by itself.\n- Second: another line." }')
                     $context.Response.ContentLength64 = $bytes.Length; $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+                } elseif ($context.Request.Url.AbsolutePath -eq '/CHANGELOG.md') {
+                    $bytes = [IO.File]::ReadAllBytes($state.changes); $context.Response.ContentLength64 = $bytes.Length; $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
                 } elseif ($context.Request.Url.AbsolutePath -eq '/TaskbarNet-Setup.exe') {
                     $bytes = [IO.File]::ReadAllBytes($state.setup); $context.Response.ContentLength64 = $bytes.Length
                     for ($at = 0; $at -lt $bytes.Length; $at += 8192) {   # slowly, so the percentage can be seen counting up
@@ -130,12 +135,15 @@ try {
     $percents = @([regex]::Matches((LogText), 'update: Downloading (\d+)%') | ForEach-Object { [int]$_.Groups[1].Value })
     Check 'update: the percentage counted up in steps' ($percents.Count -ge 5 -and ($percents | Sort-Object) -join ',' -eq ($percents -join ',')) "$($percents.Count) steps: $($percents -join ' ')"
     Check 'update: the status line said so in words' ((LogText) -match ('Downloading version ' + [regex]::Escape($newVersion) + '. \d+%') -and (LogText) -match ('Version ' + [regex]::Escape($newVersion) + ' is ready to install\.'))
+    Check 'update: What''s new before updating has every version since 1.1.9, from the new version''s CHANGELOG.md' ($expected.Count -ge 5 -and (LogText) -match ('1\.1\.9 update: Ready .* news: ' + [regex]::Escape($expected.version -join ' ') + '\r?\n')) "$($expected.version -join ' ')"
     $restarted = Wait-Until { (LogText) -match ([regex]::Escape($newVersion) + ' start: installed=True') } 40
     Check 'update: the new version started again by itself' $restarted
     if (-not $restarted) { $results.Add('  processes at that moment: ' + ((Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'TaskbarNet*' -or $_.Name -like 'Un_*' -or $_.Name -eq 'schtasks.exe' } | ForEach-Object { "[$($_.ProcessId) parent $($_.ParentProcessId) $($_.CreationDate.ToString('HH:mm:ss')) $($_.CommandLine)]" }) -join ' ')) }
     Check 'update: the installed file is the new version' ((Get-Item $exe).VersionInfo.ProductVersion -eq $newVersion) "$((Get-Item $exe).VersionInfo.ProductVersion)"
     Check 'update: exactly one test meter runs, from the install folder' (((TestMeters).Count -eq 1) -and (TestMeters)[0].Path -eq $exe) "$((TestMeters | ForEach-Object Path) -join ', ')"
     Check 'update: What''s new shown once after updating' (Wait-Until { (LogText) -match ([regex]::Escape($newVersion) + ' dialog: What''s new in TaskbarNet ' + [regex]::Escape($newVersion)) } 10)
+    Check 'update: that What''s new lists every version since 1.1.9' ((LogText) -match ('dialog: What''s new in TaskbarNet ' + [regex]::Escape($newVersion + ' | ' + (($expected | Where-Object own | ForEach-Object { "TaskbarNet $($_.version)" }) -join ', ')) + '\r?\n'))
+    Check 'update: the version it came from is remembered, for About' ((Get-Content (Join-Path $roaming 'settings.xml') -Raw) -match '<NewsFrom>1\.1\.9</NewsFrom>')
     Check 'update: the record says the new version' ((Get-ItemProperty $uninstKey).DisplayVersion -eq $newVersion)
     Check 'update: the new version checks again and is up to date' (Wait-Until { (LogText) -match ([regex]::Escape($newVersion) + ' update: Current') } 40)
     Check 'tour: not shown for settings that came from an older copy, nor after the update' (-not ((LogText) -match 'tour: start'))
@@ -159,6 +167,7 @@ try {
     Check 'second copy in the first seconds: leaves without a message' ((Wait-Until { ((LogText).Substring($mark) -split 'another copy is already running').Count -eq 2 } 10) -and -not ((LogText).Substring($mark) -match 'dialog: TaskbarNet is already running'))
     Check 'tour: a fresh copy shows the first-run tour once, without What''s new' ((Wait-Until { (LogText).Substring($mark) -match 'tour: start' } 15) -and -not ((LogText).Substring($mark) -match 'dialog: What''s new'))
     Check 'portable: told about the newer version' (Wait-Until { (LogText).Substring($mark) -match 'update: Available 0% \| Version 9\.9\.9 is available\.' } 40)
+    Check 'portable: a CHANGELOG.md that does not name the new version is not used; the release text is' ((LogText).Substring($mark) -match 'update: Available .* news: 9\.9\.9\r?\n')
     Start-Sleep -Seconds 2
     Check 'portable: downloaded nothing and did not restart' (-not ((LogText).Substring($mark) -match 'Downloading|restart to update') -and -not (Test-Path (Join-Path $local 'update\*')))
     # Started again by hand later: the second copy says where the first one is, and leaves.

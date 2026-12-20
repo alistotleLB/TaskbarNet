@@ -154,6 +154,7 @@ public class Settings {
     public string UsageDate = "";       // the day the data totals below belong to (yyyy-MM-dd, local time)
     public long UsageUp, UsageDown;     // bytes uploaded / downloaded that day on the measured adapter
     public string LastVersion = "";     // the version that last ran with these settings; a change means the app was just updated (added in 1.2.0)
+    public string NewsFrom = "";        // the version this one was updated from, so About can open the same What's new again; "" = never updated (added in 1.4.1)
     public bool TourSeen = false;       // the first-run tour has been shown (added in 1.3.0)
     public bool FreeOn = false;         // "Data used by apps" shows the hours with free data in a paler colour (these three added in 1.4.0)
     public int FreeFrom = 23, FreeUntil = 7;   // those hours, 0 to 23; they may run across midnight
@@ -1961,6 +1962,12 @@ public static class Updates {
     public static Func<string> Fetch = FromGitHub;   // tests and pictures put their own answer here, so they never go online
     // Fetches a version's installer (address, where to write the bytes) and reports 0-100 as it goes. Tests put their own here.
     public static Action<string, Stream, Action<int>> Download = FromGitHubFile;
+    // Fetches the newer version's own CHANGELOG.md from this address. Tests put their own here.
+    public static Func<string, string> FetchChanges = ChangesFromGitHub;
+    // What the newer version brings, newest first: every version after this one. Only the newest, from its release text,
+    // when its CHANGELOG.md could not be read. Replaced as a whole, never changed in place.
+    public static volatile List<VersionNews> News = new List<VersionNews>();
+    static string newsRead = "";   // the version whose CHANGELOG.md the list came from; "" = not read yet, so the next check tries again
     // Only the installed copy updates itself. A portable copy says a newer version exists and where to get it.
     public static bool SelfUpdating = Install.Installed;
     public static Func<string> SetupFolder = DefaultSetupFolder;
@@ -1977,6 +1984,7 @@ public static class Updates {
             try { result = Read(Fetch()); Error = ""; }
             catch (Exception e) { Error = Reason(e); result = Phase.Failed; }
             When = DateTime.Now;
+            if (result == Phase.Available) ReadNews();
             // The installed copy fetches the new version straight away, in the background; "Restart to update" appears when it is ready.
             if (result == Phase.Available && SelfUpdating) result = Fetched() ? Phase.Ready : GetSetup();
             else if (result == Phase.Failed && Fetched()) result = Phase.Ready;   // a later check that fails does not throw away an update that is already waiting
@@ -2002,10 +2010,28 @@ public static class Updates {
         Notes = release.TryGetValue("body", out notes) ? notes : "";
         return Newer(Latest, Running) ? Phase.Available : Phase.Current;
     }
+    // The release text covers one version only, and not every version gets a release of its own. So the list comes from
+    // the new version's CHANGELOG.md; the release text stands in when that cannot be read or does not name the version.
+    static void ReadNews() {
+        if (newsRead == Latest) return;
+        List<VersionNews> found = new List<VersionNews>();
+        try { found = Changelog.Since(FetchChanges(ChangesAddress(Tag)), Running, Latest); } catch (Exception) { }
+        if (found.Count > 0 && Same(found[0].Version, Latest)) { News = found; newsRead = Latest; return; }
+        VersionNews only = new VersionNews(Latest, Changelog.Bullets(Notes));
+        News = only.Items.Count > 0 ? new List<VersionNews> { only } : new List<VersionNews>();
+        newsRead = "";
+    }
+    // CHANGELOG.md exactly as it was in that release.
+    internal static string ChangesAddress(string tag) {
+#if TESTID
+        if (Program.TestSetting("Feed").Length > 0) return Program.TestSetting("Feed") + "CHANGELOG.md";
+#endif
+        return "https://raw.githubusercontent.com/" + Program.Repo + "/" + Uri.EscapeDataString(tag) + "/CHANGELOG.md";
+    }
     internal static string Running = Program.Version;
     internal static bool SkippedTestTag;   // the latest release was a test version: nothing changes, a waiting update stays   // the self-test pretends to be an older version here
     // Back to "not checked yet", letting go of a waiting installer (the self-test, between its cases).
-    internal static void Reset() { Release(); DownloadFailed = false; Percent = 0; Latest = Notes = Tag = Error = ""; Now = Phase.Never; }
+    internal static void Reset() { Release(); DownloadFailed = false; Percent = 0; Latest = Notes = Tag = Error = newsRead = ""; News = new List<VersionNews>(); Now = Phase.Never; }
     // Every release carries the installer under the same file name, so its address follows from the version tag.
     internal static string SetupAddress(string tag) {
 #if TESTID
@@ -2123,6 +2149,7 @@ public static class Updates {
         for (int i = 0; i < 4; i++) if (x[i] != y[i]) return x[i] > y[i];
         return false;
     }
+    public static bool Same(string a, string b) { return Parts(a) != null && Parts(b) != null && !Newer(a, b) && !Newer(b, a); }
     // A plain sentence for what went wrong; the raw Windows text is of no use to the person reading it.
     static string Reason(Exception e) {
         System.Net.WebException web = e as System.Net.WebException;
@@ -2184,23 +2211,38 @@ public static class Updates {
         }
     }
     static string FromGitHub() {
-        System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072;   // TLS 1.2, which GitHub requires
         string address = "https://api.github.com/repos/" + Program.Repo + "/releases/latest";
 #if TESTID
         if (Program.TestSetting("Feed").Length > 0) address = Program.TestSetting("Feed") + "latest.json";
 #endif
+        return TextFromGitHub(address, "application/vnd.github+json");
+    }
+    static string ChangesFromGitHub(string address) { return TextFromGitHub(address, "text/plain"); }
+    // A short text from GitHub: only from its own servers, in at most 20 s altogether, at most a million characters.
+    static string TextFromGitHub(string address, string kind) {
+        if (!Trusted(new Uri(address))) throw new System.Net.WebException("Not a GitHub address.");
+        System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072;   // TLS 1.2, which GitHub requires
         System.Net.HttpWebRequest request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(address);
-        request.UserAgent = "TaskbarNet/" + Program.Version; request.Accept = "application/vnd.github+json";
+        request.UserAgent = "TaskbarNet/" + Program.Version; request.Accept = kind;
         request.Timeout = 15000; request.ReadWriteTimeout = 15000;
-        using (System.Net.WebResponse response = request.GetResponse())
-        using (StreamReader reader = new StreamReader(response.GetResponseStream(), System.Text.Encoding.UTF8)) {
+        using (new System.Threading.Timer(delegate { request.Abort(); }, null, 20000, Timeout.Infinite))   // also ends a read that is still waiting
+        using (System.Net.WebResponse response = request.GetResponse()) {
             if (!Trusted(response.ResponseUri)) throw new System.Net.WebException("The answer did not come from GitHub.");
-            char[] part = new char[8192];
-            System.Text.StringBuilder all = new System.Text.StringBuilder();
-            int read;
-            while ((read = reader.Read(part, 0, part.Length)) > 0 && all.Length < 1000000) all.Append(part, 0, read);   // a release is a few KB; never read without end
-            return all.ToString();
+            using (StreamReader reader = new StreamReader(response.GetResponseStream(), System.Text.Encoding.UTF8)) return ReadAll(reader, 1000000, 20000);
         }
+    }
+    // Never reads without end: more than this many characters or milliseconds is an error, not half a text.
+    internal static string ReadAll(TextReader reader, int most, int limit) {
+        char[] part = new char[8192];
+        System.Text.StringBuilder all = new System.Text.StringBuilder();
+        Stopwatch took = Stopwatch.StartNew();
+        int read;
+        while ((read = reader.Read(part, 0, part.Length)) > 0) {
+            all.Append(part, 0, read);
+            if (all.Length > most) throw new InvalidDataException("The answer is far larger than expected.");
+            if (took.ElapsedMilliseconds > limit) throw new TimeoutException("The answer took too long.");
+        }
+        return all.ToString();
     }
 }
 // Passes bytes on to a file and fingerprints them (SHA-256) on the way, so the download can be compared with the file kept.
@@ -2276,6 +2318,12 @@ static class Json {
         }
     }
 }
+// One version and what it brought.
+public sealed class VersionNews {
+    public readonly string Version;
+    public readonly List<string> Items;
+    public VersionNews(string version, List<string> items) { Version = version; Items = items; }
+}
 // What's new comes from CHANGELOG.md, the one source, which Build.ps1 puts inside the app.
 public static class Changelog {
     static string text;
@@ -2297,17 +2345,31 @@ public static class Changelog {
         }
         return items;
     }
-    // The items under one version's "## 1.2.0 (date)" heading.
-    public static List<string> Items(string markdown, string version) {
-        System.Text.StringBuilder section = new System.Text.StringBuilder();
-        bool inside = false;
+    // Every version after "from", up to and including "upTo", newest first, each with the items under its
+    // "## 1.2.0 (date)" heading. Without "from": only the version "upTo".
+    public static List<VersionNews> Since(string markdown, string from, string upTo) {
+        List<VersionNews> found = new List<VersionNews>();
+        VersionNews open = null;
         foreach (string raw in (markdown ?? "").Replace("\r", "").Split('\n')) {
             string line = raw.Trim();
-            if (line.StartsWith("## ", StringComparison.Ordinal)) { string head = line.Substring(3).Trim(); inside = head == version || head.StartsWith(version + " ", StringComparison.Ordinal); continue; }
-            if (inside) section.Append(line).Append('\n');
+            if (line.StartsWith("## ", StringComparison.Ordinal)) {
+                string version = line.Substring(3).Trim().Split(' ')[0];
+                bool wanted = string.IsNullOrEmpty(from) ? Updates.Same(version, upTo) : Updates.Newer(version, from) && !Updates.Newer(version, upTo);
+                open = wanted ? new VersionNews(version, new List<string>()) : null;
+                if (wanted) found.Add(open);
+            } else if (open != null) open.Items.AddRange(Bullets(line));
         }
-        return Bullets(section.ToString());
+        found.Sort((a, b) => Updates.Newer(a.Version, b.Version) ? -1 : Updates.Newer(b.Version, a.Version) ? 1 : 0);
+        return found;
     }
+    // This copy's own list since the version it was updated from; only this version's on a copy that was never updated.
+    public static List<VersionNews> Mine(string from) {
+        List<VersionNews> found = Since(Text, from, Program.Version);
+        return found.Count > 0 ? found : Since(Text, "", Program.Version);
+    }
+    // The line that ends most versions. The dialog says it once, after everything else.
+    public const string General = "General performance and stability improvements.";
+    public static bool IsGeneral(string item) { return string.Equals(item.Trim().TrimEnd('.'), General.TrimEnd('.'), StringComparison.OrdinalIgnoreCase); }
 }
 // What one of the app's dialogs says: a short heading, a plain sentence or two, a quieter note, and the
 // raw Windows text kept behind "Show details". The first button is the main one (Enter); the last is
@@ -2317,9 +2379,17 @@ public sealed class DialogText {
     public string[] Buttons = { "OK" };
     public bool MainButton = true;   // false: the first button is drawn quiet (Enter still presses it), because a row above holds the main action
     public bool Hero;                // About: the icon large beside the name, in place of the small mark in the corner
+    public List<NewsLine> News = new List<NewsLine>();   // What's new: a list below the body that scrolls when it is long
     public List<DialogRow> Rows = new List<DialogRow>();   // extra lines, buttons and links between the body and the note
     public DialogText() { }
     public DialogText(string heading, string body, string details) { Heading = heading; Body = body ?? ""; Details = (details ?? "").Trim(); }
+}
+// One paragraph of What's new: a version's heading, one change, or the line that closes the whole list.
+public sealed class NewsLine {
+    public enum Sort { Heading, Item, Closing }
+    public readonly Sort Kind;
+    public readonly string Text;
+    public NewsLine(Sort kind, string text) { Kind = kind; Text = text; }
 }
 // One extra line in a dialog: a sentence, a button that does something without closing the dialog, or a link.
 public sealed class DialogRow {
@@ -2370,16 +2440,28 @@ public static class Say {
     public static DialogText OtherAccount() { return new DialogText("TaskbarNet runs for the person signed in", "It was started with another account's administrator rights. Start TaskbarNet again from the Start menu.", null); }
     public static DialogText AlreadyRunning() { return new DialogText("TaskbarNet is already running", "Look next to the clock on the taskbar. If the meter is hidden, its small icon is by the clock or under the ^ arrow.", null); }
     public static DialogText StartupLocked(string details) { return new DialogText("Couldn't change Start with Windows", "It was set up with administrator rights. Restart TaskbarNet as administrator, then try again.", details); }
-    // What's new in one version: at most eight short items, or the standard line when a version only has fixes.
-    public static DialogText WhatsNew(string version, List<string> items) {
-        return new DialogText("What's new in TaskbarNet " + version, items != null && items.Count > 0 ? string.Join("\n\n", items.Take(8).ToArray()) : "General performance and stability improvements.", null);
+    // What's new, before and after updating: every version after "from", the one the user has or had, newest first, each
+    // under its own heading with at most eight short items. The general line comes once, at the very end; a version with
+    // nothing else gets no heading. A single version needs no heading of its own: the dialog's heading names it.
+    public static DialogText WhatsNew(string version, string from, List<VersionNews> versions) {
+        DialogText text = new DialogText("What's new in TaskbarNet " + version, "", null);
+        bool several = versions.Count > 1, general = versions.Any(v => v.Items.Count == 0 || v.Items.Any(Changelog.IsGeneral));
+        foreach (VersionNews one in versions) {
+            List<string> items = one.Items.Where(item => !Changelog.IsGeneral(item)).Take(8).ToList();
+            if (items.Count == 0) continue;
+            if (several) text.News.Add(new NewsLine(NewsLine.Sort.Heading, "TaskbarNet " + one.Version));
+            foreach (string item in items) text.News.Add(new NewsLine(NewsLine.Sort.Item, item.Length > 600 ? item.Substring(0, 600) + "…" : item));   // laying out an endless line would hold up the window
+        }
+        if (several && text.News.Count > 0) text.Body = "Everything that's changed since " + from + ":";
+        if (general || text.News.Count == 0) text.News.Add(new NewsLine(several && text.News.Count > 0 ? NewsLine.Sort.Closing : NewsLine.Sort.Item, Changelog.General));
+        return text;
     }
     // About: which version this is, who made it, and whether a newer one exists. The rows change while the window is open.
     public static DialogText About(bool amdCard, List<DialogRow> rows) {
         DialogText text = new DialogText("TaskbarNet", "Version " + Program.Version + "\nCreated by " + Program.Author, null);
         text.Hero = true; text.MainButton = false; text.Buttons = new[] { "Close" }; text.Rows = rows;
         text.Note = "Speeds are in megabytes per second (1 MB = 1,000,000 bytes). " +
-            (Updates.SelfUpdating ? "TaskbarNet goes online only to ask GitHub whether a newer version exists, and to download it." : "TaskbarNet goes online only to ask GitHub whether a newer version exists. This is a portable copy: it tells you about a new version but doesn't update itself.") +
+            (Updates.SelfUpdating ? "TaskbarNet goes online only to ask GitHub whether a newer version exists and what it brings, and to download it." : "TaskbarNet goes online only to ask GitHub whether a newer version exists and what it brings. This is a portable copy: it tells you about a new version but doesn't update itself.") +
             (amdCard ? " Graphics memory on AMD cards is experimental." : "");
         return text;
     }
@@ -2392,7 +2474,7 @@ public static class Say {
         if (phase == Updates.Phase.Available || phase == Updates.Phase.Downloading || phase == Updates.Phase.Ready) {
             if (phase == Updates.Phase.Available) rows.Add(Updates.SelfUpdating ? DialogRow.Button("Try again", check, true, false) : DialogRow.Button("Get the update", get, true, false));
             else rows.Add(DialogRow.Button("Restart to update", restart, true, phase == Updates.Phase.Downloading));   // greyed until the download is complete
-            rows.Add(DialogRow.Link(Changelog.Bullets(Updates.Notes).Count > 0 ? "See what's new in " + Updates.Latest : "See what's new on GitHub", news));
+            rows.Add(DialogRow.Link(Updates.News.Count > 0 ? "See what's new in " + Updates.Latest : "See what's new on GitHub", news));
         } else {
             rows.Add(DialogRow.Button(phase == Updates.Phase.Failed ? "Try again" : "Check for updates", check, false, phase == Updates.Phase.Checking));
             rows.Add(DialogRow.Link("See what's new in " + Program.Version, news));
@@ -2454,6 +2536,92 @@ sealed class DialogLabel : Control {
     protected override void WndProc(ref Message m) {
         if (m.Msg == 0x0084) { m.Result = new IntPtr(-1); return; }   // WM_NCHITTEST -> HTTRANSPARENT
         base.WndProc(ref m);
+    }
+}
+// A plain surface that lets the mouse through, so the dialog can be dragged by it.
+class DialogPane : Control {
+    public DialogPane() { SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true); SetStyle(ControlStyles.Selectable, false); TabStop = false; }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x0084) { m.Result = new IntPtr(-1); return; }   // WM_NCHITTEST -> HTTRANSPARENT
+        base.WndProc(ref m);
+    }
+}
+// The list in What's new. It is as tall as its text until the dialog would get too tall; then it scrolls, with the wheel
+// anywhere over the dialog, the arrow keys, Page Up, Page Down, Home and End, or Windows' own scroll bar at the edge.
+// The paragraphs are real labels, so a screen reader finds them one by one. They sit on one sheet that moves behind the
+// list's window (Panel's own scrolling does nothing while a window is hidden, so no test could have seen it work).
+sealed class DialogNews : DialogPane {
+    readonly List<NewsLine> lines;
+    readonly DialogPane sheet = new DialogPane();
+    readonly VScrollBar bar = new VScrollBar();
+    internal readonly List<DialogLabel> labels = new List<DialogLabel>();
+    double carry;   // part of a pixel left over from a fine touchpad movement
+    int step = 20;
+    internal bool Scrolls { get; private set; }
+    internal int Offset { get { return -sheet.Top; } }
+    internal int Whole { get { return sheet.Height; } }   // the height of all the text
+    internal int Column { get { return Scrolls ? bar.Left : Width; } }   // the width beside the scroll bar
+    public DialogNews(List<NewsLine> what, bool dark) {
+        lines = what; BackColor = sheet.BackColor = Fluent.Back(dark);
+        AccessibleRole = sheet.AccessibleRole = AccessibleRole.Grouping; AccessibleName = "Changes";
+        foreach (NewsLine line in lines) {
+            DialogLabel label = new DialogLabel();
+            label.Text = label.AccessibleName = line.Text; label.BackColor = BackColor;
+            label.ForeColor = line.Kind == NewsLine.Sort.Closing ? Fluent.Dim(dark) : Fluent.Ink(dark);   // quieter: it is about all versions, not the one above it
+            labels.Add(label); sheet.Controls.Add(label);
+        }
+        bar.TabStop = false; bar.Visible = false; bar.AccessibleName = "Scroll";
+        bar.HandleCreated += delegate { Fluent.DarkScrollbars(bar.Handle, dark); };
+        bar.ValueChanged += delegate { sheet.Top = -bar.Value; };
+        Controls.Add(bar); Controls.Add(sheet);
+    }
+    // Puts the text in a column this wide, with this much air above and below it.
+    void Lay(int width, int air, float scale, Font words, Font bold) {
+        int y = air;
+        for (int i = 0; i < labels.Count; i++) {
+            Font font = lines[i].Kind == NewsLine.Sort.Heading ? bold : words;
+            if (i > 0) y += (int)Math.Round((lines[i].Kind != NewsLine.Sort.Item ? 20 : lines[i - 1].Kind == NewsLine.Sort.Heading ? 4 : 10) * scale);
+            labels[i].Font = font;
+            labels[i].Bounds = new Rectangle(0, y, width, DialogLabel.HeightOf(lines[i].Text, font, width));
+            y = labels[i].Bottom;
+        }
+        sheet.Size = new Size(width, y + air);
+    }
+    // Takes its place below "at": the column when all of it fits in "most", otherwise up to the window's edge, where the scroll bar sits.
+    public void Fit(Point at, int column, int edge, int most, float scale, Font words, Font bold) {
+        step = DialogLabel.LineHeight(words);
+        Lay(column, 0, scale, words, bold);
+        Scrolls = Whole > most;
+        if (Scrolls) {
+            int wide = SystemInformation.GetVerticalScrollBarWidthForDpi((int)Math.Round(96 * scale)), gap = (int)Math.Round(6 * scale);
+            Lay(Math.Min(column, edge - at.X - wide - gap), (int)Math.Round(16 * scale), scale, words, bold);
+            Bounds = new Rectangle(at.X, at.Y, edge - at.X, most);
+            bar.Bounds = new Rectangle(Width - wide, 0, wide, most);
+            // A scroll bar's highest value is Maximum - LargeChange + 1.
+            bar.Maximum = Whole - 1; bar.LargeChange = most; bar.SmallChange = step * 2;
+        } else Bounds = new Rectangle(at.X, at.Y, column, Whole);
+        To(Offset);
+        bar.Visible = Scrolls;
+    }
+    void To(int y) { bar.Value = Math.Max(0, Math.Min(Scrolls ? Whole - Height : 0, y)); }
+    // True when the key moved the list (or would have, at either end).
+    public bool Key(Keys key) {
+        if (!Scrolls) return false;
+        int page = Math.Max(step, Height - step * 2);
+        if (key == Keys.Down) To(Offset + step * 2); else if (key == Keys.Up) To(Offset - step * 2);
+        else if (key == Keys.PageDown) To(Offset + page); else if (key == Keys.PageUp) To(Offset - page);
+        else if (key == Keys.End) To(Whole); else if (key == Keys.Home) To(0);
+        else return false;
+        return true;
+    }
+    // As far as Windows' own setting says: so many lines for each notch of the wheel, or a page.
+    public void Wheel(int delta) {
+        if (!Scrolls) return;
+        int rows = SystemInformation.MouseWheelScrollLines;
+        carry -= delta / 120.0 * (rows < 0 ? Height - step : rows * step);
+        int whole = (int)carry;
+        carry -= whole;
+        if (whole != 0) To(Offset + whole);
     }
 }
 // A button in a dialog, drawn in the Windows 11 look: the main one filled with the accent colour, the
@@ -2603,8 +2771,10 @@ public sealed class AppDialog : Form {
     readonly DialogText text;
     readonly bool light, followScreen;
     float scale;
-    Font bodyFont, headFont, smallFont;
+    Font bodyFont, headFont, smallFont, boldFont;
     Bitmap mark;
+    internal readonly DialogNews news;   // What's new only; null in every other dialog
+    int room = int.MaxValue;             // how tall the dialog may be on its screen
     internal readonly DialogLabel heading = new DialogLabel(), body = new DialogLabel(), note = new DialogLabel();
     internal readonly DialogButton link = new DialogButton();
     internal readonly TextBox details = new TextBox();
@@ -2617,7 +2787,8 @@ public sealed class AppDialog : Form {
     // Test-only (set by --self-test): the dialog really opens and runs, but see-through, off-screen, with no taskbar
     // button, and without taking the keyboard, so a test never interrupts whoever is using the PC.
     internal static bool Quiet;
-    protected override bool ShowWithoutActivation { get { return Quiet; } }
+    internal static bool Behind;   // a test that should disturb nobody: opens below every other window and never takes the keyboard
+    protected override bool ShowWithoutActivation { get { return Quiet || Behind; } }
     protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; if (Quiet) c.ExStyle |= 0x08000000 | 0x80; return c; } }
     int S(float v) { return (int)Math.Round(v * scale); }
     // Shows the dialog and waits for an answer: the number of the button chosen (0 = the main one).
@@ -2625,7 +2796,7 @@ public sealed class AppDialog : Form {
     // opened: handed the dialog just before it appears, for a caller that changes its rows while it is open (About).
     public static int Show(DialogText text, bool light, Action<AppDialog> opened) {
         if (Program.SelfTest) return text.Buttons.Length - 1;   // tests never put a window on screen
-        if (Program.TestQuiet) { Program.TestLog("dialog: " + text.Heading); return text.Buttons.Length - 1; }   // a quiet live test (test builds only)
+        if (Program.TestQuiet) { Program.TestLog("dialog: " + text.Heading + (text.News.Count > 0 ? " | " + string.Join(", ", text.News.Where(line => line.Kind == NewsLine.Sort.Heading).Select(line => line.Text).ToArray()) : "")); return text.Buttons.Length - 1; }   // a quiet live test (test builds only)
         // Always-on-top is set here only, for a dialog the user is about to see. Windows activates a window the moment it
         // is made always-on-top, even a hidden one, so the copies made for tests and pictures must never have it.
         using (AppDialog dialog = new AppDialog(text, light, 0f)) { dialog.TopMost = true; if (opened != null) opened(dialog); dialog.ShowDialog(); return dialog.Result; }
@@ -2637,7 +2808,7 @@ public sealed class AppDialog : Form {
         FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
         ShowInTaskbar = true; MaximizeBox = false; MinimizeBox = false; ControlBox = false; DoubleBuffered = true;
         Text = "TaskbarNet"; Icon = AppIcon.ForWindows; BackColor = Fluent.Back(dark);
-        AccessibleRole = AccessibleRole.Dialog; AccessibleName = text.Heading; AccessibleDescription = text.Body;
+        AccessibleRole = AccessibleRole.Dialog; AccessibleName = text.Heading; AccessibleDescription = string.Join("\n", new[] { text.Body }.Concat(text.News.Select(line => line.Text)).Where(line => line.Length > 0).ToArray());
         heading.Text = heading.AccessibleName = text.Heading; body.Text = body.AccessibleName = text.Body; note.Text = note.AccessibleName = text.Note;
         heading.ForeColor = body.ForeColor = Fluent.Ink(dark); note.ForeColor = Fluent.Dim(dark);
         link.Kind = DialogButton.Look.Link; link.AccessibleRole = AccessibleRole.Link; link.Cursor = Cursors.Hand;
@@ -2646,7 +2817,9 @@ public sealed class AppDialog : Form {
         details.Text = text.Details.Replace("\r\n", "\n").Replace("\n", "\r\n");
         details.BackColor = Fluent.Well(dark); details.ForeColor = Fluent.Ink(dark); details.AccessibleName = "Details"; details.Visible = false;
         details.HandleCreated += delegate { Fluent.DarkScrollbars(details.Handle, dark); };
-        Controls.Add(heading); Controls.Add(body); Controls.Add(note); Controls.Add(link); Controls.Add(details);
+        Controls.Add(heading); Controls.Add(body);
+        if (text.News.Count > 0) { news = new DialogNews(text.News, dark); Controls.Add(news); }
+        Controls.Add(note); Controls.Add(link); Controls.Add(details);
         for (int i = 0; i < text.Buttons.Length; i++) {
             DialogButton button = new DialogButton();
             int index = i;
@@ -2735,20 +2908,23 @@ public sealed class AppDialog : Form {
         }
     }
     protected override void Dispose(bool disposing) {
-        if (disposing) { foreach (Font font in new[] { bodyFont, headFont, smallFont }) if (font != null) font.Dispose(); if (mark != null) mark.Dispose(); }
+        if (disposing) { foreach (Font font in new[] { bodyFont, headFont, smallFont, boldFont }) if (font != null) font.Dispose(); if (mark != null) mark.Dispose(); }
         base.Dispose(disposing);
     }
     // Three text sizes: 16 px heading, 14 px body and buttons, 13 px for the quiet parts (the popup's size).
     void Rebuild() {
-        Font[] old = { bodyFont, headFont, smallFont };
+        Font[] old = { bodyFont, headFont, smallFont, boldFont };
+        boldFont = Fluent.Text(14 * scale, FontStyle.Bold);
         bodyFont = Fluent.Text(14 * scale, FontStyle.Regular); headFont = Fluent.Text(16 * scale, FontStyle.Bold); smallFont = Fluent.Text(13 * scale, FontStyle.Regular);
         heading.Font = headFont; body.Font = bodyFont; note.Font = smallFont; link.Font = smallFont; details.Font = smallFont;
         link.Zoom = scale;
         foreach (DialogButton button in buttons) { button.Font = bodyFont; button.Zoom = scale; }
-        foreach (Font font in old) if (font != null) font.Dispose();
         FontRows();
         Arrange();
+        foreach (Font font in old) if (font != null) font.Dispose();   // only now: until Arrange the list still has the old ones
     }
+    // The tallest this dialog may be. Only What's new can be taller than a screen; its list then scrolls.
+    internal void FitTo(int available) { room = available; if (news != null) Arrange(); }
     void Arrange() {
         int pad = S(24), width = S(400), inner = width - pad * 2, ring = DialogButton.Ring(scale);
         // About (Hero): the icon at 48 px with the name and version beside it. Every other dialog: the small mark and
@@ -2758,6 +2934,11 @@ public sealed class AppDialog : Form {
         body.Visible = body.Text.Length > 0; note.Visible = note.Text.Length > 0;
         if (body.Text.Length > 0) { y += text.Hero ? S(4) : S(8); body.Bounds = new Rectangle(left, y, column, DialogLabel.HeightOf(body.Text, bodyFont, column)); y = body.Bottom; }
         if (text.Hero) y = Math.Max(y, S(24) + S(48));
+        if (news != null) {
+            y += S(12);
+            news.Fit(new Point(pad, y), inner, width, Math.Max(S(60), Math.Min(S(420), room - y - S(24) - S(32) - pad)), scale, bodyFont, boldFont);
+            y = news.Bottom;
+        }
         bool hasDetails = text.Details.Length > 0;
         link.Visible = hasDetails; details.Visible = hasDetails && detailsOpen; panel = Rectangle.Empty;
         if (hasDetails) {
@@ -2817,6 +2998,11 @@ public sealed class AppDialog : Form {
         foreach (DialogButton button in buttons) row = Rectangle.Union(row, button.Bounds);
         List<Rectangle> stack = new List<Rectangle> { heading.Bounds };
         if (body.Text.Length > 0) stack.Add(body.Bounds);
+        if (news != null) {
+            stack.Add(news.Bounds);
+            if (news.Scrolls != (news.Whole > news.Height) || news.Offset < 0 || news.Offset > Math.Max(0, news.Whole - news.Height) || ClientSize.Height > room) return false;
+            for (int i = 0; i < news.labels.Count; i++) if (news.labels[i].Height <= 0 || news.labels[i].Right > news.Column || (i > 0 && news.labels[i].Top <= news.labels[i - 1].Bottom)) return false;
+        }
         if (text.Details.Length > 0) { stack.Add(link.Bounds); if (detailsOpen) stack.Add(panel); }
         foreach (Control extra in rowControls) stack.Add(extra.Bounds);
         if (note.Text.Length > 0) stack.Add(note.Bounds);
@@ -2825,7 +3011,7 @@ public sealed class AppDialog : Form {
             if (!all.Contains(stack[i]) || stack[i].Height <= 0 || (i > 0 && stack[i].Top < stack[i - 1].Bottom)) return false;
         for (int i = 1; i < buttons.Count; i++) if (buttons[i].Left < buttons[i - 1].Right) return false;
         if (detailsOpen && text.Details.Length > 0 && !panel.Contains(details.Bounds)) return false;
-        foreach (DialogLabel label in Controls.OfType<DialogLabel>()) {
+        foreach (DialogLabel label in Controls.OfType<DialogLabel>().Concat(news == null ? new List<DialogLabel>() : news.labels)) {
             if (label.Text.Length == 0) continue;
             if (label.Height < DialogLabel.HeightOf(label.Text, label.Font, label.Width)) return false;
             foreach (string line in DialogLabel.Lines(label.Text, label.Font, label.Width))
@@ -2842,6 +3028,7 @@ public sealed class AppDialog : Form {
     internal void Finish(int index) { Result = index; if (Modal) DialogResult = DialogResult.OK; else if (Visible) Close(); }
     // Enter presses the button that has the keyboard, or the main one. Escape and Alt+F4 take the way out.
     internal bool HandleKey(Keys key, Control focused) {
+        if (news != null && news.Key(key)) return true;
         if (key == Keys.Tab || key == (Keys.Tab | Keys.Shift) || key == Keys.Left || key == Keys.Right || key == Keys.Up || key == Keys.Down) {
             if (!keyboardUsed) { keyboardUsed = true; Invalidate(true); }
             return false;
@@ -2864,16 +3051,26 @@ public sealed class AppDialog : Form {
         try { found = Native.GetDpiForWindow(Handle) / 96f; } catch (Exception) { }
         if (found > 0 && Math.Abs(found - scale) > 0.01f) { scale = found; Rebuild(); }
         Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
+        FitTo(area.Height - S(16));
         Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
     }
-    protected override void OnShown(EventArgs e) { base.OnShown(e); if (!Quiet && buttons.Count > 0) buttons[0].Select(); }
+    protected override void OnShown(EventArgs e) {
+        base.OnShown(e);
+        if (Behind) Native.SetWindowPos(Handle, new IntPtr(1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);   // HWND_BOTTOM; no move, size or activation
+        else if (!Quiet && buttons.Count > 0) buttons[0].Select();
+    }
+    protected override void OnMouseWheel(MouseEventArgs e) { if (news != null) news.Wheel(e.Delta); else base.OnMouseWheel(e); }
     protected override void OnFormClosing(FormClosingEventArgs e) { if (Result < 0) Result = buttons.Count - 1; base.OnFormClosing(e); }
     protected override void WndProc(ref Message m) {
         if (m.Msg == 0x02E0 && followScreen) {   // WM_DPICHANGED: dragged to a screen with another scaling
             float next = (m.WParam.ToInt64() & 0xFFFF) / 96f;
             if (next > 0 && Math.Abs(next - scale) > 0.01f) { scale = next; Rebuild(); }
             // Windows says where the window should sit on the new screen: take that corner, keep our own rebuilt size.
-            if (m.LParam != IntPtr.Zero) { Native.Rect suggested = (Native.Rect)Marshal.PtrToStructure(m.LParam, typeof(Native.Rect)); Location = new Point(suggested.Left, suggested.Top); }
+            if (m.LParam != IntPtr.Zero) {
+                Native.Rect suggested = (Native.Rect)Marshal.PtrToStructure(m.LParam, typeof(Native.Rect));
+                FitTo(Screen.FromRectangle(Rectangle.FromLTRB(suggested.Left, suggested.Top, suggested.Right, suggested.Bottom)).WorkingArea.Height - S(16));
+                Location = new Point(suggested.Left, suggested.Top);
+            }
             return;
         }
         base.WndProc(ref m);
@@ -2887,6 +3084,8 @@ public sealed class AppDialog : Form {
         if (mark == null || mark.Width != edge) { if (mark != null) mark.Dispose(); mark = AppIcon.Draw(edge); }
         g.DrawImageUnscaled(mark, pad, top);
         if (!text.Hero) TextRenderer.DrawText(g, "TaskbarNet", smallFont, new Rectangle(pad + edge + S(8), top - S(4), Width - pad * 2 - edge - S(8), edge + S(8)), Fluent.Dim(dark), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
+        // A hairline above and below a list that scrolls, so text cut off there reads as "there is more".
+        if (news != null && news.Scrolls) using (SolidBrush line = new SolidBrush(Fluent.Line(dark))) foreach (int y in new[] { news.Top - Math.Max(1, S(1)), news.Bottom }) g.FillRectangle(line, 0, y, Width, Math.Max(1, S(1)));
         if (!panel.IsEmpty) {
             g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.Half;
             using (GraphicsPath well = Fluent.Rounded(panel, 4 * scale)) using (SolidBrush fill = new SolidBrush(Fluent.Well(dark))) g.FillPath(fill, well);
@@ -3701,8 +3900,7 @@ public class Meter : Form {
         if (owner == null && !Program.SelfTest) {
             // A changed version number means the app was just updated: What's new shows once. A new install is not an update.
             // A copy that saves nothing (portable, as administrator) could never remember having shown these: it shows neither.
-            announce = settingsPath.Length > 0 && ShouldAnnounce(settings.LastVersion, settingsExisted);
-            settings.LastVersion = Program.Version;
+            announce = NoteVersion(settings, settingsExisted) && settingsPath.Length > 0;
             if (settingsPath.Length > 0 && Tour.ShouldShow(settingsExisted, settings.TourSeen, announce)) tourAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 2;
             Updates.Changed += delegate { try { if (IsHandleCreated) BeginInvoke(new Action(UpdatesChanged)); } catch (Exception) { } };
             nextUpdateCheck = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 20;   // first check 20 s after start, so signing in is not slowed
@@ -3782,7 +3980,7 @@ public class Meter : Form {
         Shown += delegate {
             // Restarted from "Show which apps use the network…" with the tick box on: start this way at every sign-in.
             if (primary == null && MakeTaskOnStart(Program.KeepAdminAsked, Install.Installed, isAdmin)) BeginInvoke(new Action(delegate { SetStartup("admin"); }));
-            if (announce) { announce = false; SaveSettings(); BeginInvoke(new Action(delegate { AppDialog.Show(Say.WhatsNew(Program.Version, Changelog.Items(Changelog.Text, Program.Version)), DarkText()); })); }
+            if (announce) { announce = false; SaveSettings(); BeginInvoke(new Action(delegate { AppDialog.Show(MyNews(settings.NewsFrom), DarkText()); })); }
         };
         Shown += delegate {
             if (primary == null) { UpdateMeter(); timer.Start(); } else Place();
@@ -4297,11 +4495,21 @@ public class Meter : Form {
     AppDialog about;
     bool announce;
     long nextUpdateCheck;
-    internal static bool ShouldAnnounce(string lastVersion, bool settingsExisted) { return settingsExisted && lastVersion != Program.Version; }
+    // Going back to an older version is not an update: there is nothing new in it.
+    internal static bool ShouldAnnounce(string lastVersion, bool settingsExisted) { return settingsExisted && lastVersion != Program.Version && !Updates.Newer(lastVersion, Program.Version); }
+    // Settings without a readable version come from before 1.2.0, the first to write it down; 1.1.1 was the last of those.
+    const string BeforeVersions = "1.1.1";
+    // Writes down which version runs now and, right after an update, which one it was updated from. True: just updated.
+    internal static bool NoteVersion(Settings kept, bool settingsExisted) {
+        bool updated = ShouldAnnounce(kept.LastVersion, settingsExisted);
+        if (updated) kept.NewsFrom = Updates.Newer(Program.Version, kept.LastVersion) ? kept.LastVersion : BeforeVersions;
+        kept.LastVersion = Program.Version;
+        return updated;
+    }
     void UpdatesChanged() {
         if (about != null && !about.IsDisposed) about.SetRows(AboutRows());
         if (Program.TestQuiet) {   // a quiet live test (test builds only): record each step, and press "Restart to update" by itself when asked to
-            Program.TestLog("update: " + Updates.Now + " " + Updates.Percent + "% | " + Updates.StatusText());
+            Program.TestLog("update: " + Updates.Now + " " + Updates.Percent + "% | " + Updates.StatusText() + " | news: " + string.Join(" ", Updates.News.Select(v => v.Version).ToArray()));
             if (Updates.Now == Updates.Phase.Ready && Program.TestSetting("AutoUpdate") == "1") RestartToUpdate();
         }
     }
@@ -4439,12 +4647,17 @@ public class Meter : Form {
     // "Show the tour again" in About: About closes first, so the tour card is the only thing asking for attention.
     bool tourAfterAbout;
     void TourAfterAbout() { tourAfterAbout = true; if (about != null && !about.IsDisposed) about.Close(); }
-    // What's new: for a waiting update, the notes GitHub sent (or its page when there are none); otherwise this version's part of CHANGELOG.md.
-    void ShowNews() {
+    // What's new in this version and every one since the version it was updated from: shown once after an update, and again from About.
+    static DialogText MyNews(string from) { return Say.WhatsNew(Program.Version, from, Changelog.Mine(from)); }
+    // What About's link opens. While an update waits: everything it brings, or null when GitHub gave no list (its page opens instead).
+    internal static DialogText NewsText(string from) {
         bool waiting = Updates.Now == Updates.Phase.Available || Updates.Now == Updates.Phase.Downloading || Updates.Now == Updates.Phase.Ready;
-        List<string> items = waiting ? Changelog.Bullets(Updates.Notes) : Changelog.Items(Changelog.Text, Program.Version);
-        if (waiting && items.Count == 0) { OpenPage(Updates.Page + "/releases/latest"); return; }
-        AppDialog.Show(Say.WhatsNew(waiting ? Updates.Latest : Program.Version, items), DarkText());
+        List<VersionNews> news = Updates.News;
+        return !waiting ? MyNews(from) : news.Count == 0 ? null : Say.WhatsNew(Updates.Latest, Updates.Running, news);
+    }
+    void ShowNews() {
+        DialogText text = NewsText(settings.NewsFrom);
+        if (text == null) OpenPage(Updates.Page + "/releases/latest"); else AppDialog.Show(text, DarkText());
     }
     // Through Explorer, so the browser opens with the user's ordinary rights even when the meter runs as administrator.
     static void OpenPage(string address) {
@@ -5402,7 +5615,7 @@ public static class InstallerArt {
 }
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.4.0";
+    public const string Version = "1.4.1";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
@@ -5556,6 +5769,135 @@ static class Program {
         string said;
         int code = Meter.RunTool(Path.Combine(Environment.SystemDirectory, "PING.EXE"), "-n 8 127.0.0.1", 400, out said);
         if (code != -1 || waited.ElapsedMilliseconds > 4000) return 27;
+        return 0;
+    }
+    // What's new covers every version since the one the user has or had (code 33), before and after updating.
+    static int TestNews() {
+        Func<List<VersionNews>, string> versions = delegate(List<VersionNews> list) { return string.Join(" ", list.Select(v => v.Version + ":" + v.Items.Count).ToArray()); };
+        // One paragraph per word: H = a version's heading, - = a change, G = the general line among the changes, E = the same at the very end.
+        Func<DialogText, string> shape = delegate(DialogText text) { return string.Join(" ", text.News.Select(l => l.Kind == NewsLine.Sort.Heading ? l.Text.Replace("TaskbarNet ", "H") : l.Text != Changelog.General ? "-" : l.Kind == NewsLine.Sort.Closing ? "E" : "G").ToArray()); };
+        // Out of order on purpose, with a version after the new one, a heading that is no version, and numbers that sort wrongly as text.
+        string log = "# What's new\n\n- not in a version\n\n## 2.1.0 (later)\n\n- z\n\n## 1.9.0 (then)\r\n\r\n- **Nine:** one.\r\n- two\r\n- General performance and stability improvements.\r\n\n## 2.0.0\n\n- ten\n- General performance and stability improvements\n\n## Notes\n\n- not a version\n\n## 1.10.0 (then)\n\n- General performance and stability improvements.\n\n## 1.8.0\n\n- eight\n";
+        if (versions(Changelog.Since(log, "1.8.0", "2.0.0")) != "2.0.0:2 1.10.0:1 1.9.0:3" || versions(Changelog.Since(log, "1.9.0", "2.0.0")) != "2.0.0:2 1.10.0:1") return 33;
+        if (versions(Changelog.Since(log, "", "1.9.0")) != "1.9.0:3" || versions(Changelog.Since(log, null, "1.9.0")) != "1.9.0:3" || Changelog.Since(log, "2.0.0", "2.0.0").Count != 0 || Changelog.Since(log, "soon", "2.0.0").Count != 0 || Changelog.Since(null, "1.0", "2.0").Count != 0) return 33;
+        if (Changelog.Since(log, "", "1.9.0")[0].Items[0] != "Nine: one.") return 33;
+        // The words: a heading for each version that has something to say, the general line once and last.
+        DialogText said = Say.WhatsNew("2.0.0", "1.8.0", Changelog.Since(log, "1.8.0", "2.0.0"));
+        if (said.Heading != "What's new in TaskbarNet 2.0.0" || said.Body != "Everything that's changed since 1.8.0:" || shape(said) != "H2.0.0 - H1.9.0 - - E") return 33;
+        if (shape(Say.WhatsNew("1.10.0", "1.8.0", Changelog.Since(log, "1.8.0", "1.10.0"))) != "H1.9.0 - - E") return 33;   // the newest has only the general line
+        said = Say.WhatsNew("1.9.0", "1.8.0", Changelog.Since(log, "1.8.0", "1.9.0"));
+        if (said.Body.Length != 0 || shape(said) != "- - G") return 33;   // a single version, as before
+        if (shape(Say.WhatsNew("1.8.0", "", Changelog.Since(log, "", "1.8.0"))) != "-" || shape(Say.WhatsNew("1.10.0", "1.9.0", Changelog.Since(log, "1.9.0", "1.10.0"))) != "G" || shape(Say.WhatsNew("3.0.0", "", new List<VersionNews>())) != "G") return 33;
+        List<VersionNews> quiet = new List<VersionNews> { new VersionNews("1.2", new List<string> { Changelog.General }), new VersionNews("1.1", new List<string>()) };
+        if (shape(Say.WhatsNew("1.2", "1.0", quiet)) != "G" || Say.WhatsNew("1.2", "1.0", quiet).Body.Length != 0) return 33;
+        said = Say.WhatsNew("1.2", "", new List<VersionNews> { new VersionNews("1.2", new List<string> { new string('x', 900000) }) });
+        if (said.News.Count != 1 || said.News[0].Text.Length != 601) return 33;
+        // After an update the version before it is written down, and it stays at later starts. Never on a fresh install, nor after going back.
+        Settings kept = new Settings();
+        if (Meter.NoteVersion(kept, false) || kept.NewsFrom.Length != 0 || kept.LastVersion != Program.Version) return 33;
+        kept.LastVersion = "1.2.0";
+        if (!Meter.NoteVersion(kept, true) || kept.NewsFrom != "1.2.0" || kept.LastVersion != Program.Version || Meter.NoteVersion(kept, true) || kept.NewsFrom != "1.2.0") return 33;
+        kept.LastVersion = "99.0.0";
+        if (Meter.NoteVersion(kept, true) || kept.NewsFrom != "1.2.0" || kept.LastVersion != Program.Version) return 33;
+        foreach (string unreadable in new[] { "", "soon" }) { Settings old = new Settings(); old.LastVersion = unreadable; if (!Meter.NoteVersion(old, true) || old.NewsFrom != "1.1.1") return 33; }
+        string file = Path.Combine(Path.GetTempPath(), "TaskbarNet-selftest-news-" + Process.GetCurrentProcess().Id + ".xml");
+        try { bool found; Meter.WriteSettings(file, kept); if (Meter.ReadSettings(new[] { file }, "", out found).NewsFrom != "1.2.0" || !found) return 33; }
+        finally { try { File.Delete(file); } catch (Exception) { } }
+        // About opens the same list again: the app's own CHANGELOG.md, from this version down to the one after 1.2.0.
+        Updates.Reset();
+        said = Meter.NewsText("1.2.0");
+        List<string> heads = said.News.Where(l => l.Kind == NewsLine.Sort.Heading).Select(l => l.Text).ToList();
+        if (said.Heading != "What's new in TaskbarNet " + Program.Version || heads.Count < 5 || heads[0] != "TaskbarNet " + Program.Version || heads[heads.Count - 1] != "TaskbarNet 1.3.0" || !heads.Contains("TaskbarNet 1.4.0") || !heads.Contains("TaskbarNet 1.3.1")) return 33;
+        if (said.News.Count(l => Changelog.IsGeneral(l.Text)) != 1 || !Changelog.IsGeneral(said.News[said.News.Count - 1].Text)) return 33;
+        foreach (string never in new[] { "", Program.Version, "99.0.0" }) if (Meter.NewsText(never).News.Any(l => l.Kind == NewsLine.Sort.Heading) || Meter.NewsText(never).News.Count == 0) return 33;
+        int tall = NewsDialogCheck(said);
+        if (tall != 0) return tall;
+        // Before updating: the new version's own CHANGELOG.md, asked for once at its tag. When it can't be read, or doesn't name
+        // the version, the release text; with neither, GitHub's page. Nothing is asked for when there is nothing newer.
+        string answer = "{ \"tag_name\": \"v2.0.0\", \"body\": \"- From the release: one line.\" }", asked = "", served = log;
+        int times = 0;
+        Func<bool> check = delegate {
+            Updates.Fetch = delegate { return answer; };
+            Updates.Check();
+            Stopwatch patience = Stopwatch.StartNew();
+            while (Updates.Now == Updates.Phase.Checking && patience.ElapsedMilliseconds < 5000) Thread.Sleep(5);
+            return Updates.Now == Updates.Phase.Available;
+        };
+        Action nothing = delegate { };
+        Func<string> link = delegate { return Say.AboutRows(nothing, nothing, nothing, nothing, nothing, nothing)[2].Text; };
+        bool before = Updates.SelfUpdating;
+        try {
+            Updates.SelfUpdating = false; Updates.Running = "1.8.0";
+            Updates.FetchChanges = delegate(string address) { times++; asked = address; if (served == null) throw new System.Net.WebException("offline"); return served; };
+            if (!check() || asked != "https://raw.githubusercontent.com/" + Repo + "/v2.0.0/CHANGELOG.md" || !Updates.Trusted(new Uri(asked)) || versions(Updates.News) != "2.0.0:2 1.10.0:1 1.9.0:3" || link() != "See what's new in 2.0.0") return 33;
+            said = Meter.NewsText("1.2.0");   // what waits counts from the version that runs, not from the one before it
+            if (said.Heading != "What's new in TaskbarNet 2.0.0" || said.Body != "Everything that's changed since 1.8.0:" || shape(said) != "H2.0.0 - H1.9.0 - - E") return 33;
+            if (!check() || times != 1 || Updates.News.Count != 3) return 33;
+            foreach (string useless in new[] { null, "<html>Not found</html>", "## 1.9.0\n\n- older\n" }) {
+                Updates.Reset(); served = useless;
+                if (!check() || versions(Updates.News) != "2.0.0:1" || shape(Meter.NewsText("")) != "-" || link() != "See what's new in 2.0.0") return 33;
+            }
+            served = log;   // readable again at the next check: the full list takes over
+            if (!check() || Updates.News.Count != 3) return 33;
+            Updates.Reset(); served = null; answer = "{ \"tag_name\": \"v2.0.0\", \"body\": \"\" }";
+            if (!check() || Updates.News.Count != 0 || Meter.NewsText("") != null || link() != "See what's new on GitHub") return 33;
+            Updates.Reset(); times = 0; served = log; Updates.Running = "2.0.0";
+            if (check() || Updates.Now != Updates.Phase.Current || times != 0) return 33;
+        } finally {
+            Updates.Reset(); Updates.Running = Program.Version; Updates.SelfUpdating = before;
+            Updates.FetchChanges = delegate { throw new System.Net.WebException("offline"); };
+        }
+        // Never read without end: too long or too slow is an error, so the release text stands in.
+        if (Updates.ReadAll(new StringReader(new string('x', 20000)), 20000, 5000).Length != 20000) return 33;
+        bool refused = false;
+        try { Updates.ReadAll(new StringReader(new string('x', 20001)), 20000, 5000); } catch (InvalidDataException) { refused = true; }
+        if (!refused) return 33;
+        refused = false;
+        try { Updates.ReadAll(new SlowText(), 1000000, 40); } catch (TimeoutException) { refused = true; }
+        return refused ? 0 : 33;
+    }
+    // Gives one letter every 10 ms, and ends by itself after 3 seconds so a test can never hang on it.
+    sealed class SlowText : TextReader {
+        int left = 300;
+        public override int Read(char[] buffer, int index, int count) { if (left-- <= 0) return 0; Thread.Sleep(10); buffer[index] = 'x'; return 1; }
+    }
+    // The dialog itself: a short list fits without scrolling; a long one scrolls by wheel and keys to its very end, keeps
+    // its button, and stays on a small screen. In dark and light, at each scaling.
+    static int NewsDialogCheck(DialogText longText) {
+        DialogText shortText = Say.WhatsNew("1.3.2", "1.3.1", Changelog.Since(Changelog.Text, "1.3.1", "1.3.2"));
+        foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f }) {
+            using (AppDialog dialog = new AppDialog(shortText, lightTheme, scale)) {
+                if (!dialog.LayoutOk() || dialog.news == null || dialog.news.Scrolls || dialog.news.labels.Count != shortText.News.Count || dialog.HandleKey(Keys.Down, null)) return 33;
+                dialog.FitTo((int)(260 * scale));
+                if (!dialog.news.Scrolls || !dialog.LayoutOk()) return 33;
+            }
+            using (AppDialog dialog = new AppDialog(longText, lightTheme, scale)) {
+                using (Bitmap first = dialog.Snapshot()) {
+                    DialogNews list = dialog.news;
+                    DialogLabel last = list.labels[list.labels.Count - 1];
+                    if (!dialog.LayoutOk() || !list.Scrolls || list.Offset != 0 || last.Top < list.Height) return 33;
+                    if (list.labels[0].Font.Bold == list.labels[1].Font.Bold || last.ForeColor == list.labels[1].ForeColor || dialog.AccessibleDescription.IndexOf(last.Text, StringComparison.Ordinal) < 0 || last.AccessibleName != last.Text) return 33;
+                    if (!dialog.HandleKey(Keys.Down, dialog.buttons[0]) || list.Offset <= 0 || dialog.Result != -1 || !dialog.HandleKey(Keys.Up, null) || list.Offset != 0) return 33;
+                    if (!dialog.HandleKey(Keys.PageDown, null) || list.Offset <= list.Height / 2 || list.Offset >= list.Height || !dialog.HandleKey(Keys.PageUp, null) || list.Offset != 0) return 33;
+                    list.Wheel(-120);
+                    int notch = list.Offset;
+                    if (notch <= 0) return 33;
+                    for (int i = 0; i < 12; i++) list.Wheel(10);   // a touchpad's small steps add up to the same notch
+                    if (Math.Abs(list.Offset) > 1) return 33;
+                    if (!dialog.HandleKey(Keys.End, null) || last.Bottom - list.Offset > list.Height || last.Bottom - list.Offset < list.Height - 20 * scale) return 33;
+                    using (Bitmap end = dialog.Snapshot()) {
+                        bool differs = false;
+                        for (int y = list.Top; y < list.Bottom && !differs; y += 2) for (int x = list.Left; x < list.Left + 200 && !differs; x++) differs = first.GetPixel(x, y) != end.GetPixel(x, y);
+                        if (!differs || (end.GetPixel(4, list.Bottom).ToArgb() & 0xFFFFFF) != (Fluent.Line(!lightTheme).ToArgb() & 0xFFFFFF)) return 33;
+                    }
+                    if (!dialog.HandleKey(Keys.Home, null) || list.Offset != 0 || dialog.HandleKey(Keys.Tab, null)) return 33;
+                    dialog.FitTo((int)(320 * scale));
+                    if (!dialog.LayoutOk() || dialog.ClientSize.Height > (int)(320 * scale) || !list.Scrolls) return 33;
+                    if (Native.GetForegroundWindow() == dialog.Handle || dialog.TopMost) return 18;
+                    if (!dialog.HandleKey(Keys.Enter, null) || dialog.Result != 0) return 33;
+                }
+            }
+        }
         return 0;
     }
     // Data used by apps, per day (code 29): the sums, both top threes, the names, the seven days kept, the file.
@@ -5872,6 +6214,7 @@ static class Program {
             try { File.WriteAllText(errorFile, e.Exception.ToString()); } catch (Exception) { }
             Environment.Exit(30);
         };
+        Updates.FetchChanges = delegate { throw new System.Net.WebException("offline"); };   // no check ever goes online
         int dataRecord = TestDataRecord();
         if (dataRecord == 0) dataRecord = TestKeepingDays();
         if (dataRecord != 0) return dataRecord;
@@ -6074,8 +6417,8 @@ static class Program {
             }
         }
         // Every real message: a short heading without a full stop, a body, a layout that fits, and no window in a test run.
-        foreach (DialogText said in new[] { Say.SaveFailed("x"), Say.AdminFirst(), Say.AlreadyRunning(), Say.StartupFailed(false, "x"), Say.StartupFailed(true, "x"), Say.StartupLocked("x"), Say.WhatsNew("1.2.0", new List<string> { "Easier to read: every label now sits right next to its own number, with clear gaps between the groups.", "Plainer menu: simpler words." }), Say.WhatsNew("1.1.1", new List<string>()) }) {
-            if (said.Heading.Length == 0 || said.Heading.Length > 48 || said.Heading.EndsWith(".", StringComparison.Ordinal) || said.Body.Length == 0 || said.Buttons.Length != 1) return 16;
+        foreach (DialogText said in new[] { Say.SaveFailed("x"), Say.AdminFirst(), Say.AlreadyRunning(), Say.StartupFailed(false, "x"), Say.StartupFailed(true, "x"), Say.StartupLocked("x"), Say.WhatsNew("1.2.0", "", new List<VersionNews> { new VersionNews("1.2.0", new List<string> { "Easier to read: every label now sits right next to its own number, with clear gaps between the groups.", "Plainer menu: simpler words." }) }), Say.WhatsNew("1.1.1", "", new List<VersionNews>()) }) {
+            if (said.Heading.Length == 0 || said.Heading.Length > 48 || said.Heading.EndsWith(".", StringComparison.Ordinal) || said.Body.Length + said.News.Count == 0 || said.Buttons.Length != 1) return 16;
             using (AppDialog dialog = new AppDialog(said, false, 1f)) {
                 if (!dialog.LayoutOk()) return 16;
                 dialog.ToggleDetails();
@@ -6127,7 +6470,7 @@ static class Program {
         Dictionary<string, string> release = Json.Strings(answer);
         if (release["tag_name"] != "v9.9.9" || !release["body"].Contains("opens \"at once\".") || !release["body"].EndsWith("Thanks \u00e9", StringComparison.Ordinal) || release.ContainsKey("author") || release.ContainsKey("login")) return 19;
         if (Changelog.Bullets(release["body"]).Count != 2 || Changelog.Bullets(release["body"])[1] != "Tidier: less clutter.") return 19;
-        if (Changelog.Text.Length == 0 || Changelog.Items(Changelog.Text, "1.1.0").Count != 5 || Changelog.Items(Changelog.Text, Program.Version).Count == 0 || Changelog.Items("## 1.0\n- a\n## 1.0.1 (today)\n- b\n- c\n", "1.0").Count != 1) return 19;
+        if (Changelog.Text.Length == 0 || Changelog.Since(Changelog.Text, "", "1.1.0").Sum(v => v.Items.Count) != 5 || Changelog.Since(Changelog.Text, "", Program.Version).Sum(v => v.Items.Count) == 0 || Changelog.Since("## 1.0\n- a\n## 1.0.1 (today)\n- b\n- c\n", "", "1.0").Sum(v => v.Items.Count) != 1) return 19;
         if (Meter.ShouldAnnounce("", false) || Meter.ShouldAnnounce(Program.Version, true) || !Meter.ShouldAnnounce("", true) || !Meter.ShouldAnnounce("1.0.0", true)) return 19;
         int raised = 0, pressed = 0;
         Action counted = delegate { Interlocked.Increment(ref raised); }, tap = delegate { pressed++; };
@@ -6473,6 +6816,7 @@ static class Program {
                 if (!open.IsDisposed || m.OpenTour != null) return 25;
             } finally { TourCard.Quiet = false; if (m.OpenTour != null) m.OpenTour.Close(); }
             int fixes = AuditFixesCheck();
+            if (fixes == 0) fixes = TestNews();
             if (fixes != 0) return fixes;
             // Nothing in the whole test ran into the safety net (it would hide a real error from the test).
             if (Troubles != 0) { try { File.WriteAllText(args[1] + ".error.txt", "safety net: " + LastTrouble); } catch (Exception) { } return 27; }
@@ -6509,7 +6853,7 @@ static class Program {
             Updates.Check();
             Stopwatch waited = Stopwatch.StartNew();
             while (Updates.Now == Updates.Phase.Checking && waited.ElapsedMilliseconds < 40000) Thread.Sleep(50);
-            File.WriteAllLines(args[1], new[] { "asked: " + Program.Repo, "state: " + Updates.Now, "shown: " + Updates.StatusText(), "latest: " + Updates.Latest, "items: " + Changelog.Bullets(Updates.Notes).Count, "took: " + waited.ElapsedMilliseconds + " ms" });
+            File.WriteAllLines(args[1], new[] { "asked: " + Program.Repo, "state: " + Updates.Now, "shown: " + Updates.StatusText(), "latest: " + Updates.Latest, "new: " + string.Join(", ", Updates.News.Select(v => v.Version + " (" + v.Items.Count + ")").ToArray()), "took: " + waited.ElapsedMilliseconds + " ms" });
             return 0;
         }
         if (args.Length >= 2 && args[0] == "--probe") {
@@ -6523,6 +6867,31 @@ static class Program {
             File.WriteAllLines(args[1], lines.ToArray()); return 0;
         }
 #if TESTID
+        // Test builds only. What's new as after an update from this version, opened below every other window.
+        if (args.Length >= 2 && args[0] == "--news-window") {
+            Application.EnableVisualStyles();   // the scroll bar as the real app shows it
+            AppDialog.Behind = true;
+            using (AppDialog dialog = new AppDialog(Say.WhatsNew(Program.Version, args[1], Changelog.Mine(args[1])), args.Contains("light"), 0f)) Application.Run(dialog);
+            return 0;
+        }
+        // Pictures of its states, without a window: --news-pictures <folder> <scale>.
+        if (args.Length >= 3 && args[0] == "--news-pictures") {
+            Application.EnableVisualStyles();   // the scroll bar as the real app shows it
+            float size = float.Parse(args[2], CultureInfo.InvariantCulture);
+            foreach (string state in new[] { "one 1.4.0", "fixes 1.1.1", "short 1.3.2 1.3.1", "two 1.3.2 1.3.0", "long 1.4.0 1.0.0", "longmiddle 1.4.0 1.0.0", "longend 1.4.0 1.0.0", "low 1.4.0 1.0.0" })
+                foreach (bool lightTheme in new[] { false, true }) {
+                    string[] part = state.Split(' ');
+                    string from = part.Length > 2 ? part[2] : "";
+                    using (AppDialog dialog = new AppDialog(Say.WhatsNew(part[1], from, Changelog.Since(Changelog.Text, from, part[1])), lightTheme, size)) {
+                        dialog.Snapshot().Dispose();   // makes the window's parts, so the list can scroll
+                        if (part[0] == "low") dialog.FitTo((int)(340 * size));
+                        if (part[0] == "longmiddle") dialog.HandleKey(Keys.PageDown, null);
+                        if (part[0] == "longend") dialog.HandleKey(Keys.End, null);
+                        using (Bitmap picture = dialog.Snapshot()) picture.Save(Path.Combine(args[1], part[0] + (lightTheme ? "-light" : "-dark") + ".png"));
+                    }
+                }
+            return 0;
+        }
         // Test builds only. The "Data used by apps" window with made-up or real figures, opened below every other window.
         if (args.Length >= 2 && args[0] == "--data-window") {
             DataWindow.Behind = true;

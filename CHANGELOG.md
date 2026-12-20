@@ -2,6 +2,11 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.4.1 (20 December 2026)
+
+- What's new shows everything: if you skipped a few versions, you now see the changes of each one, before and after updating.
+- General performance and stability improvements.
+
 ## 1.4.0 (20 December 2026)
 
 - Data used by apps: a new window in the menu shows which three apps downloaded the most and which three uploaded the most, and how much each used.
