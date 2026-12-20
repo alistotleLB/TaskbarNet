@@ -76,7 +76,9 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
 </p>
 
 - **Find the app eating your internet.** Point at upload or download to see the top three apps by speed. Windows only shares this with administrators, so right-click the meter and choose **Show which apps use the network...** once. Tick the box to keep it that way every time you sign in.
-- **See today's data.** The same popup shows how much you have downloaded and uploaded today.
+- **See which apps used the most data.** Choose **Data used by apps...** in the menu. It shows the three apps that downloaded the most and the three that uploaded the most, and how much each used: today since midnight, and each of the seven days before. This needs no administrator rights.
+- **Keep free data apart.** Some internet plans don't count data at certain hours, for example from 11 pm to 7 am. Choose **Set free hours...** in that window, and data from those hours shows in a paler colour with its own total.
+- **See today's data.** The upload and download popups also show how much you have downloaded and uploaded today.
 - **Check your graphics card.** Point at GPU to see the card's name and, on NVIDIA cards, how hot it is.
 - **Works with any graphics card.** VRAM (graphics memory) shows on NVIDIA, Intel and AMD. AMD is experimental: it has not been tried on a real AMD card yet, and the popup says so.
 - **Fits your taskbar.** The text turns light or dark to match your taskbar, and the meter shows on every screen's taskbar if you have more than one.
@@ -84,6 +86,11 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
 - **Start it with Windows,** so it is always there.
 - **Copy the readings** to paste into a message or a note.
 - **Stay up to date.** **About TaskbarNet...** shows which version you have, checks for a newer one, and shows what's new. It can also show the tour again.
+
+<p align="center">
+  <img src="docs/images/data.png" width="520" alt="The window Data used by apps: a level meter with one column per day and a numbered scale in GB, downloads above the line and uploads below it. Under it, today: 6.8 GB down, 2.1 GB up. Downloaded most: Google Chrome 3.9 GB, Steam 1.6 GB, OneDrive 640 MB. Uploaded most: OneDrive 1.4 GB, Google Chrome 310 MB, Zoom 180 MB">
+  <br><sub>Your week at a glance. Click a day to see which apps used the data.</sub>
+</p>
 
 ### Screenshots
 
@@ -93,7 +100,7 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
     <td width="50%" align="center"><img src="docs/images/meter-light.png" alt="The same meter with dark text on a light taskbar"><br><sub><b>Light taskbar.</b> The text follows your Windows colours.</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/images/menu.png" alt="The right-click menu: Network connection, Display, Position, Copy readings, Start with Windows, Show which apps use the network, About TaskbarNet, Exit. Beside it, the Display list with its tick boxes"><br><sub><b>Right-click menu.</b> Everything you can change, in plain words.</sub></td>
+    <td width="50%" align="center"><img src="docs/images/menu.png" alt="The right-click menu: Network connection, Display, Position, Data used by apps, Copy readings, Start with Windows, Show which apps use the network, About TaskbarNet, Exit. Beside it, the Display list with its tick boxes"><br><sub><b>Right-click menu.</b> Everything you can change, in plain words.</sub></td>
     <td width="50%" align="center"><img src="docs/images/about.png" alt="The About window: the icon, TaskbarNet, the version, Created by Ali Chehade Farhat, the line You have the latest version, a Check for updates button, and links to what's new and the tour"><br><sub><b>About.</b> Your version, updates, what's new and the tour.</sub></td>
   </tr>
   <tr>
@@ -110,7 +117,7 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
 
 ## Your privacy
 
-TaskbarNet reads the numbers from Windows on your own PC and shows them. It collects nothing and sends nothing.
+TaskbarNet reads the numbers from Windows on your own PC and shows them. It collects nothing and sends nothing. To show your week, it keeps a small file on your own PC with how much data each app used on each of the last seven days; older days are deleted as new ones come in. Uninstalling removes it. Two files can stay behind for longer: if you stop running TaskbarNet as administrator, the file from that time stays until you uninstall; and on a shared PC, the files of other Windows accounts stay after you uninstall.
 
 The only time it goes online is to ask GitHub whether a newer version exists: shortly after it starts, once a day, and when you press **Check for updates**. If there is one, the installed version also downloads it from GitHub, so that you can update with one click.
 
@@ -130,11 +137,14 @@ No. It shows how fast data is moving right now, not the fastest your line can go
 **Why does a number show a dash (—)?**
 The meter has just started and is still measuring, or Windows gave no figure for that part. Point at it and the popup says which.
 
+**An app shows far more data than I expected. Why?**
+**Data used by apps** counts everything an app sends and receives, also inside your own home. A media server playing a film on your TV shows up as upload, for example, although it never touched your internet line. If you don't want to count it, right-click it in that window and choose **Leave out**, or use **Leave out apps...** at the bottom. It then goes from the lists, the daily totals and today's total in the popups, for the past week too. You can bring it back at any time. Windows doesn't record where an app's data went, so an app is left out as a whole.
+
 **The meter disappeared. Where did it go?**
 It hides when a full-screen app or game is in front, and when there is no empty space left on the taskbar. Point at the TaskbarNet icon by the clock: it says why. It comes back by itself.
 
-**Why does it want administrator rights for upload and download?**
-Windows only tells administrators which app is using the network. Everything else works without it. If you never ask, it never asks.
+**Why does it want administrator rights to show which app is downloading right now?**
+Windows only tells administrators which app is using the network at this moment. Everything else works without it, including **Data used by apps**. If you never ask, it never asks.
 
 **My laptop has Intel graphics and VRAM shows a very low number. Is that wrong?**
 No. Built-in graphics borrow memory from the PC instead of having their own, and Windows lets them borrow a lot, so the share in use is usually small. The popup marks it "shared".

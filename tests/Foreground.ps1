@@ -1,5 +1,5 @@
 # Foreground watcher: polls the window in front about every 5 ms on its own thread and remembers every distinct
-# window it saw (process, path, class, title). Dot-source this file, then Start-Fg / Stop-Fg.
+# window it saw (process, path, class; the title only of test windows: other titles are private). Dot-source this file, then Start-Fg / Stop-Fg.
 if (-not ('Fg' -as [type])) {
 Add-Type -TypeDefinition @'
 using System;
@@ -43,7 +43,8 @@ public static class Fg {
                     paths[pid] = path;
                 }
                 text.Length = 0; GetClassName(h, text, 300); string cls = text.ToString();
-                text.Length = 0; GetWindowText(h, text, 300); string title = text.ToString();
+                string title = "(title not noted)";
+                if (System.Text.RegularExpressions.Regex.IsMatch(path, @"TaskbarNet|~nsu|\\(Un_[A-Z]|Au_)\.exe$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) { text.Length = 0; GetWindowText(h, text, 300); title = text.ToString(); }
                 lastKey = path + " | " + cls + " | " + title;
             }
             int n; Seen.TryGetValue(lastKey, out n); Seen[lastKey] = n + 1;

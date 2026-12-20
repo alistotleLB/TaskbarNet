@@ -185,6 +185,11 @@ Section "Install"
   SetDetailsPrint none
   SetOutPath "$INSTDIR"
   retry:
+  ; The new version's own --exit first: up to 1.3.2 the installed copy could miss a meter that Windows had lifted into
+  ; the Start menu's layer. It runs from the install folder, not the temp folder, because it has administrator rights.
+  File "/oname=TaskbarNet-close.exe" "${EXE}"
+  ExecWait '"$INSTDIR\TaskbarNet-close.exe" --exit'
+  Delete "$INSTDIR\TaskbarNet-close.exe"
   Call CloseApp
   Pop $0
   ${If} $0 == "busy"
@@ -275,6 +280,8 @@ Section "Uninstall"
   ; never needed again goes.
   Delete "$INSTDIR\settings*.tmp"
   Delete "$INSTDIR\errors.log"
+  Delete "$INSTDIR\data-use*.xml"   ; which apps used how much data, per day: not a setting, so it goes
+  Delete "$INSTDIR\data-use*.tmp"
   Delete "$INSTDIR\${APPID}-task.xml"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\update"
@@ -284,6 +291,8 @@ Section "Uninstall"
   ; A downloaded update of the person removing the app. This runs with administrator rights in a folder that other
   ; programs control, so it removes one kind of file by name and empty folders, and never a whole folder tree.
   SetShellVarContext current
+  Delete "$APPDATA\${APPID}\data-use.xml"
+  Delete "$APPDATA\${APPID}\data-use.xml.tmp"
   Delete "$LOCALAPPDATA\${APPID}\update\TaskbarNet-Setup-*"
   RMDir "$LOCALAPPDATA\${APPID}\update"
   RMDir "$LOCALAPPDATA\${APPID}"

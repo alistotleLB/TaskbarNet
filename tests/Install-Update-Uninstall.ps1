@@ -21,7 +21,7 @@ $script:failed = 0
 function Check([string]$What, [bool]$Ok, [string]$Detail = '') { if (-not $Ok) { $script:failed++ }; $results.Add(('{0}  {1}{2}' -f $(if ($Ok) { 'PASS' } else { 'FAIL' }), $What, $(if ($Detail) { "  [$Detail]" } else { '' }))) }
 function Wait-Until([scriptblock]$Test, [int]$Seconds) { $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt $Seconds) { if (& $Test) { return $true }; Start-Sleep -Milliseconds 200 }; return [bool](& $Test) }
 function LogText { if (Test-Path $log) { Get-Content $log -Raw -Encoding UTF8 } else { '' } }
-function TestMeters { @(Get-Process TaskbarNet -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($S, [StringComparison]::OrdinalIgnoreCase) }) }
+function TestMeters { @(Get-Process TaskbarNet -ErrorAction SilentlyContinue | Where-Object { $path = $_.Path; $path -and $path.StartsWith($S, [StringComparison]::OrdinalIgnoreCase) }) }
 function Run-Hidden([string]$File, [string]$Arguments, [int]$Seconds = 60) {
     $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru -WindowStyle Hidden; $null = $p.Handle
     if (-not $p.WaitForExit($Seconds * 1000)) { try { $p.Kill() } catch { }; return 'TIMEOUT' }
@@ -33,8 +33,14 @@ function Real-State {
     # "not found" answer is not turned into an error by PowerShell.
     $names = @(cmd /c 'schtasks.exe /Query /FO CSV /NH 2>nul' | ForEach-Object { ($_ -split '","')[0].Trim('"').TrimStart([char]92) } | Where-Object { $_ -eq 'TaskbarNet' -or $_ -like 'TaskbarNet (*)' } | Sort-Object -Unique)
     $task = ($names | ForEach-Object { "$_`n" + ((cmd /c "schtasks.exe /Query /TN `"$_`" /XML 2>nul") -join "`n") }) -join "`n"
-    $folder = (@('C:\Program Files\TaskbarNet') + $AlsoUntouched | ForEach-Object { Get-ChildItem $_ -Recurse -Force -ErrorAction SilentlyContinue } | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
-    $meters = (Get-Process TaskbarNet -ErrorAction SilentlyContinue | Where-Object { -not ($_.Path -and $_.Path.StartsWith($S, [StringComparison]::OrdinalIgnoreCase)) } | ForEach-Object { "$($_.Id)|$($_.StartTime.Ticks)" }) -join ','
+    # A running meter saves its own settings and daily record there every few minutes: those files count by name only.
+    $folder = (@('C:\Program Files\TaskbarNet') + $AlsoUntouched | ForEach-Object { Get-ChildItem $_ -Recurse -Force -ErrorAction SilentlyContinue } | ForEach-Object { if ($_.Name -match '^(settings|data-use).*\.xml$') { $_.FullName } elseif ($_.Name -notmatch '^(settings|data-use).*\.tmp$') { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } }) -join "`n"
+    # Every meter except test copies: this script's own, and those of the other test scripts when they run side by side.
+    $tests = Join-Path $env:TEMP 'TaskbarNet-tests'
+    $meters = @(Get-Process TaskbarNet -ErrorAction SilentlyContinue | Where-Object { $path = $_.Path; -not ($path -and ($path.StartsWith($S, [StringComparison]::OrdinalIgnoreCase) -or $path.StartsWith($tests, [StringComparison]::OrdinalIgnoreCase))) })   # the path is read once: a test copy may end in between
+    # A program that is just ending shows no path either, so a test copy could pass for a real meter: look again a moment later.
+    if ($meters | Where-Object { -not $_.Path }) { Start-Sleep -Seconds 2; $meters = @($meters | Where-Object { Get-Process -Id $_.Id -ErrorAction SilentlyContinue }) }
+    $meters = ($meters | ForEach-Object { "$($_.Id)|$($_.StartTime.Ticks)" }) -join ','
     $run = (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).TaskbarNet
     $hklm = Test-Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TaskbarNet'
     $settings = (Get-ChildItem (Join-Path $env:APPDATA 'TaskbarNet') -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)|$($_.Length)" }) -join ','
@@ -53,7 +59,10 @@ try {
         $utf8 = New-Object Text.UTF8Encoding($false)
         $cs = [IO.File]::ReadAllText((Join-Path $S 'src-old\TaskbarNet.cs'), $utf8)
         $current = [regex]::Match($cs, 'public const string Version = "([0-9.]+)"').Groups[1].Value
-        [IO.File]::WriteAllText((Join-Path $S 'src-old\TaskbarNet.cs'), $cs.Replace('public const string Version = "' + $current + '"', 'public const string Version = "1.1.9"'), $utf8)
+        # The older copy's --exit finds no meter, as 1.3.2 when Windows had lifted the meter into the Start menu's layer.
+        $blind = 'List<IntPtr> meters = Native.Meters();'
+        if (-not $cs.Contains($blind)) { throw 'the older test copy could not be given the old --exit' }
+        [IO.File]::WriteAllText((Join-Path $S 'src-old\TaskbarNet.cs'), $cs.Replace('public const string Version = "' + $current + '"', 'public const string Version = "1.1.9"').Replace($blind, 'List<IntPtr> meters = new List<IntPtr>();'), $utf8)
         $mf = [IO.File]::ReadAllText((Join-Path $S 'src-old\app.manifest'), $utf8)
         [IO.File]::WriteAllText((Join-Path $S 'src-old\app.manifest'), $mf.Replace($current + '.0', '1.1.9.0'), $utf8)
         & (Join-Path $S 'src-old\Build.ps1') -OutDir (Join-Path $S 'old') -TestId 3>$null | Out-Null
@@ -115,7 +124,7 @@ try {
     Start-Process $exe
     Check 'run: the installed 1.1.9 starts' (Wait-Until { (LogText) -match '1\.1\.9 start: installed=True' } 15)
     Check 'run: it knows it is installed, updates itself, and keeps settings in the user folder' ((LogText) -match ('1\.1\.9 start: installed=True admin=False selfUpdating=True settings=' + [regex]::Escape((Join-Path $roaming 'settings.xml')) + ' existed=True interval=2000'))
-    Check 'run: What''s new shown once for settings that came from an older copy' ((LogText) -match '1\.1\.9 dialog: What''s new in TaskbarNet 1\.1\.9')
+    Check 'run: What''s new shown once for settings that came from an older copy' (Wait-Until { (LogText) -match '1\.1\.9 dialog: What''s new in TaskbarNet 1\.1\.9' } 10)
     Check 'update: download starts by itself (about 20 s after start)' (Wait-Until { (LogText) -match 'update: Downloading' } 40)
     Check 'update: ready, and "Restart to update" pressed (by the test switch)' (Wait-Until { (LogText) -match 'restart to update: installer started' } 30)
     $percents = @([regex]::Matches((LogText), 'update: Downloading (\d+)%') | ForEach-Object { [int]$_.Groups[1].Value })
@@ -160,10 +169,26 @@ try {
     $null = Run-Hidden (Join-Path $portable 'TaskbarNet.exe') '--exit' 20
     Check 'portable: closes' (Wait-Until { (TestMeters).Count -eq 0 } 10)
 
+    # ---- 3b. Installing by hand over a running older copy whose own --exit cannot find it --------------------------
+    $state.tag = 'v1.1.9'   # nothing newer, so that copy does not update by itself
+    $code = Run-Hidden $oldSetup "/S /D=$home1"
+    $mark = (LogText).Length
+    Start-Process $exe
+    $null = Wait-Until { (LogText).Substring($mark) -match '1\.1\.9 start: installed=True' } 15
+    Start-Sleep -Seconds 2
+    $null = Run-Hidden $exe '--exit' 20
+    Start-Sleep -Seconds 1
+    Check 'over an older copy: that copy runs and its own --exit does not find it' ($code -eq 0 -and (TestMeters).Count -eq 1) "exit $code, $((TestMeters).Count) running"
+    $code = Run-Hidden $newSetup "/S /D=$home1"
+    Check 'over an older copy: the new installer closes it and installs' ($code -eq 0 -and (TestMeters).Count -eq 0 -and (Get-Item $exe).VersionInfo.ProductVersion -eq $newVersion) "exit $code, $((TestMeters).Count) running, $((Get-Item $exe).VersionInfo.ProductVersion)"
+    Check 'over an older copy: nothing extra is left in the install folder' (-not (Test-Path (Join-Path $home1 'TaskbarNet-close.exe')))
+
     # ---- 4. Uninstall while the installed copy is running ---------------------------------------------------------
     $state.tag = "v$newVersion"
     Start-Process $exe
     $null = Wait-Until { (TestMeters).Count -eq 1 } 10
+    # The record of data used by apps, of a normal and of an administrator-run meter: not a setting, so it goes too.
+    foreach ($record in (Join-Path $roaming 'data-use.xml'), (Join-Path $roaming 'data-use.xml.tmp'), (Join-Path $home1 'data-use-S-1-5-21-1.xml')) { Set-Content $record '<DayUseFile />' -Encoding UTF8 }
     $code = Run-Hidden (Join-Path $home1 'Uninstall.exe') '/S' 30
     # Since 1.3.1 the settings an administrator-run meter saved in the install folder are kept too, so the folder stays
     # with nothing but those in it.
@@ -171,6 +196,7 @@ try {
     Check 'uninstall: the running copy was closed' ((TestMeters).Count -eq 0)
     Check 'uninstall: record, shortcut and Start with Windows entry are gone' (-not (Test-Path $uninstKey) -and -not (Test-Path $shortcut) -and -not (Get-ItemProperty $runKey).TaskbarNetTest)
     Check 'uninstall: downloaded updates folder is gone' (-not (Test-Path $local))
+    Check 'uninstall: the record of data used by apps is gone' (@(Get-ChildItem $roaming, $home1 -Filter 'data-use*' -ErrorAction SilentlyContinue).Count -eq 0)
     Check 'uninstall: settings are kept' ((Test-Path (Join-Path $roaming 'settings.xml')) -and @(Get-ChildItem $home1 -Filter 'settings-S-1-*.xml' -ErrorAction SilentlyContinue).Count -eq 1)
     Check 'no unexpected error was recorded by the safety net (errors.log)' (-not (Test-Path (Join-Path $roaming 'errors.log')) -and -not (Test-Path (Join-Path $portable 'errors.log')))
     Check 'uninstall: the stand-in Program Files folder itself is untouched' (Test-Path $pf)

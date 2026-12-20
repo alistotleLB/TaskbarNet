@@ -1,10 +1,11 @@
-﻿# Proves that the newer self-test checks (18, 20 to 28) and the build guard can fail: each case is a copy of the source
+﻿# Proves that the newer self-test checks (18, 20 to 29, 31) and the build guard can fail: each case is a copy of the source
 # with one deliberate mistake, built in a work folder, which must end with the expected code.
-param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'))
+param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'), [int]$Part = 1, [int]$Of = 1, [int]$Code = 0)
+# -Part 2 -Of 4 runs the second quarter of the cases, so four windows can share the work; -Code 29 runs only that check's cases.
 . (Join-Path $PSScriptRoot 'Foreground.ps1')
 # Low priority, inherited by the 50+ builds and test copies: the person working on this PC always comes first.
 [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
-$root = $Work
+$root = if ($Of -gt 1) { "$Work-$Part" } else { $Work }   # parts running side by side never share a folder
 if (Test-Path $root) { Remove-Item $root -Recurse -Force }
 $utf8 = New-Object Text.UTF8Encoding($false)
 $source = [IO.File]::ReadAllText((Join-Path $Project 'TaskbarNet.cs'), $utf8)
@@ -42,7 +43,9 @@ $cases = @(
     @{ want = 21; name = 'a portable copy does not say that it does not update itself'; old = " This is a portable copy: it tells you about a new version but doesn't update itself."; new = '' },
     @{ want = 22; name = 'a second copy at sign-in shows "already running"'; old = 'return meterFound && unchecked(now - startedAt) >= QuietStartMs;'; new = 'return meterFound;' },
     @{ want = 22; name = 'the meter does not say when it started'; old = 'Native.SetProp(Handle, Native.StartedProperty, new IntPtr(Environment.TickCount | 1));'; new = '' },
-    @{ want = 23; name = 'menu rows stay at the old WinForms height'; old = 'extra = Math.Max(0, MenuRow(scale) - bare);'; new = 'extra = 6;' },
+    @{ want = 22; name = 'a meter in the Start menu''s layer is not found'; old = 'public static List<IntPtr> TopWindows() {'; new = 'delegate bool Each(IntPtr w, IntPtr d); [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr d); public static List<IntPtr> TopWindows() { List<IntPtr> listed = new List<IntPtr>(); EnumWindows(delegate(IntPtr w, IntPtr d) { listed.Add(w); return true; }, IntPtr.Zero); if (listed.Count > 0) return listed;' },
+    @{ want = 22; name = 'the search stops when a window closes meanwhile'; old = 'if (window == IntPtr.Zero && all.Count == before) break;'; new = 'break;' },
+    @{ want = 23; name = 'menu rows stay at the old WinForms height'; old = 'extra = Math.Max(0, height - bare);'; new = 'extra = 6;' },
     @{ want = 23; name = 'menu text stays small'; old = 'menuFont = Fluent.Text(MenuTextPx * menuScale, FontStyle.Regular); }'; new = 'menuFont = Fluent.Text(12 * menuScale, FontStyle.Regular); }' },
     @{ want = 23; name = 'the menu opened from the meter does not take the keyboard'; old = 'if (!Program.TestQuiet) Foreground(menu.Handle);'; new = '' },
     @{ want = 23; name = 'the keyboard is pulled back after clicking into another app'; old = 'return hadOne && menuHoldsKeyboard && reason != ToolStripDropDownCloseReason.AppFocusChange;'; new = 'return hadOne && menuHoldsKeyboard;' },
@@ -61,8 +64,62 @@ $cases = @(
     @{ want = 28; name = 'the hover popup opens under other windows'; old = '        Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0400);   // HWND_TOPMOST'; new = '        // HWND_TOPMOST' },
     @{ want = 28; name = 'pointing at a number never opens the popup'; old = '            cardShown = true; lastQuery = 0;'; new = '            return;' },
     @{ want = 23; name = 'a tiny wobble during a click counts as a drag'; old = 'return Math.Abs(to.X - from.X) > d.Width / 2 || Math.Abs(to.Y - from.Y) > d.Height / 2; }'; new = 'return to != from; }' },
-    @{ want = 23; name = 'the empty column comes back on the left of the menu'; old = '        menu.ShowImageMargin = false;'; new = '        menu.ShowImageMargin = true;' }
+    @{ want = 23; name = 'the empty column comes back on the left of the menu'; old = '        menu.ShowImageMargin = false;'; new = '        menu.ShowImageMargin = true;' },
+    @{ want = 29; name = 'a day is kept before it is over'; old = 'return now >= day.Date.AddDays(1).AddMinutes(3); }'; new = 'return now >= day.Date.AddDays(1); }' },
+    @{ want = 29; name = 'traffic through a VPN counts twice in the day total'; old = 'if (!real || !r.Virtual) { result.Down'; new = 'if (true) { result.Down' },
+    @{ want = 29; name = 'nameless traffic is listed as an app'; old = 'if (r.Id.Length == 0) continue;'; new = '' },
+    @{ want = 29; name = 'the upload list is ordered by downloads'; old = 'OrderByDescending(a => a.Up).ThenBy('; new = 'OrderByDescending(a => a.Down).ThenBy(' },
+    @{ want = 29; name = 'old days are never dropped'; old = 'string.CompareOrdinal(d.Day, first) < 0 || '; new = '' },
+    @{ want = 29; name = 'an older version of an app is not recognised'; old = 'if (deeper != null) return deeper;'; new = '' },
+    @{ want = 31; name = 'the numbers of the scale do not match the bars'; old = 'internal int TickY(int n) { return Baseline - n * PerTick * Pitch; }'; new = 'internal int TickY(int n) { return Baseline - n * (PerTick + 1) * Pitch; }' },
+    @{ want = 31; name = 'a small amount lights a whole segment'; old = 'bytes * (double)PerTick / tick - k)); }'; new = 'Math.Ceiling(bytes * (double)PerTick / tick) - k)); }' },
+    @{ want = 31; name = 'a click on a day does nothing'; old = 'if (at >= 0) Choose(at); }'; new = '}' },
+    @{ want = 31; name = 'the chosen day jumps at midnight'; old = 'Math.Min(DayChart.Columns - 1, chart.Selected - passed)'; new = 'Math.Min(DayChart.Columns - 1, chart.Selected)' },
+    @{ want = 31; name = 'a day that could not be read offers no retry'; old = 'return readOnce && !reading && Day == null; }'; new = 'return false; }' },
+    @{ want = 31; name = 'the menu has no "Data used by apps"'; old = 'menu.Items.Add(DataMenuText, null, delegate { ShowDataWindow(); });'; new = '' },
+    @{ want = 29; name = 'free hours before midnight are forgotten'; old = 'new[] { new[] { 0, until }, new[] { from, 24 } }'; new = 'new[] { new[] { 0, until } }' },
+    @{ want = 29; name = 'more free data than the whole day'; old = 'day.FreeUp = Math.Min(up, day.Up);'; new = 'day.FreeUp = up;' },
+    @{ want = 31; name = 'free data looks like the rest'; old = 'if (lit > counts) FillPart(g, pale, r, upload, lit);'; new = 'if (lit > counts) FillPart(g, on, r, upload, lit);' },
+    @{ want = 31; name = 'picked free hours are not handed over to be saved'; old = 'if (FreeChanged != null) FreeChanged(on, from, until);'; new = '' },
+    @{ want = 31; name = 'a screen reader cannot press a button'; old = 'owner.BeginInvoke(new Action(owner.Press));'; new = 'return;' },
+    @{ want = 31; name = 'uploads wear another colour than downloads'; old = 'SolidBrush on = new SolidBrush(Tone(dark))'; new = 'SolidBrush on = new SolidBrush(upload ? Fluent.Dim(dark) : Tone(dark))' },
+    @{ want = 28; name = 'the popup total is never refreshed without administrator rights'; old = '            if (cell < 2) FreshenToday();'; new = '            if (cell < 2 && isAdmin) FreshenToday();' },
+    @{ want = 29; name = 'an incomplete day is kept for good'; old = 'if (found != null && !found.Partial && Over(day, now))'; new = 'if (found != null && Over(day, now))' },
+    @{ want = 29; name = 'a day that is not over is saved'; old = 'if (found != null && !found.Partial && Over(day, now))'; new = 'if (found != null && !found.Partial)' },
+    @{ want = 29; name = 'an answer with nothing in it counts as a day without data'; old = 'throw new InvalidOperationException("Windows'' record is empty.");'; new = '' },
+    @{ want = 29; name = 'an incomplete answer replaces today'; old = 'if (Worse(fresh, known)) return known;'; new = '' },
+    @{ want = 29; name = 'a free part that is too small is kept'; old = 'if (!complete && !day.Partial) return false;'; new = '' },
+    @{ want = 29; name = 'mobile data counts as a copy'; old = 'return (kind != 6 && kind != 71 && kind != 243 && kind != 244)'; new = 'return (kind != 6 && kind != 71)' },
+    @{ want = 29; name = 'another PC''s days are shown'; old = 'if (!ThisPc(content) || content.Version < 2) continue;'; new = 'if (content.Version < 2) continue;' },
+    @{ want = 29; name = 'the other file goes before its days are taken over'; old = 'unsaved = kept.Count > Load(new[] { saveTo }).Count; }'; new = 'unsaved = false; }' },
+    @{ want = 29; name = 'the columns shift when midnight passes during a refresh'; old = 'if (round == 0 && DataRecord.Now().Date != newest) continue;'; new = '' },
+    @{ want = 29; name = 'an old total beats the meter''s own count'; old = 'return recorded >= counted || (recorded > 0 && age < 900); }'; new = 'return recorded > 0; }' },
+    @{ want = 31; name = 'the data window keeps the mouse from the meter'; old = "        window.Show();`r`n        if (!AppDialog.Quiet) window.Activate();"; new = '        window.ShowDialog();' },
+    @{ want = 31; name = 'picked free hours never reach the settings'; old = '        window.FreeChanged = SetFreeHours;'; new = '' },
+    @{ want = 31; name = 'a failed refresh wipes the figures'; old = 'whole[i] = days[i] == null || DataRecord.Worse(days[i], old) ? old : days[i];'; new = 'whole[i] = days[i];' },
+    @{ want = 31; name = 'the window runs off a small screen'; old = 'while (ClientSize.Height > available && scale > 1f)'; new = 'while (false)' },
+    @{ want = 31; name = 'a screen reader is told every minute'; old = 'if (news != told && !(day == null && reading && readOnce))'; new = 'if (true)' },
+    @{ want = 29; name = 'an empty answer in the middle of a run wipes today'; old = '(fresh.Partial || fresh.Down + fresh.Up == 0)'; new = '(fresh.Partial)' },
+    @{ want = 29; name = 'the other file goes although it has a day of its own'; old = '!ThisPc(content) || content.Days.Any('; new = '!ThisPc(content) || new DayUse[0].Any(' },
+    @{ want = 29; name = 'a left-out app takes its VPN traffic from a total that never had it'; old = 'if (!real || !r.Virtual) { app.OfDown'; new = 'if (true) { app.OfDown' },
+    @{ want = 29; name = 'an incomplete answer with a higher total wipes an app'; old = '|| known.Apps.Any(had =>'; new = '|| false && known.Apps.Any(had =>' },
+    @{ want = 29; name = 'what an app moved in free hours is not saved'; old = '[XmlAttribute] public long FreeDown, FreeUp;'; new = '[XmlIgnore] public long FreeDown, FreeUp;' },
+    @{ want = 31; name = 'an app in the lists is missing from the menu'; old = 'place < 12 || listed.Contains(name)'; new = 'place < 12' },
+    @{ want = 31; name = 'the popup shows an incomplete total without saying so'; old = 'return lead + DataWindow.Whole(shown);'; new = 'return lead + DataWindow.Amounts(shown);' },
+    @{ want = 29; name = 'the free part still has the left-out app in it'; old = 'Math.Max(0, FreeDown - gone.Sum(a => a.FreeDown))'; new = 'Math.Max(0, FreeDown)' },
+    @{ want = 29; name = 'only three apps a day are kept, so none can move up'; old = "StringComparer.Ordinal).ToList();`r`n        result.Pick();"; new = "StringComparer.Ordinal).Take(3).ToList();`r`n        result.Pick();" },
+    @{ want = 29; name = 'a trial build''s file with three apps a day is used'; old = '!ThisPc(content) || content.Version < 2)'; new = '!ThisPc(content))' },
+    @{ want = 29; name = 'the list of left-out apps is not tidied'; old = '.Distinct(StringComparer.Ordinal).ToList();'; new = '.ToList();' },
+    @{ want = 31; name = 'a left-out app stays in the chart'; old = 'whole[i].Without(leftOut);'; new = 'whole[i];' },
+    @{ want = 31; name = 'a right-click on an app does nothing'; old = 'if (app != null) Open(AppMenu(app), this, at);'; new = '' },
+    @{ want = 31; name = 'a left-out app never reaches the settings'; old = '        window.LeftOutChanged = SetLeftOut;'; new = '' },
+    @{ want = 31; name = 'the popup total still has the left-out app in it'; old = 'known == null ? null : known.Without(leftOut);'; new = 'known;' },
+    @{ want = 31; name = 'the meter''s own count stands in for a total without an app'; old = 'if (shown != known) return lead'; new = 'if (false) return lead' },
+    @{ want = 31; name = 'the popup shows an incomplete total as the whole'; old = 'known.Partial ? double.MaxValue : DataRecord.TodayAge'; new = 'DataRecord.TodayAge' },
+    @{ want = 31; name = 'the note about the home network is not spoken'; old = 'AccessibleName = Heading; AccessibleDescription = Note;'; new = 'AccessibleName = Heading;' }
 )
+$cases = @($cases | Where-Object { -not $Code -or $_.want -eq $Code })
+if ($Of -gt 1) { $all = $cases; $cases = @(for ($i = $Part - 1; $i -lt $all.Count; $i += $Of) { $all[$i] }) }
 Start-Fg
 $ok = 0; $n = 0
 foreach ($case in $cases) {
@@ -84,3 +141,5 @@ Stop-Fg @($root)
 # The planted copies are only needed while the run lasts (about 30 MB each).
 try { Remove-Item $root -Recurse -Force -ErrorAction Stop } catch { "note: some planted copies could not be removed: $($_.Exception.Message)" }
 if ($global:FgBad -gt 0) { "FAILED: a test window came to the front"; exit 1 }
+if ($cases.Count -eq 0) { "FAILED: no case was chosen"; exit 1 }
+if ($ok -ne $cases.Count) { exit 1 }

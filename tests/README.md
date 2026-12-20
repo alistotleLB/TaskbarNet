@@ -1,6 +1,6 @@
 # Tests
 
-Everything here runs without putting a window in front of you: nothing is shown, nothing takes the keyboard, and every script watches the foreground window about every 5 ms and reports any test window that got in front. Work files go to `%TEMP%\TaskbarNet-tests`, never into the source folder.
+Everything here runs without putting a window in front of you. To look at the real "Data used by apps" window, a test build opens it full size behind all other windows (`--data-window`, see [docs/DEVELOPING.md](../docs/DEVELOPING.md)). In the scripts below nothing is shown, nothing takes the keyboard, and every script watches the foreground window about every 5 ms and reports any test window that got in front. Work files go to `%TEMP%\TaskbarNet-tests`, never into the source folder.
 
 Run them from PowerShell, for example:
 
@@ -12,7 +12,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Build-And-SelfTest.p
 |--------|--------------|-------------|
 | `Build-And-SelfTest.ps1` | Builds the app, the installer and the portable zip into the work folder and runs the app's self-test (`-Runs N` for several runs, `-NoPackage` for the app only). | 10 s |
 | `Install-Update-Uninstall.ps1` | The real thing with a test build: installs an older version silently, starts it, lets it find, download and install the current version by itself, runs the portable copy, then uninstalls. A small local web server stands in for GitHub. At the end it proves that a real TaskbarNet on the PC was not touched. | 90 s |
-| `Checks-Can-Fail.ps1` | Proves the self-test can fail: each case is a copy of the source with one planted mistake, which must end with its own code (or stop the build). | 30 s |
+| `Checks-Can-Fail.ps1` | Proves the self-test can fail: each case is a copy of the source with one planted mistake, which must end with its own code (or stop the build). `-Part 1 -Of 4` runs a quarter of the cases, so four can run side by side; `-Code 31` runs one check's cases. All the scripts here can run at the same time: the self-tests take turns for the part that needs the one real taskbar. | 3 to 4 min, or 100 s in six parts with the other scripts beside it |
 | `Installer-Pictures.ps1` | Saves a picture of every page of the installer and the uninstaller. They run on a separate, unseen Windows desktop and are clicked through with messages. Needs a **test** installer (`Build.ps1 -TestId`). | 10 s |
 | `Foreground.ps1` | The foreground watcher the others share. |  |
 

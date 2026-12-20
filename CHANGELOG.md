@@ -2,6 +2,15 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.4.0 (20 December 2026)
+
+- Data used by apps: a new window in the menu shows which three apps downloaded the most and which three uploaded the most, and how much each used.
+- A week at a glance: today since midnight and the seven days before it, as a level meter with a numbered scale. Click a day to see its apps.
+- Free hours: if your internet plan has free data at certain hours, choose Set free hours in that window. That data then shows in a paler colour, with its own total.
+- Leave out apps: don't want to count a media server that only streams inside your home? Right-click it in that window, and it goes from all the totals.
+- Your past week from the start, without administrator rights. Today now counts from midnight in the popups too, even while TaskbarNet was closed.
+- General performance and stability improvements.
+
 ## 1.3.2 (4 December 2026)
 
 - Top apps popup fixed: pointing at a number shows the popup again, even when it used to hide behind open windows.

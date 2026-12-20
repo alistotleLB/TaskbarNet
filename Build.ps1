@@ -12,6 +12,7 @@ param([string]$OutDir = $PSScriptRoot, [switch]$NoPackage, [switch]$TestId, [swi
 $ErrorActionPreference = 'Stop'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $framework = Split-Path $compiler
+$metadata = Join-Path $env:WINDIR 'System32/WinMetadata'
 $source = Join-Path $PSScriptRoot 'TaskbarNet.cs'
 $icon = Join-Path $PSScriptRoot 'TaskbarNet.ico'
 $null = New-Item -ItemType Directory -Force $OutDir
@@ -35,6 +36,9 @@ function Compile {
     $arguments = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Xml.dll', '/r:System.Core.dll',
         ('/r:' + (Join-Path $framework 'WPF/PresentationFramework.dll')), ('/r:' + (Join-Path $framework 'WPF/PresentationCore.dll')),
         ('/r:' + (Join-Path $framework 'WPF/UIAutomationClient.dll')), ('/r:' + (Join-Path $framework 'WPF/UIAutomationTypes.dll')), ('/r:' + (Join-Path $framework 'WPF/WindowsBase.dll')),
+        # Windows' own record of data used per app (Windows.Networking) and the names of Store apps (Windows.Management).
+        ('/r:' + (Join-Path $framework 'System.Runtime.dll')), ('/r:' + (Join-Path $framework 'System.Runtime.InteropServices.WindowsRuntime.dll')),
+        ('/r:' + (Join-Path $metadata 'Windows.Foundation.winmd')), ('/r:' + (Join-Path $metadata 'Windows.Networking.winmd')), ('/r:' + (Join-Path $metadata 'Windows.ApplicationModel.winmd')), ('/r:' + (Join-Path $metadata 'Windows.Management.winmd')),
         ('/win32manifest:' + (Join-Path $PSScriptRoot 'app.manifest')),
         # What's new is read from CHANGELOG.md, the one source, carried inside the app.
         ('/resource:' + (Join-Path $PSScriptRoot 'CHANGELOG.md') + ',CHANGELOG.md'))
