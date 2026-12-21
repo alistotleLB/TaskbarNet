@@ -62,7 +62,8 @@ TaskbarNet puts the six numbers that answer most of those questions where you ca
 2. **Read the numbers.** Top row: upload speed, CPU, RAM. Bottom row: download speed, GPU, VRAM. A number turns amber when it is high (80% or more) and red when it is very high (92% or more).
 3. **Point at a number** and wait half a second. A small popup shows the three apps using the most of it.
 4. **Drag the meter** left or right to move it. It will not cover your taskbar buttons.
-5. **Click or right-click the meter** for the menu: what to show, the text colour, starting with Windows, and About.
+5. **Right-click the meter** for the menu: what to show, the text colour, starting with Windows, and About.
+6. **Click the upload or download number** to see how much data your apps used, today and over the past week.
 
 Can't find it? Look for the small TaskbarNet icon by the clock (it may be under the **^** arrow). Point at it to see all six numbers, or to read why the meter is hidden.
 
@@ -76,7 +77,7 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
 </p>
 
 - **Find the app eating your internet.** Point at upload or download to see the top three apps by speed. Windows only shares this with administrators, so right-click the meter and choose **Show which apps use the network...** once. Tick the box to keep it that way every time you sign in.
-- **See which apps used the most data.** Choose **Data used by apps...** in the menu. It shows the three apps that downloaded the most and the three that uploaded the most, and how much each used: today since midnight, and each of the seven days before. This needs no administrator rights.
+- **See which apps used the most data.** Click the upload or download number, or choose **Data used by apps...** in the menu. It shows the three apps that downloaded the most and the three that uploaded the most, and how much each used: today since midnight, and each of the seven days before. This needs no administrator rights.
 - **Keep free data apart.** Some internet plans don't count data at certain hours, for example from 11 pm to 7 am. Choose **Set free hours...** in that window, and data from those hours shows in a paler colour with its own total.
 - **See today's data.** The upload and download popups also show how much you have downloaded and uploaded today.
 - **Check your graphics card.** Point at GPU to see the card's name and, on NVIDIA cards, how hot it is.

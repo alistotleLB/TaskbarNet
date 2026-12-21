@@ -1040,6 +1040,7 @@ public sealed class DayUse {
     [XmlIgnore] public List<AppUse> MostDown = new List<AppUse>(), MostUp = new List<AppUse>();   // at most three each, biggest first
     public string FreeHours = "";       // the hours that FreeDown and FreeUp are about, such as "23-7"; "" = not looked at
     public long FreeDown, FreeUp;       // the part of Down and Up that was moved in those hours
+    [XmlIgnore] public DateTime ReadAt; // today only: when Windows was asked for these figures
     [XmlIgnore] public bool Partial;    // not every connection answered: shown as such, asked for again, never saved
     internal void Pick() {
         MostDown = Apps.Where(a => a.Down >= 1000).OrderByDescending(a => a.Down).ThenBy(a => a.Name, StringComparer.Ordinal).Take(3).ToList();
@@ -1052,7 +1053,7 @@ public sealed class DayUse {
         if (gone.Count == 0) return this;
         string hours = FreeHours;
         DayUse rest = new DayUse();
-        rest.Day = Day; rest.Partial = Partial;
+        rest.Day = Day; rest.Partial = Partial; rest.ReadAt = ReadAt;
         rest.Down = Math.Max(0, Down - gone.Sum(a => a.OfDown)); rest.Up = Math.Max(0, Up - gone.Sum(a => a.OfUp));
         rest.FreeDown = Math.Min(rest.Down, Math.Max(0, FreeDown - gone.Sum(a => a.FreeDown))); rest.FreeUp = Math.Min(rest.Up, Math.Max(0, FreeUp - gone.Sum(a => a.FreeUp)));
         rest.FreeHours = FreeHours == hours ? hours : "";   // the free part was being changed meanwhile: not known yet
@@ -1083,6 +1084,7 @@ public static class DataRecord {
     static readonly XmlSerializer Xml = new XmlSerializer(typeof(DayUseFile));
     static readonly Dictionary<string, string> names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     static List<DayUse> kept;
+    static volatile DayUse[] shelf = new DayUse[0];   // what "kept" holds, to be read without waiting for a reading that is under way
     static bool unsaved;      // something in "kept" is not in this copy's own file yet
     static long trafficAt, silentAt;   // when Windows last reported any traffic, and when it last had none for a whole week
     static volatile DayUse today;
@@ -1125,6 +1127,7 @@ public static class DataRecord {
             DayUse fresh = Read(now.Date, now);
             if (Worse(fresh, known)) return known;
             AddFree(fresh, now.Date, now);
+            fresh.ReadAt = now;
             today = fresh; Interlocked.Exchange(ref todayAt, Stopwatch.GetTimestamp());
             return fresh;
         }
@@ -1182,27 +1185,49 @@ public static class DataRecord {
     }
     // A day can be read for good once it is over and Windows has had a moment to write down its last minutes.
     internal static bool Over(DateTime day, DateTime now) { return now >= day.Date.AddDays(1).AddMinutes(3); }
+    // What is in memory already, today last: at once, also while Windows is being asked. A day that is not there is null.
+    internal static DayUse[] Known(DateTime newest) {
+        DayUse[] have = shelf, days = new DayUse[PastDays + 1];
+        for (int i = 0; i < PastDays; i++) days[i] = have.FirstOrDefault(d => d.Day == Key(newest.Date.AddDays(i - PastDays)));
+        DayUse now = Today;
+        if (now != null && now.Day == Key(newest)) days[PastDays] = now;
+        return days;
+    }
+    // Opens the saved days, if that has not been done yet. Doesn't wait: whoever holds the gate is doing it already.
+    internal static void Open(string saveTo, IEnumerable<string> places) {
+        if (!Monitor.TryEnter(gate)) return;
+        try { LoadKept(saveTo, places); } finally { Monitor.Exit(gate); }
+    }
+    static void LoadKept(string saveTo, IEnumerable<string> places) {
+        if (kept == null) { kept = Load(places); unsaved = kept.Count > Load(new[] { saveTo }).Count; }   // days that only the other way of running had saved
+        shelf = kept.ToArray();
+    }
     // The seven days before "newest" (today), newest first; a day that could not be read is null. Days not kept yet are read,
-    // and saved once they are over and every connection answered.
-    public static DayUse[] Past(string saveTo, IEnumerable<string> places, DateTime newest) {
+    // and saved once they are over and every connection answered. "each" hears of every day that had to be asked for, as soon as
+    // it is there: a whole week takes Windows several seconds.
+    public static DayUse[] Past(string saveTo, IEnumerable<string> places, DateTime newest, Action<DayUse[]> each = null) {
         lock (gate) {
             DateTime now = Now();
-            if (kept == null) { kept = Load(places); unsaved = kept.Count > Load(new[] { saveTo }).Count; }   // days that only the other way of running had saved
+            LoadKept(saveTo, places);
             bool missed = false;
             DayUse[] result = new DayUse[PastDays];
             for (int i = 0; i < PastDays; i++) {
                 DateTime day = newest.Date.AddDays(-1 - i);
                 DayUse found = kept.FirstOrDefault(d => d.Day == Key(day));
+                bool asked = false;
                 if (found == null) {
                     try { found = Read(day, day.AddDays(1)); } catch (Exception) { }
                     if (found != null && !found.Partial && Over(day, now)) { kept.Add(found); unsaved = true; }
+                    asked = found != null;
                 }
                 bool isKept = found != null && kept.Contains(found);
-                if (AddFree(found, day, day.AddDays(1)) && isKept) unsaved = true;
+                if (AddFree(found, day, day.AddDays(1))) { asked = true; if (isKept) unsaved = true; }
                 if (Over(day, now) && (!isKept || (freeHours.Length > 0 && found.FreeHours != freeHours))) missed = true;
                 result[i] = found;
+                if (asked && each != null) each((DayUse[])result.Clone());
             }
             if (Prune(kept, now)) unsaved = true;
+            shelf = kept.ToArray();
             if (unsaved && Save(saveTo, kept)) unsaved = false;
             missedAt = missed ? Stopwatch.GetTimestamp() : 0;
             return result;
@@ -1229,7 +1254,7 @@ public static class DataRecord {
         }
     }
     // Self-test: as if the app had just started.
-    internal static void Forget() { lock (gate) { kept = null; unsaved = false; trafficAt = silentAt = 0; today = null; missedAt = 0; finished.Clear(); } }
+    internal static void Forget() { lock (gate) { kept = null; shelf = new DayUse[0]; unsaved = false; trafficAt = silentAt = 0; today = null; missedAt = 0; finished.Clear(); } }
     internal static bool Prune(List<DayUse> days, DateTime now) {
         string first = Key(now.Date.AddDays(-PastDays)), last = Key(now.Date.AddDays(-1));
         return days.RemoveAll(d => string.CompareOrdinal(d.Day, first) < 0 || string.CompareOrdinal(d.Day, last) > 0) > 0;
@@ -2407,7 +2432,7 @@ public sealed class DialogRow {
 // Every message the app shows, in one place, so the words can be read, tested and photographed together.
 public static class Say {
     public static DialogText SaveFailed(string details) { return new DialogText("Couldn't save your settings", "They will work until TaskbarNet closes.", details); }
-    public static DialogText AdminFirst() { return new DialogText("Administrator rights needed", "Click the meter and choose Show which apps use the network, then try again.", null); }
+    public static DialogText AdminFirst() { return new DialogText("Administrator rights needed", "Right-click the meter and choose Show which apps use the network, then try again.", null); }
     // "Show which apps use the network…" (audit finding 5): one step in place of two trips through the menu. Only the
     // installed copy may start as administrator at every sign-in, so only it offers to keep it that way.
     public const string KeepAdmin = "Keep it this way each time I sign in";
@@ -2428,7 +2453,7 @@ public static class Say {
         return text;
     }
     // The popup for upload or download, without administrator rights: two plain lines at normal brightness.
-    public const string AdminNote = "Per-app network needs administrator rights.\nClick the meter to turn it on.";
+    public const string AdminNote = "Per-app network needs administrator rights.\nRight-click the meter to turn it on.";
     public static DialogText StartupFailed(bool turningOff, string details) { return new DialogText(turningOff ? "Couldn't turn off Start with Windows" : "Couldn't set TaskbarNet to start with Windows", "Try again, or restart your PC first.", details); }
     // A portable copy was asked to start as administrator: say why not, and where the installer is. First button = get it.
     public static DialogText AdminNeedsInstall() {
@@ -3297,13 +3322,17 @@ public sealed class DataWindow : Form {
     internal static void FromRecord(Action<DayUse[], DateTime, bool> show, string saveTo, IEnumerable<string> places) {
         // Everything in one round is about the same date. If midnight passes during it, it starts again with the new one.
         for (int round = 0; ; round++) {
-            DayUse[] days = new DayUse[DayChart.Columns];
             DateTime newest = DataRecord.Now().Date;
+            // First what is known already: asking Windows takes a second or so, and for days that are not kept yet several.
+            DataRecord.Open(saveTo, places);
+            DayUse[] days = DataRecord.Known(newest);
+            if (days.Any(d => d != null)) show((DayUse[])days.Clone(), newest, false);
             DayUse now;
             try { now = DataRecord.ReadToday(30); } catch (Exception) { now = DataRecord.Today; }   // the last good figures, if there are any
             if (now != null && now.Day == DataRecord.Key(newest)) days[DayChart.Columns - 1] = now;
             show((DayUse[])days.Clone(), newest, false);
-            try { DayUse[] past = DataRecord.Past(saveTo, places, newest); for (int i = 0; i < past.Length; i++) days[DayChart.Columns - 2 - i] = past[i]; } catch (Exception) { }
+            Action<DayUse[]> fill = delegate(DayUse[] past) { for (int i = 0; i < past.Length; i++) if (past[i] != null) days[DayChart.Columns - 2 - i] = past[i]; };
+            try { fill(DataRecord.Past(saveTo, places, newest, delegate(DayUse[] sofar) { fill(sofar); show((DayUse[])days.Clone(), newest, false); })); } catch (Exception) { }
             if (round == 0 && DataRecord.Now().Date != newest) continue;
             show(days, newest, true);
             return;
@@ -3468,6 +3497,11 @@ public sealed class DataWindow : Form {
     internal ContextMenuStrip OpenMenu { get { return openMenu; } }   // self-test
     DayUse Day { get { return chart.Days[chart.Selected]; } }
     string DayTitle { get { DateTime last = chart.Newest, day = last.AddDays(chart.Selected - DayChart.Columns + 1); return day == last ? "Today" : day.ToString("dddd d MMMM", CultureInfo.InvariantCulture); } }
+    // When Windows was last asked for today's figures; "" = not yet. A refresh that failed leaves the old time with the old figures.
+    internal string UpdatedText { get {
+        DayUse now = whole[DayChart.Columns - 1];
+        return now == null || now.ReadAt == DateTime.MinValue ? "" : "Last updated " + now.ReadAt.ToString("h:mm", CultureInfo.InvariantCulture) + (now.ReadAt.Hour < 12 ? " am" : " pm");
+    } }
     string StateText { get { return reading || !readOnce ? "reading Windows' record…" : "Windows' record of this day couldn't be read."; } }
     internal static string Amounts(DayUse day) { return Meter.DataAmount(day.Down) + " down, " + Meter.DataAmount(day.Up) + " up"; }
     // An answer that some connection is missing from is shown, but never as if it were the whole.
@@ -3483,7 +3517,7 @@ public sealed class DataWindow : Form {
         DayUse day = Day;
         again.Visible = CanRetry;
         chart.Finished = readOnce && !reading; chart.Invalidate();
-        string words = DayTitle + ": " + (day == null ? StateText : Whole(day) + ". " + (chart.FreeHours.Length > 0 ? FreeText(day) + ". " : "") + "Downloaded most: " + Spoken(day.MostDown, false) + ". Uploaded most: " + Spoken(day.MostUp, true) + ".") + (leftOut.Count > 0 ? " Left out: " + string.Join(", ", leftOut.ToArray()) + "." : "");
+        string words = DayTitle + ": " + (day == null ? StateText : Whole(day) + ". " + (chart.FreeHours.Length > 0 ? FreeText(day) + ". " : "") + "Downloaded most: " + Spoken(day.MostDown, false) + ". Uploaded most: " + Spoken(day.MostUp, true) + ".") + (leftOut.Count > 0 ? " Left out: " + string.Join(", ", leftOut.ToArray()) + "." : "") + (UpdatedText.Length > 0 ? " " + UpdatedText + "." : "");
         chart.AccessibleDescription = words;
         // A screen reader is told when another day is chosen, when a day turns out readable or not, and when the free hours
         // change; not each minute that today's figures grow. Asked for the value, it always gets the newest figures.
@@ -3547,6 +3581,8 @@ public sealed class DataWindow : Form {
         if (mark == null || mark.Width != S(16)) { if (mark != null) mark.Dispose(); mark = AppIcon.Draw(S(16)); }
         g.DrawImageUnscaled(mark, pad, S(20));
         TextRenderer.DrawText(g, "TaskbarNet", smallFont, new Rectangle(pad + S(24), S(16), S(200), S(24)), dim, left);
+        int updated = Wide(UpdatedText, smallFont);
+        TextRenderer.DrawText(g, UpdatedText, smallFont, new Rectangle(Width - pad - updated, S(16), updated, S(24)), dim, One | TextFormatFlags.VerticalCenter);
         TextRenderer.DrawText(g, Heading, headFont, new Rectangle(pad, S(52), S(320), line), ink, left);
         // Beside the heading: which half is which and, with free hours set, what their see-through colour means.
         int x = Width - pad;
@@ -3690,6 +3726,7 @@ public sealed class DataWindow : Form {
             }
             foreach (AppUse app in day.Apps) { app.OfDown = app.Down; app.OfUp = app.Up; app.FreeDown = (long)(app.Down * freeDown[i] * 1e9 / day.Down); app.FreeUp = (long)(app.Up * freeUp[i] * 1e9 / day.Up); }
             day.Pick();
+            if (i == days.Length - 1) day.ReadAt = newest.Date.AddHours(16).AddMinutes(32);
             DataRecord.SetFree(day, "23-7", (long)(freeDown[i] * 1e9), (long)(freeUp[i] * 1e9));
             return day;
         }).ToArray();
@@ -3938,7 +3975,8 @@ public class Meter : Form {
             RefreshAdapters();
             if (isAdmin) ThreadPool.QueueUserWorkItem(delegate { try { NetworkTrace.StopLeftover(); } catch (Exception) { } });
         }
-        // A left click opens the menu, like a right click. Pressing and moving drags the meter (unless its position is locked);
+        // A left click on the upload or download number opens "Data used by apps"; anywhere else it opens the menu, like a right
+        // click (see Clicked). Pressing and moving drags the meter (unless its position is locked);
         // it only counts as a drag once the pointer has moved as far as Windows' own drag distance.
         MouseDown += delegate(object sender, MouseEventArgs e) {
             if (e.Button != MouseButtons.Left) return;
@@ -3955,7 +3993,7 @@ public class Meter : Form {
             bool click = pressed && !moved;
             if (dragging) { dragging = false; Capture = false; Cursor = Cursors.Default; if (moved) { MyOffset = Left - anchorX; SaveSettings(); } }
             pressed = false; moved = false;
-            if (click && ContextMenuStrip != null) ContextMenuStrip.Show(this, PointToClient(Cursor.Position));
+            if (click) Clicked(Cursor.Position);
         };
         MouseLeave += delegate { PointAt(-1); };
         timer.Interval = settings.Interval;
@@ -4544,6 +4582,7 @@ public class Meter : Form {
         window.FreeChanged = SetFreeHours;
         window.SetLeftOut(settings.LeftOut);
         window.LeftOutChanged = SetLeftOut;
+        window.SetDays(DataRecord.Known(DataRecord.Now().Date), DataRecord.Now().Date, false);   // opens with the figures that are known already; Windows is asked for newer ones right after
         return window;
     }
     // An ordinary window and not a dialog: it may stay open, and a dialog would keep the mouse from the meter all that time.
@@ -4738,7 +4777,7 @@ public class Meter : Form {
         DayUse known = DataRecord.Today;
         List<string> leftOut = settings.LeftOut;
         DayUse shown = known == null ? null : known.Without(leftOut);
-        string lead = shown == known ? "Today: " : "Today without " + DataWindow.Few(leftOut) + ": ";
+        const string lead = "Today: ";   // without the apps that are left out; the data window names them (Ali, 2026-12-20: not here)
         long up, down;
         lock (SettingsXml) {
             bool current = settings.UsageDate == DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
@@ -4822,6 +4861,14 @@ public class Meter : Form {
     }
     internal static Func<Point> Pointer = delegate { return Cursor.Position; };   // a test points without moving the real mouse
     internal HoverCard Card { get { return card; } }
+    bool hushed;   // the number was clicked: no popup over the window that opened, until the pointer moves to another number or away
+    internal bool OpensData(Point at) { return CellVisible(0) && HitCell(at) < 2; }
+    internal void Clicked(Point at) {
+        if (!OpensData(at)) { if (ContextMenuStrip != null) ContextMenuStrip.Show(this, PointToClient(at)); return; }
+        hushed = true; hoverCell = HitCell(at); hoverGeneration++; cardShown = false; querying = false;
+        if (card.Visible) card.Hide();
+        (primary ?? this).ShowDataWindow();
+    }
     internal void HoverTick() {
         long now = Stopwatch.GetTimestamp();
         if (noticeUntil != 0) {
@@ -4833,12 +4880,13 @@ public class Meter : Form {
         Point at = Pointer();
         if (Visible && IsHandleCreated && !menuOpen && !dragging && settings.HoverDetails && Bounds.Contains(at)) cell = HitCell(at);
         if (cell != hoverCell) {
-            hoverCell = cell; hoverSince = now; hoverGeneration++; cardShown = false; querying = false;
+            hushed = false; hoverCell = cell; hoverSince = now; hoverGeneration++; cardShown = false; querying = false;
             if (card.Visible) card.Hide();
             if (cell < 0) hoverTimer.Stop();
             return;
         }
         if (cell < 0) { hoverTimer.Stop(); return; }
+        if (hushed) return;
         if (!cardShown) {
             if (now - hoverSince < Stopwatch.Frequency * 4 / 10) return;
             cardShown = true; lastQuery = 0;
@@ -5288,7 +5336,7 @@ public static class Tour {
         Action<string, int> add = delegate(string text, int target) { TourStep step = new TourStep(); step.Text = text; step.Target = target; steps.Add(step); };
         add("This is TaskbarNet. Top row: upload, processor, memory. Bottom row: download, graphics card, graphics memory.", WholeMeter);
         add("Point at any number to see the top three apps using it.", 1);
-        add("Click the meter for settings. Drag it to move it.", WholeMeter);
+        add("Right-click the meter for settings. Drag it to move it.", WholeMeter);
         add(iconTuckedAway ? "If the meter ever hides, TaskbarNet's icon under the ^ arrow still shows every number." : "If the meter ever hides, this icon by the clock still shows every number.", TrayIcon);
         if (!startsWithWindows) { add("Want it here every time you sign in?", WholeMeter); steps[steps.Count - 1].Question = true; }
         return steps;
@@ -5615,7 +5663,7 @@ public static class InstallerArt {
 }
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.4.1";
+    public const string Version = "1.4.2";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
@@ -6006,6 +6054,20 @@ static class Program {
             if (past.Any(d => d.Partial || d.Down != 24000000) || inFile() != 7 || DataRecord.MissedLately) return 29;
             asked = 0; DataRecord.Past(file, places, clock); DataRecord.Forget(); DataRecord.Past(file, places, clock);
             if (asked != 0) return 29;
+            // What is known is there without asking Windows; after a start the saved days come from the file. The window gets
+            // that first, then today, and the days that still have to be read one by one.
+            DataRecord.Forget();
+            if (DataRecord.Known(clock).Any(d => d != null)) return 29;
+            DataRecord.Open(file, places);
+            if (asked != 0 || DataRecord.Known(clock).Count(d => d != null) != 7 || DataRecord.Known(clock)[6].Day != "2026-12-19") return 29;
+            List<int> steps = new List<int>(); List<int> askedBy = new List<int>();
+            Action<DayUse[], DateTime, bool> note = delegate(DayUse[] days, DateTime day, bool last) { steps.Add(days.Count(d => d != null)); askedBy.Add(asked); };
+            DataWindow.FromRecord(note, file, places);
+            if (!steps.SequenceEqual(new[] { 7, 8, 8 }) || askedBy[0] != 0 || DataRecord.Known(clock)[7] != DataRecord.Today || DataRecord.Today.ReadAt != clock) return 29;
+            steps.Clear(); File.Delete(file); DataRecord.Forget();
+            DataWindow.FromRecord(note, file, places);
+            if (!steps.SequenceEqual(new[] { 1, 2, 3, 4, 5, 6, 7, 8, 8 }) || inFile() != 7) return 29;
+            DataRecord.Forget(); DataRecord.Open(file, places); asked = 0;
             // Today: a worse answer or none leaves the last good figures alone.
             if (DataRecord.ReadToday(0).Down != 10000000) return 29;
             complete = false; if (DataRecord.ReadToday(0).Partial || DataRecord.Today.Down != 10000000) return 29;
@@ -6115,6 +6177,9 @@ static class Program {
                 window.Show();
                 if (Native.GetForegroundWindow() == window.Handle) return 18;
                 if (c.Selected != 7 || !window.SpokenDay.StartsWith("Today: 6.8 GB down, 2.1 GB up. Downloaded most: Google Chrome 3.9 GB, Steam 1.6 GB, OneDrive 640 MB. Uploaded most: OneDrive 1.4 GB", StringComparison.Ordinal)) return 31;
+                // When the figures are from: in words, spoken, and drawn at the top right. A day without figures says nothing.
+                if (window.UpdatedText != "Last updated 4:32 pm" || !window.SpokenDay.EndsWith(" Last updated 4:32 pm.", StringComparison.Ordinal)) return 31;
+                using (Bitmap top = window.Snapshot()) if (!Enumerable.Range(500, 116).Any(px => Enumerable.Range(16, 24).Any(py => top.GetPixel(px, py).R > 100))) return 31;
                 Rectangle column = c.ColumnAt(4);
                 IntPtr at = new IntPtr(((column.Top + 60) << 16) | (column.Left + column.Width / 2));
                 SendMessageW(c.Handle, 0x0201, new IntPtr(1), at); SendMessageW(c.Handle, 0x0202, IntPtr.Zero, at);   // a left click
@@ -6157,7 +6222,7 @@ static class Program {
                 if (window.OpenMenu == null || window.OpenMenu.Items.Count != 1 || window.OpenMenu.Items[0].Text != "Leave out Steam") return 31;
                 window.OpenMenu.Items[0].PerformClick();
                 if (sent == null || string.Join(",", sent.ToArray()) != "Steam" || c.Tick >= coarse || window.AccessibleDescription != "Left out: Steam. Other home network data is included.") return 31;
-                if (!window.SpokenDay.StartsWith("Thursday 17 December: 6.0 GB down, 1.2 GB up. Downloaded most: Windows services 3.6 GB, Google Chrome 1.8 GB, Discord 60 MB", StringComparison.Ordinal) || !window.SpokenDay.EndsWith("Left out: Steam.", StringComparison.Ordinal)) return 31;
+                if (!window.SpokenDay.StartsWith("Thursday 17 December: 6.0 GB down, 1.2 GB up. Downloaded most: Windows services 3.6 GB, Google Chrome 1.8 GB, Discord 60 MB", StringComparison.Ordinal) || !window.SpokenDay.EndsWith("Left out: Steam. Last updated 4:32 pm.", StringComparison.Ordinal)) return 31;
                 window.SetDays(days, newest, true);   // a refresh brings whole days: Steam stays out
                 if (!window.SpokenDay.Contains("6.0 GB down")) return 31;
                 // An app that is small over the week is still in the menu on the day that lists it.
@@ -6724,7 +6789,9 @@ static class Program {
             } finally { Meter.Pointer = realPointer; HoverCard.Quiet = false; }
             // Code 23: the menu at Windows 11's size (14 px text, 32 px rows) at each scaling, and the keyboard while it is open.
             foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f }) if (!m.MenuFits(scale)) return 23;
-            // A left click opens the menu; only a move past Windows' drag distance is a drag. The main menu has no empty left column.
+            // A left click on upload or download opens "Data used by apps" (see code 31), on the other numbers the menu.
+            for (int cell = 0; cell < 6; cell++) if (m.CellVisible(cell) && m.OpensData(new Point(m.Left + m.CellCenterX(cell), m.Top + m.Height / 4 + (cell % 2) * m.Height / 2)) != (cell < 2)) return 23;
+            // Only a move past Windows' drag distance is a drag. The main menu has no empty left column.
             if (Meter.DragStarted(new Point(100, 100), new Point(101, 100)) || !Meter.DragStarted(new Point(100, 100), new Point(130, 100)) || m.RightClickMenu.ShowImageMargin) return 23;
             foreach (ToolStripDropDownCloseReason reason in Enum.GetValues(typeof(ToolStripDropDownCloseReason)))
                 if (Meter.HandBack(reason, true, true) != (reason != ToolStripDropDownCloseReason.AppFocusChange) || Meter.HandBack(reason, false, true) || Meter.HandBack(reason, true, false)) return 23;
@@ -6749,7 +6816,17 @@ static class Program {
             wayOut.Interval = 2000; wayOut.Tick += delegate { wayOut.Stop(); if (m.OpenData != null) m.OpenData.Close(); };
             string hoursBefore = DataRecord.FreeHours;
             try {
-                wayOut.Start(); m.ShowDataWindow(); wayOut.Stop();
+                wayOut.Start();
+                if (m.CellVisible(0)) {   // a click on the download number; no popup over the window while the pointer stays there
+                    Func<Point> pointer = Meter.Pointer; HoverCard.Quiet = true;
+                    try {
+                        Meter.Pointer = delegate { return new Point(m.Left + m.CellCenterX(1), m.Top + m.Height * 3 / 4); };
+                        m.Clicked(Meter.Pointer());
+                        for (int i = 0; i < 12; i++) { Thread.Sleep(60); m.HoverTick(); }
+                        if (m.Card.Visible) return 31;
+                    } finally { Meter.Pointer = pointer; HoverCard.Quiet = false; m.HoverTick(); }
+                } else m.ShowDataWindow();
+                wayOut.Stop();
                 DataWindow open = m.OpenData;
                 if (open == null || !open.Visible || !IsWindowEnabled(m.Handle) || open.FreeChanged == null || open.LeftOutChanged == null) return 31;
                 if (Native.GetForegroundWindow() == open.Handle) return 18;
@@ -6764,16 +6841,18 @@ static class Program {
                 try {
                     DataRecord.Forget(); DataRecord.ReadToday(0);
                     if (!m.TodayText().StartsWith("Today: 987000.0 GB down", StringComparison.Ordinal)) return 31;
-                    // An app that is left out is not in the popup's total either, and the total says so; the meter's own count never stands in for it.
+                    // The window opens with the figures that are known already, before Windows is asked again.
+                    using (DataWindow ready = m.MakeDataWindow()) if (!ready.SpokenDay.StartsWith("Today: 987000.0 GB down", StringComparison.Ordinal) || ready.UpdatedText.Length == 0) return 31;
+                    // An app that is left out is not in the popup's total either; the meter's own count never stands in for it.
                     m.SetLeftOut(new List<string> { "one" });
-                    if (m.TodayText() != "Today without one: 0 KB down, 0 KB up") return 31;
+                    if (m.TodayText() != "Today: 0 KB down, 0 KB up") return 31;
                     DataRecord.Forget();
                     if (!m.TodayText().StartsWith("Today, all apps: ", StringComparison.Ordinal)) return 31;
                     m.SetLeftOut(new List<string>());
                     DataRecord.Forget(); m.Count(5000000, 1000000); whole = false; moved = 2000000; DataRecord.ReadToday(0);
                     if (m.TodayText().StartsWith("Today: 2 MB down", StringComparison.Ordinal)) return 31;
                     m.SetLeftOut(new List<string> { "one" });
-                    if (m.TodayText() != "Today without one: 0 KB down, 0 KB up (may be incomplete)") return 31;
+                    if (m.TodayText() != "Today: 0 KB down, 0 KB up (may be incomplete)") return 31;
                     m.SetLeftOut(new List<string>());
                     moved = 90000000; DataRecord.ReadToday(0);   // more than the meter counted, but a connection is missing: it says so
                     if (m.TodayText() != "Today: 90 MB down, 0 KB up (may be incomplete)") return 31;

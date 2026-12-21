@@ -2,6 +2,14 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.4.2 (21 December 2026)
+
+- Click for data: a left click on the upload or download number opens Data used by apps. Right-click the meter for the menu.
+- Data used by apps opens faster: it shows the figures it already has at once, then brings them up to date.
+- Last updated: the window now says when its figures were last read.
+- A shorter popup: today's total no longer names the apps you left out.
+- General performance and stability improvements.
+
 ## 1.4.1 (20 December 2026)
 
 - What's new shows everything: if you skipped a few versions, you now see the changes of each one, before and after updating.
