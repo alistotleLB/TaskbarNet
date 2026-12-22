@@ -45,6 +45,70 @@ public static class TaskbarSpace {
     }
 }
 
+// What is known about one taskbar's buttons, and when Explorer may be asked again. Explorer answers on the thread that
+// runs its taskbar, so it is asked sparingly: every 2.5 s when nothing happens, at most twice a second per taskbar when
+// windows open and close or the taskbar moves, and down to every 2.5 s again while it gives no answer, whatever happens.
+// Times are in milliseconds, handed in by the caller.
+public sealed class TaskbarLayout {
+    internal const long Idle = 2500, Gap = 500, Stale = 30000;
+    readonly object gate = new object();
+    IntPtr current;
+    Rectangle bounds, askedFor;
+    Rectangle[] controls;
+    long asked = long.MinValue, readAt;
+    int failures, round = 1;
+    bool busy, wanted;
+    public void Want() { lock (gate) wanted = true; }
+    public bool Known { get { lock (gate) return controls != null; } }
+    public Rectangle[] Latest { get { lock (gate) return controls; } }
+    // The taskbar went away: nothing known about it may be used again, nor an answer that is still on its way.
+    public void Forget() { lock (gate) ForgetLocked(); }
+    void ForgetLocked() { round++; controls = null; busy = false; failures = 0; current = IntPtr.Zero; }
+    // The number to hand to End when Explorer should be asked now; 0 = not now.
+    public int Begin(IntPtr taskbar, Rectangle bar, long now) {
+        lock (gate) {
+            if (taskbar != current) { ForgetLocked(); current = taskbar; }
+            if (bar != askedFor) { askedFor = bar; wanted = true; }   // an auto-hidden taskbar slides in, or the screen changes
+            if (busy) return 0;
+            long wait = failures > 0 ? Math.Min(Idle, Gap << Math.Min(failures, 4)) : wanted || controls == null ? Gap : Idle;
+            if (asked != long.MinValue && now - asked < wait) return 0;
+            wanted = false; asked = now; busy = true;
+            return round;
+        }
+    }
+    // Explorer's answer; null or empty = none. An answer about a taskbar that is gone by now is dropped.
+    public void End(int scan, Rectangle bar, Rectangle[] found, long now) {
+        lock (gate) {
+            if (scan != round) return;
+            busy = false;
+            if (found == null || found.Length == 0) { failures++; return; }
+            failures = 0; controls = found; bounds = bar; readAt = now;
+        }
+    }
+    // Explorer can stop answering while one of its menus is open, so the last answer stays in use for a while.
+    public Rectangle[] For(IntPtr taskbar, Rectangle bar, long now) {
+        lock (gate) {
+            if (controls == null || taskbar != current || bar != bounds) return null;
+            bool silent = failures >= 3 || (busy && now - asked > Stale);   // no answers, or one question hanging
+            return silent && now - readAt > Stale ? null : controls;
+        }
+    }
+}
+// When the meter's window must be made again. If Explorer ends while Start is open, Windows leaves the meter in Start's
+// window layer without an owner, and refuses to tie that window to the new taskbar: only a new window can be. One refusal
+// proves nothing (the taskbar changes layers whenever Start opens), so it has to last, and it is not tried without end.
+public sealed class Attachment {
+    internal const long Lasting = 2000, Pause = 30000;
+    long since = long.MinValue, last = long.MinValue;
+    public bool Renew(bool attached, long now) {
+        if (attached) { since = long.MinValue; return false; }
+        if (since == long.MinValue) since = now;
+        if (now - since < Lasting || (last != long.MinValue && now - last < Pause)) return false;
+        last = now; since = long.MinValue;
+        return true;
+    }
+}
+
 // Rectangles of the taskbar's buttons and boxes, read through Windows' native UI Automation (COM) interface.
 // The managed System.Windows.Automation client leaked native memory on every scan (about 20 MB an hour,
 // 2 GB after four days; measured 2026-11-21), and neither a cache request nor forced garbage collection
@@ -308,6 +372,15 @@ static class Native {
         if (IntPtr.Size == 8) SetWindowLongPtr64(window, -8, owner);
         else SetWindowLong32(window, -8, owner.ToInt32());
     }
+    // Ties the window to its owner if it isn't yet. False = Windows refused.
+    public static bool Attach(IntPtr window, IntPtr owner) {
+        if (GetWindow(window, 4) == owner) return true;
+        SetOwner(window, owner);
+        return GetWindow(window, 4) == owner;
+    }
+    // On top of everything, without moving, sizing or activating it. 0x0200 (no owner z-order) matters: the meter's owner is
+    // Explorer's taskbar, and without it every raise pulled the taskbar to the front as well.
+    public static void Raise(IntPtr window) { SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200 | 0x0400); }
     [StructLayout(LayoutKind.Sequential)] public struct Position { public int X, Y; public Position(int x, int y) { X=x; Y=y; } }
     [StructLayout(LayoutKind.Sequential)] public struct Dimensions { public int Width, Height; public Dimensions(int w, int h) { Width=w; Height=h; } }
     [StructLayout(LayoutKind.Sequential, Pack=1)] public struct Blend { public byte Operation, Flags, Alpha, Format; }
@@ -4001,13 +4074,10 @@ public class Meter : Form {
     readonly System.Windows.Forms.Timer menuWatch = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer layoutTimer = new System.Windows.Forms.Timer();
-    readonly object layoutLock = new object();
-    Rectangle[] occupied = null;
-    IntPtr layoutOwner;
-    Rectangle layoutBounds;
-    int scanning;
-    volatile bool forceScan;
-    long lastScanAt;
+    readonly TaskbarLayout layout = new TaskbarLayout();
+    readonly Attachment attachment = new Attachment();
+    internal static Func<IntPtr, IntPtr, bool> Attach = Native.Attach;   // a test makes it refuse
+    static long Milliseconds { get { return (long)(Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency); } }
     readonly NotifyIcon tray = new NotifyIcon();
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly FluentMenuRenderer fluent = new FluentMenuRenderer();
@@ -4178,11 +4248,12 @@ public class Meter : Form {
         trayIconSize = size; trayIconLight = systemLightTaskbar;
         if (old != null) old.Dispose();
     }
+    readonly int startedAt = Environment.TickCount | 1;   // never 0, which reads as "not set"; the same for every window it makes
     protected override void OnHandleCreated(EventArgs e) {
         base.OnHandleCreated(e);
         if (primary != null) return;
         Native.SetProp(Handle, Native.MeterProperty, new IntPtr(1));
-        Native.SetProp(Handle, Native.StartedProperty, new IntPtr(Environment.TickCount | 1));   // never 0, which reads as "not set"
+        Native.SetProp(Handle, Native.StartedProperty, new IntPtr(startedAt));
         // Lets a non-elevated "--exit" (for example from the build script) close a meter running as administrator.
         try { if (Native.ExitMessage != 0) Native.ChangeWindowMessageFilterEx(Handle, Native.ExitMessage, 1, IntPtr.Zero); } catch (Exception) { }
     }
@@ -5136,15 +5207,15 @@ public class Meter : Form {
         if (menuOpen) return;
         IntPtr taskbar = primary == null ? Native.FindWindow("Shell_TrayWnd", null) : ownTaskbar;
         Native.Rect r;
-        if (taskbar == IntPtr.Zero || !Native.GetWindowRect(taskbar, out r) || !Native.IsWindowVisible(taskbar)) { if (Visible) Hide(); placement = "Taskbar unavailable"; return; }
+        if (taskbar == IntPtr.Zero || !Native.GetWindowRect(taskbar, out r) || !Native.IsWindowVisible(taskbar)) { layout.Forget(); if (Visible) Hide(); placement = "Taskbar unavailable"; return; }
         Rectangle barBounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
-        ScanTaskbar(taskbar, barBounds);
         Screen screen = Screen.FromHandle(taskbar);
         Rectangle bounds = screen.Bounds;
         if (r.Bottom - r.Top > r.Right - r.Left) { if (Visible) Hide(); placement = "Vertical taskbar unsupported"; return; }
         // Explorer slides auto-hidden taskbars off screen; do not leave the meter floating on the desktop.
         int visibleHeight = Math.Min(r.Bottom, bounds.Bottom) - Math.Max(r.Top, bounds.Top);
         if (visibleHeight < 16) { if (Visible) Hide(); placement = "Taskbar hidden"; return; }
+        ScanTaskbar(taskbar, barBounds);
         // Hide for a fullscreen app on this monitor, but keep the meter over ordinary maximized windows.
         IntPtr foreground = Native.GetForegroundWindow(); uint pid;
         Native.GetWindowThreadProcessId(foreground, out pid);
@@ -5165,8 +5236,7 @@ public class Meter : Form {
         Native.Rect nr;
         int edge = notification != IntPtr.Zero && Native.GetWindowRect(notification, out nr) && nr.Left > r.Left ? nr.Left : r.Right - (int)((primary == null ? 235 : 120) * scale);
         int y = r.Top + ((r.Bottom - r.Top) - height) / 2;
-        Rectangle[] controls;
-        lock (layoutLock) controls = layoutOwner == taskbar && layoutBounds == barBounds ? occupied : null;
+        Rectangle[] controls = layout.For(taskbar, barBounds, Milliseconds);
         if (controls == null) { if (Visible) Hide(); placement = "Waiting for taskbar layout"; return; }
         List<Rectangle> obstacles = new List<Rectangle>(controls);
         // Keep the entire notification area free, including spaces between its buttons.
@@ -5179,7 +5249,9 @@ public class Meter : Form {
         if (Bounds != nextBounds) Bounds = nextBounds;
         // An owned top-level window stays above its owner when Explorer raises the taskbar.
         // Keep a separate layered window; do not reparent it into Explorer's child hierarchy.
-        if (Native.GetWindow(Handle, 4) != taskbar) Native.SetOwner(Handle, taskbar);
+        bool attached = Attach(Handle, taskbar);
+        // Never in the middle of a drag; a drag whose end was missed (the button is up again) doesn't count.
+        if ((!dragging || MouseButtons == MouseButtons.None) && attachment.Renew(attached, Milliseconds)) { MakeWindowAgain(); Attach(Handle, taskbar); }
         placement = "Primary taskbar overlay";
         // Redraw only when something visible changed (previously every 250 ms).
         RefreshTheme(Stopwatch.GetTimestamp());
@@ -5188,6 +5260,16 @@ public class Meter : Form {
         if (!Visible || renderKey != lastRenderKey) lastRenderKey = RenderLayered() ? renderKey : null;
         if (!Visible) Show();
         RaiseMeter();
+    }
+    // A new window for the same meter (see Attachment). Hidden first, so Place() draws and shows it the usual way.
+    void MakeWindowAgain() {
+        Program.TestLog("the meter's window is made again");
+        if (Visible) Hide();
+        if (dragging) Cursor = Cursors.Default;
+        dragging = pressed = moved = false;
+        RecreateHandle();
+        lastRenderKey = null;
+        hoverGeneration++; querying = false; lastQuery = 0;   // figures on their way to the old window may never arrive: measured again
     }
     // Asked 4 times a second while a full-screen app is in front, so the answer for the same program is remembered.
     static uint flyoutPid;
@@ -5210,7 +5292,7 @@ public class Meter : Form {
         Native.GetClassName(window, name, name.Capacity);
         string cls = name.ToString();
         if (eventType != 3 && cls != "ForegroundStaging" && cls != "Shell_TrayWnd" && cls != "Windows.UI.Core.CoreWindow" && cls != "#32768") return;
-        forceScan = true;
+        layout.Want();
         RaiseMeter();
         raiseFrom = Stopwatch.GetTimestamp(); raiseStep = 0;
         stackingTimer.Stop(); stackingTimer.Interval = RaiseSchedule[0]; stackingTimer.Start();
@@ -5221,36 +5303,26 @@ public class Meter : Form {
         // GW_HWNDPREV (3): nothing above us means we are already the top window, so there is nothing to do.
         if (Native.GetWindow(Handle, 3) == IntPtr.Zero) return;
         raiseCalls++;
-        Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0400);
+        Native.Raise(Handle);
     }
     void ScanTaskbar(IntPtr taskbar, Rectangle barBounds) {
-        // Explorer answers accessibility queries on its own UI thread, so scan about once a second,
-        // or immediately after a shell event.
-        long scanNow = Stopwatch.GetTimestamp();
-        // Every 2.5 s at most when nothing happens (was 0.7 s; each scan costs Explorer and this app ~18 ms).
-        // Shell events (a window opening, closing or taking focus) still trigger an immediate scan.
-        if (!forceScan && occupied != null && scanNow - lastScanAt < Stopwatch.Frequency * 5 / 2) return;
-        if (Interlocked.CompareExchange(ref scanning, 1, 0) != 0) return;
-        forceScan = false; lastScanAt = scanNow;
+        // Each scan costs Explorer and this app about 18 ms; TaskbarLayout decides when the next one is due.
+        int scan = layout.Begin(taskbar, barBounds, Milliseconds);
+        if (scan == 0) return;
         ThreadPool.QueueUserWorkItem(delegate {
-            try {
-                List<Rectangle> rects = TaskbarScan.Controls(taskbar, OwnPid);
-                // Explorer can suspend accessibility queries while its menus are open.
-                // Keep the previous usable geometry for this same taskbar and monitor.
-                if (rects.Count > 0) lock (layoutLock) {
-                    occupied = rects.ToArray(); layoutOwner = taskbar; layoutBounds = barBounds;
-                }
-            } catch (COMException) { }              // the usual answers of a busy Explorer: try again at the next scan
+            Rectangle[] found = null;
+            try { found = TaskbarScan.Controls(taskbar, OwnPid).ToArray(); }
+              catch (COMException) { }              // the usual answers of a busy Explorer: try again at the next scan
               catch (InvalidCastException) { }
               catch (InvalidOperationException) { }
               catch (Exception e) { Program.Trouble("taskbar scan", e); }   // anything else is recorded, and never ends the app
-            finally { Interlocked.Exchange(ref scanning, 0); }
+            finally { layout.End(scan, barBounds, found, Milliseconds); }
         });
     }
-    internal bool Settled { get { lock (layoutLock) return Visible && occupied != null; } }
+    internal bool Settled { get { return Visible && layout.Known; } }
     public bool VerifyLayout(int offset) {
         MyOffset = offset; Place();
-        Rectangle[] controls; lock (layoutLock) controls = occupied;
+        Rectangle[] controls = layout.Latest;
         return Visible && controls != null && !controls.Any(r => r.IntersectsWith(Bounds));
     }
     // One drawing surface per meter, kept between frames and rebuilt only when the size changes
@@ -5939,6 +6011,84 @@ static class Program {
         string said;
         int code = Meter.RunTool(Path.Combine(Environment.SystemDirectory, "PING.EXE"), "-n 8 127.0.0.1", 400, out said);
         if (code != -1 || waited.ElapsedMilliseconds > 4000) return 27;
+        return 0;
+    }
+    // Code 40: the meter goes easy on Explorer's taskbar.
+    static int TestTaskbarCare() {
+        IntPtr bar = new IntPtr(1), newBar = new IntPtr(2);
+        Rectangle place = new Rectangle(0, 1392, 2560, 48);
+        Rectangle[] some = { new Rectangle(10, 1392, 40, 48) }, none = new Rectangle[0];
+        // Nothing happens: every 2.5 s. Windows open and close all the time: twice a second, never more.
+        Func<bool, bool, int> asks = delegate(bool events, bool answers) {
+            TaskbarLayout one = new TaskbarLayout(); int count = 0;
+            for (long now = 0; now < 20000; now += 50) {
+                if (events) one.Want();
+                int scan = one.Begin(bar, place, now);
+                if (scan != 0) { count++; one.End(scan, place, answers ? some : none, now + 18); }
+            }
+            return count;
+        };
+        if (asks(false, true) != 8 || asks(true, true) != 40) return 40;
+        // No answers: at 0, 1 and 3 s, then every 2.5 s, whatever happens on the PC.
+        if (asks(false, false) != 9 || asks(true, false) != 9) return 40;
+        // One question at a time, and an event during it is not lost.
+        TaskbarLayout layout = new TaskbarLayout();
+        int first = layout.Begin(bar, place, 0);
+        layout.Want();
+        if (first == 0 || layout.Begin(bar, place, 9000) != 0) return 40;
+        layout.End(first, place, some, 9000);
+        int second = layout.Begin(bar, place, 9050);
+        if (second == 0 || layout.For(bar, place, 9050) != some || layout.For(newBar, place, 9050) != null || layout.For(bar, new Rectangle(0, 0, 9, 9), 9050) != null) return 40;
+        // Explorer restarts while that question is still open: the new taskbar is asked about at once (within the usual
+        // half second), and the late answer about the old one changes nothing.
+        if (layout.Begin(newBar, place, 9100) != 0 || layout.Known) return 40;
+        int third = layout.Begin(newBar, place, 9600);
+        if (third == 0 || third == second) return 40;
+        layout.End(second, place, some, 9700);
+        if (layout.Known || layout.Begin(newBar, place, 20000) != 0) return 40;
+        layout.End(third, place, some, 20000);
+        if (layout.For(newBar, place, 20000) != some) return 40;
+        layout.Forget();
+        if (layout.Known || layout.For(newBar, place, 20000) != null) return 40;
+        // The last answer stays in use while Explorer is silent, but not for good. A pause in asking is not silence.
+        layout = new TaskbarLayout(); layout.End(layout.Begin(bar, place, 0), place, some, 0);
+        if (layout.For(bar, place, 3600000) != some) return 40;
+        for (long now = 2500; now <= 40000; now += 250) {
+            int scan = layout.Begin(bar, place, now);
+            if (scan != 0) layout.End(scan, place, null, now);
+            if ((layout.For(bar, place, now) != null) != (now <= 30000)) return 40;
+        }
+        // The same when one question hangs, and the answer is welcome when it comes after all.
+        layout = new TaskbarLayout(); layout.End(layout.Begin(bar, place, 0), place, some, 0);
+        int hanging = layout.Begin(bar, place, 2500);
+        if (layout.For(bar, place, 32000) != some || layout.For(bar, place, 33000) != null) return 40;
+        layout.End(hanging, place, some, 34000);
+        if (layout.For(bar, place, 34000) != some) return 40;
+        // The taskbar slides in or changes size: asked again after half a second instead of 2.5.
+        layout = new TaskbarLayout(); layout.End(layout.Begin(bar, place, 0), place, some, 0);
+        if (layout.Begin(bar, place, 600) != 0 || layout.Begin(bar, new Rectangle(0, 1400, 2560, 48), 650) == 0) return 40;
+        // A new window only when the refusal lasts 2 s, and again only after half a minute.
+        Attachment tie = new Attachment(); List<long> made = new List<long>();
+        for (long now = 0; now < 70000; now += 250) if (tie.Renew(now < 5000 || now == 6000, now)) made.Add(now);
+        if (string.Join(",", made.Select(t => t.ToString(CultureInfo.InvariantCulture)).ToArray()) != "8250,38250,68250") return 40;
+        // Raising a window leaves the window it belongs to where it is. Three windows that are never shown.
+        NativeWindow owner = new NativeWindow(), owned = new NativeWindow(), other = new NativeWindow();
+        try {
+            foreach (NativeWindow window in new[] { owner, owned, other }) {
+                CreateParams p = new CreateParams();
+                p.Style = unchecked((int)0x80000000); p.ExStyle = 0x08000088; p.X = p.Y = -9000; p.Width = p.Height = 10;   // a popup: topmost, never active, no taskbar button
+                window.CreateHandle(p);
+            }
+            if (!Native.Attach(owned.Handle, owner.Handle) || Native.GetWindow(owned.Handle, 4) != owner.Handle) return 40;
+            Func<IntPtr, IntPtr, bool> above = delegate(IntPtr upper, IntPtr lower) {
+                for (int i = 0; i < 20000 && upper != IntPtr.Zero; i++) { upper = Native.GetWindow(upper, 2); if (upper == lower) return true; }
+                return false;
+            };
+            Native.Raise(other.Handle);
+            if (!above(other.Handle, owned.Handle) || !above(owned.Handle, owner.Handle)) return 40;
+            Native.Raise(owned.Handle);
+            if (!above(owned.Handle, other.Handle) || !above(other.Handle, owner.Handle)) return 40;
+        } finally { foreach (NativeWindow window in new[] { owned, other, owner }) if (window.Handle != IntPtr.Zero) window.DestroyHandle(); }
         return 0;
     }
     // What's new covers every version since the one the user has or had (code 33), before and after updating.
@@ -6904,6 +7054,19 @@ static class Program {
                 if (m.HitCell(centre) != cell) return 8;
             }
             if (!m.SurfaceMatches()) return 10;
+            // Code 40: Windows refuses to tie the meter's window to the taskbar, as after an Explorer crash. The meter gets a
+            // new window by itself, tied to the taskbar and complete; every check below then runs on that new window.
+            IntPtr stuck = m.Handle, began = Native.GetProp(stuck, Native.StartedProperty);
+            Func<IntPtr, IntPtr, bool> realAttach = Meter.Attach;
+            try {
+                Meter.Attach = delegate(IntPtr window, IntPtr owner) { return window != stuck && realAttach(window, owner); };
+                Stopwatch again = Stopwatch.StartNew();
+                while ((m.Handle == stuck || !m.Settled) && again.ElapsedMilliseconds < 15000) { Application.DoEvents(); Thread.Sleep(10); if (Native.GetForegroundWindow() == m.Handle) return 18; }
+                TestLog("new window after " + again.ElapsedMilliseconds + " ms");
+                if (m.Handle == stuck || !m.Settled || Native.IsWindow(stuck) || again.ElapsedMilliseconds < 1500) return 40;
+                if (Native.GetWindow(m.Handle, 4) != Native.FindWindow("Shell_TrayWnd", null) || Native.GetProp(m.Handle, Native.MeterProperty) == IntPtr.Zero || Native.GetProp(m.Handle, Native.StartedProperty) != began) return 40;
+                if ((Native.GetWindowLong(m.Handle, -20) & 0x8) == 0 || m.TopMost || !m.SurfaceMatches()) return 40;
+            } finally { Meter.Attach = realAttach; }
             // Code 22: a second copy finds this one and when it started (to stay silent at sign-in, speak when started by hand).
             int since;
             IntPtr ownStart = Native.GetProp(m.Handle, Native.StartedProperty);
@@ -7133,6 +7296,7 @@ static class Program {
             } finally { TourCard.Quiet = false; if (m.OpenTour != null) m.OpenTour.Close(); }
             int fixes = AuditFixesCheck();
             if (fixes == 0) fixes = TestNews();
+            if (fixes == 0) fixes = TestTaskbarCare();
             if (fixes != 0) return fixes;
             // Nothing in the whole test ran into the safety net (it would hide a real error from the test).
             if (Troubles != 0) { try { File.WriteAllText(args[1] + ".error.txt", "safety net: " + LastTrouble); } catch (Exception) { } return 27; }

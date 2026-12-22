@@ -1,4 +1,4 @@
-﻿# Proves that the newer self-test checks (18, 20 to 29, 31, 33) and the build guard can fail: each case is a copy of the source
+# Proves that the newer self-test checks (18, 20 to 29, 31, 33, 40) and the build guard can fail: each case is a copy of the source
 # with one deliberate mistake, built in a work folder, which must end with the expected code.
 param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'), [int]$Part = 1, [int]$Of = 1, [int]$Code = 0)
 # -Part 2 -Of 4 runs the second quarter of the cases, so four windows can share the work; -Code 29 runs only that check's cases.
@@ -42,7 +42,7 @@ $cases = @(
     @{ want = 21; name = 'a failed later check throws the waiting update away'; old = 'else if (result == Phase.Failed && Fetched()) result = Phase.Ready;'; new = '' },
     @{ want = 21; name = 'a portable copy does not say that it does not update itself'; old = " This is a portable copy: it tells you about a new version but doesn't update itself."; new = '' },
     @{ want = 22; name = 'a second copy at sign-in shows "already running"'; old = 'return meterFound && unchecked(now - startedAt) >= QuietStartMs;'; new = 'return meterFound;' },
-    @{ want = 22; name = 'the meter does not say when it started'; old = 'Native.SetProp(Handle, Native.StartedProperty, new IntPtr(Environment.TickCount | 1));'; new = '' },
+    @{ want = 22; name = 'the meter does not say when it started'; old = 'Native.SetProp(Handle, Native.StartedProperty, new IntPtr(startedAt));'; new = '' },
     @{ want = 22; name = 'a meter in the Start menu''s layer is not found'; old = 'public static List<IntPtr> TopWindows() {'; new = 'delegate bool Each(IntPtr w, IntPtr d); [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr d); public static List<IntPtr> TopWindows() { List<IntPtr> listed = new List<IntPtr>(); EnumWindows(delegate(IntPtr w, IntPtr d) { listed.Add(w); return true; }, IntPtr.Zero); if (listed.Count > 0) return listed;' },
     @{ want = 22; name = 'the search stops when a window closes meanwhile'; old = 'if (window == IntPtr.Zero && all.Count == before) break;'; new = 'break;' },
     @{ want = 23; name = 'menu rows stay at the old WinForms height'; old = 'extra = Math.Max(0, height - bare);'; new = 'extra = 6;' },
@@ -166,7 +166,20 @@ $cases = @(
     @{ want = 33; name = 'the scroll bar moves but the text stays'; old = 'bar.ValueChanged += delegate { sheet.Top = -bar.Value; };'; new = 'bar.ValueChanged += delegate { };' },
     @{ want = 33; name = 'an endless line holds up the window'; old = 'item.Length > 600 ? item.Substring(0, 600) + "…" : item'; new = 'item' },
     @{ want = 33; name = 'the closing line looks like part of the oldest version'; old = 'line.Kind == NewsLine.Sort.Closing ? Fluent.Dim(dark) : Fluent.Ink(dark)'; new = 'Fluent.Ink(dark)' },
-    @{ want = 33; name = 'a screen reader is not told the changes'; old = 'new[] { text.Body }.Concat(text.News.Select(line => line.Text))'; new = 'new[] { text.Body }' }
+    @{ want = 33; name = 'a screen reader is not told the changes'; old = 'new[] { text.Body }.Concat(text.News.Select(line => line.Text))'; new = 'new[] { text.Body }' },
+    @{ want = 40; name = 'raising the meter drags the taskbar along'; old = '0x0001 | 0x0002 | 0x0010 | 0x0200 | 0x0400); }'; new = '0x0001 | 0x0002 | 0x0010 | 0x0400); }' },
+    @{ want = 40; name = 'the meter stays loose after an Explorer crash'; old = '{ MakeWindowAgain(); Attach(Handle, taskbar); }'; new = '{ }' },
+    @{ want = 40; name = 'the new window is made at the first refusal'; old = 'if (now - since < Lasting || '; new = 'if (' },
+    @{ want = 40; name = 'the window is made again without end'; old = 'if (now - since < Lasting || (last != long.MinValue && now - last < Pause)) return false;'; new = 'if (now - since < Lasting) return false;' },
+    @{ want = 40; name = 'every window event asks Explorer at once'; old = 'if (asked != long.MinValue && now - asked < wait) return 0;'; new = 'if (!wanted && asked != long.MinValue && now - asked < wait) return 0;' },
+    @{ want = 40; name = 'an Explorer that does not answer is asked as often as ever'; old = 'long wait = failures > 0 ? '; new = 'long wait = failures > 99 ? ' },
+    @{ want = 40; name = 'an empty answer counts as an answer'; old = 'if (found == null || found.Length == 0) { failures++; return; }'; new = 'if (found == null) { failures++; return; }' },
+    @{ want = 40; name = 'a late answer about the old taskbar is used'; old = 'if (scan != round) return;'; new = '' },
+    @{ want = 40; name = 'the old layout is used on the new taskbar'; old = 'if (taskbar != current) { ForgetLocked(); current = taskbar; }'; new = 'current = taskbar;' },
+    @{ want = 40; name = 'an old layout is used for good'; old = 'return silent && now - readAt > Stale ? null : controls;'; new = 'return controls;' },
+    @{ want = 40; name = 'one question that hangs keeps an old layout alive'; old = ' || (busy && now - asked > Stale);'; new = ';' },
+    @{ want = 40; name = 'a taskbar that slides in waits for its turn'; old = 'askedFor = bar; wanted = true;'; new = 'askedFor = bar;' },
+    @{ want = 40; name = 'a new window makes the meter look freshly started'; old = 'new IntPtr(startedAt)'; new = 'new IntPtr(Environment.TickCount | 1)' }
 )
 $cases = @($cases | Where-Object { -not $Code -or $_.want -eq $Code })
 if ($Of -gt 1) { $all = $cases; $cases = @(for ($i = $Part - 1; $i -lt $all.Count; $i += $Of) { $all[$i] }) }
