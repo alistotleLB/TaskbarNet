@@ -199,6 +199,14 @@ public class Sampler {
         return new string[] { "virtual", "vethernet", "hyper-v", "vmware", "virtualbox", "tap-", "tunnel", "vpn", "wintun" }.Any(s.Contains);
     }
     public Rate Read(string selected) { lock (gate) return ReadCore(selected); }
+    internal static Counter Counted(IPInterfaceStatistics stats) { return new Counter(stats.BytesSent, stats.BytesReceived); }
+    // Adds what one adapter moved between two readings.
+    internal static void Add(Rate result, Counter old, Counter current, double elapsed) {
+        result.Up += Speed(old.Sent, current.Sent, elapsed);
+        result.Down += Speed(old.Received, current.Received, elapsed);
+        if (current.Sent >= old.Sent) result.BytesUp += current.Sent - old.Sent;
+        if (current.Received >= old.Received) result.BytesDown += current.Received - old.Received;
+    }
     Rate ReadCore(string selected) {
         Rate result = new Rate();
         double now = clock.Elapsed.TotalSeconds, elapsed = now - last;
@@ -222,14 +230,8 @@ public class Sampler {
             List<string> names = new List<string>();
             foreach (NetworkInterface n in chosen) {
                 try {
-                    IPInterfaceStatistics stats = n.GetIPStatistics();
-                    Counter current = new Counter(stats.BytesSent, stats.BytesReceived), old;
-                    if (previous.TryGetValue(n.Id, out old)) {
-                        result.Up += Speed(old.Sent, current.Sent, elapsed);
-                        result.Down += Speed(old.Received, current.Received, elapsed);
-                        if (current.Sent >= old.Sent) result.BytesUp += current.Sent - old.Sent;
-                        if (current.Received >= old.Received) result.BytesDown += current.Received - old.Received;
-                    }
+                    Counter current = Counted(n.GetIPStatistics()), old;
+                    if (previous.TryGetValue(n.Id, out old)) Add(result, old, current, elapsed);
                     previous[n.Id] = current;
                     seen.Add(n.Id); names.Add(n.Name);
                 } catch (NetworkInformationException) { result.Error = "Adapter counters unavailable"; chosenCache = null; }
@@ -749,7 +751,7 @@ public sealed class NetworkTrace {
         }
         return false;
     }
-    void OnRecord(IntPtr record) {
+    internal void OnRecord(IntPtr record) {
         try {
             // Kernel-Network events: 10/26 TCP send, 11/27 TCP receive, 42/58 UDP send, 43/59 UDP receive (IPv4/IPv6).
             int id = (ushort)Marshal.ReadInt16(record, 40);
@@ -2895,11 +2897,12 @@ public sealed class AppDialog : Form {
     protected override bool ShowWithoutActivation { get { return Quiet || Behind; } }
     protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; if (Quiet) c.ExStyle |= 0x08000000 | 0x80; return c; } }
     int S(float v) { return (int)Math.Round(v * scale); }
+    internal static Func<DialogText, int> Answer;   // the self-test answers in the user's place
     // Shows the dialog and waits for an answer: the number of the button chosen (0 = the main one).
     public static int Show(DialogText text, bool light) { return Show(text, light, null); }
     // opened: handed the dialog just before it appears, for a caller that changes its rows while it is open (About).
     public static int Show(DialogText text, bool light, Action<AppDialog> opened) {
-        if (Program.SelfTest) return text.Buttons.Length - 1;   // tests never put a window on screen
+        if (Program.SelfTest) return Answer != null ? Answer(text) : text.Buttons.Length - 1;   // tests never put a window on screen
         if (Program.TestQuiet) { Program.TestLog("dialog: " + text.Heading + (text.News.Count > 0 ? " | " + string.Join(", ", text.News.Where(line => line.Kind == NewsLine.Sort.Heading).Select(line => line.Text).ToArray()) : "")); return text.Buttons.Length - 1; }   // a quiet live test (test builds only)
         // Always-on-top is set here only, for a dialog the user is about to see. Windows activates a window the moment it
         // is made always-on-top, even a hidden one, so the copies made for tests and pictures must never have it.
@@ -3877,19 +3880,22 @@ public class Meter : Form {
     // "Show which apps use the network…": asks once, then restarts as administrator. With the tick box on, the new copy
     // (which has the rights) also sets itself to start that way at every sign-in: one step where it used to take two.
     void AskForNetwork() {
-        DialogText ask = Say.NetworkAccess(Install.Installed, delegate { OpenPage(Updates.Page + "/releases/latest"); });
+        AskForNetwork(Say.NetworkAccess(Install.Installed, delegate { OpenPage(Updates.Page + "/releases/latest"); }));
+    }
+    internal void AskForNetwork(DialogText ask) {
         if (AppDialog.Show(ask, DarkText()) != 0) return;
         RestartElevated(ask.Rows.Any(r => r.Kind == DialogRow.Sort.Check && r.Checked));
     }
     internal const string KeepAdminSwitch = "--keep-admin";
     // The restarted copy makes the sign-in task only when asked to, when it is the installed copy, and when it really has the rights.
     internal static bool MakeTaskOnStart(bool asked, bool installed, bool admin) { return asked && installed && admin; }
+    internal static Func<ProcessStartInfo, Process> StartProcess = Process.Start;   // the self-test starts nothing
     void RestartElevated() { RestartElevated(false); }
     void RestartElevated(bool keep) {
         try {
             ProcessStartInfo info = new ProcessStartInfo(Application.ExecutablePath, keep ? "--relaunch " + KeepAdminSwitch : "--relaunch");
             info.UseShellExecute = true; info.Verb = "runas"; info.WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory;
-            Process started = Process.Start(info);
+            Process started = StartProcess(info);
             if (started != null) started.Dispose();
             Close();
         } catch (System.ComponentModel.Win32Exception) { /* the administrator prompt was declined */ }
@@ -4653,7 +4659,7 @@ public class Meter : Form {
         if (about != null && !about.IsDisposed) about.SetRows(AboutRows());
         if (Program.TestQuiet) {   // a quiet live test (test builds only): record each step, and press "Restart to update" by itself when asked to
             Program.TestLog("update: " + Updates.Now + " " + Updates.Percent + "% | " + Updates.StatusText() + " | news: " + string.Join(" ", Updates.News.Select(v => v.Version).ToArray()));
-            if (Updates.Now == Updates.Phase.Ready && Program.TestSetting("AutoUpdate") == "1") RestartToUpdate();
+            if (Updates.Now == Updates.Phase.Ready && Program.TestSetting("AutoUpdate") == "1") AboutRows().First(row => row.Kind == DialogRow.Sort.MainButton).Run();   // what the button in About does
         }
     }
     List<DialogRow> AboutRows() {
@@ -4905,8 +4911,10 @@ public class Meter : Form {
     // they are a minute old.
     static int readingToday;
     internal static int Freshened;   // self-test: how often the popup asked
+    internal static bool FreshenInTest;   // self-test: with made-up figures in Windows' place it is really done
+    internal static bool Freshening { get { return Thread.VolatileRead(ref readingToday) == 1; } }
     static void FreshenToday() {
-        if (Program.SelfTest) { Freshened++; return; }
+        if (Program.SelfTest) { Freshened++; if (!FreshenInTest) return; }
         if (Interlocked.Exchange(ref readingToday, 1) == 1) return;
         ThreadPool.QueueUserWorkItem(delegate { try { DataRecord.ReadToday(60); } catch (Exception) { } finally { Interlocked.Exchange(ref readingToday, 0); } });
     }
@@ -5145,17 +5153,14 @@ public class Meter : Form {
         // Explorer slides auto-hidden taskbars off screen; do not leave the meter floating on the desktop.
         int visibleHeight = Math.Min(r.Bottom, bounds.Bottom) - Math.Max(r.Top, bounds.Top);
         if (visibleHeight < 16) { if (Visible) Hide(); placement = "Taskbar hidden"; return; }
-        // Hide for a fullscreen app on this monitor, but keep the meter over ordinary maximized windows.
         IntPtr foreground = Native.GetForegroundWindow(); uint pid;
         Native.GetWindowThreadProcessId(foreground, out pid);
         Native.Rect full;
         System.Text.StringBuilder foregroundClass = new System.Text.StringBuilder(256);
         Native.GetClassName(foreground, foregroundClass, foregroundClass.Capacity);
-        string cls = foregroundClass.ToString();
-        bool fullscreen = cls != "Progman" && cls != "WorkerW" && cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" && foreground != taskbar && pid != OwnPid && Native.GetWindowRect(foreground, out full)
-            && full.Left <= bounds.Left && full.Top <= bounds.Top && full.Right >= bounds.Right && full.Bottom >= bounds.Bottom;
         // A test meter is see-through and lets clicks pass: it stays, so a test ends the same whatever is open on the PC.
-        if (fullscreen && !Program.SelfTest && !Program.TestQuiet && !menuOpen && !dragging && !IsShellFlyout(pid)) { if (Visible) Hide(); placement = "Fullscreen app"; return; }
+        if (!Program.SelfTest && !Program.TestQuiet && !menuOpen && !dragging && Native.GetWindowRect(foreground, out full)
+            && HidesFor(foregroundClass.ToString(), foreground == taskbar || pid == OwnPid, Rectangle.FromLTRB(full.Left, full.Top, full.Right, full.Bottom), bounds, delegate { return IsShellFlyout(pid); })) { if (Visible) Hide(); placement = "Fullscreen app"; return; }
         float scale = 1f;
         try { scale = Native.GetDpiForWindow(taskbar) / 96f; } catch (Exception) { }
         if (scale <= 0) scale = 1f;
@@ -5188,6 +5193,12 @@ public class Meter : Form {
         if (!Visible || renderKey != lastRenderKey) lastRenderKey = RenderLayered() ? renderKey : null;
         if (!Visible) Show();
         RaiseMeter();
+    }
+    // Hide for a fullscreen app on this monitor, but keep the meter over ordinary maximized windows, the desktop, the
+    // taskbar, the app's own windows and Windows' own panels (Start, Search; asked only when everything else fits).
+    internal static bool HidesFor(string cls, bool own, Rectangle window, Rectangle screen, Func<bool> shellFlyout) {
+        if (own || cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return false;
+        return window.Left <= screen.Left && window.Top <= screen.Top && window.Right >= screen.Right && window.Bottom >= screen.Bottom && !shellFlyout();
     }
     // Asked 4 times a second while a full-screen app is in front, so the answer for the same program is remembered.
     static uint flyoutPid;
@@ -5791,6 +5802,7 @@ static class Program {
     public const string Repo = "alistotleLB/TaskbarNet";
     public static bool SelfTest;
     public static bool KeepAdminAsked;   // started with --keep-admin (see Meter.AskForNetwork)
+    static bool KeepAsked(string[] args) { return args.Length > 1 && args[0] == "--relaunch" && args.Contains(Meter.KeepAdminSwitch); }
     // The one name Windows knows the app by: the single-copy lock, the startup entries, the settings folder and the
     // installer's record. A test build (Build.ps1 -TestId) gets another name, so it can be installed, updated and
     // removed beside the real app without touching it. The words people read stay "TaskbarNet".
@@ -5899,6 +5911,14 @@ static class Program {
             if (!found || read.Offset != 123 || read.Version != Meter.SettingsFormat || !File.Exists(Path.Combine(folder, "settings.bad.xml"))) return 27;
             read = Meter.ReadSettings(new[] { broken, empty }, "", out found);
             if (found || read.Offset != 0 || read.MonitorOffsets == null) return 27;
+            // Of two good files the newer one wins, wherever it stands in the list.
+            string second = Path.Combine(folder, "second.xml");
+            values.Offset = 456; Meter.WriteSettings(second, values);
+            foreach (bool secondNewer in new[] { true, false }) {
+                File.SetLastWriteTimeUtc(second, DateTime.UtcNow.AddMinutes(secondNewer ? -5 : -15));   // the first one is ten minutes old
+                foreach (string[] order in new[] { new[] { good, second }, new[] { second, good } })
+                    if (Meter.ReadSettings(order, "", out found).Offset != (secondNewer ? 456 : 123) || !found) return 27;
+            }
             bool threw = false;
             try { Meter.WriteSettings(Path.Combine(folder, "missing", "settings.xml"), values); } catch (Exception) { threw = true; }
             if (!threw || File.Exists(Path.Combine(folder, "missing", "settings.xml.tmp"))) return 27;
@@ -6302,8 +6322,33 @@ static class Program {
             if (rates.Count != 0 || waited < 1 || waited > ProcessUsage.Gap + 100) return false;   // straight after: not measured over no time at all
             waited = 0; if (trace(true, 0).Rate(false).Count != 0 || waited < 900) return false;   // nothing yet: a whole second
             waited = 0; trace(false, 5000000).Rate(false);
-            return waited >= 900;   // Windows can't be asked: as before
+            if (waited < 900) return false;   // Windows can't be asked: as before
+            // Events as Windows sends them: each of the eight kinds counts for its own direction (the process id here is the
+            // kind), traffic inside the PC and other kinds count for neither.
+            foreach (bool upload in new[] { true, false }) {
+                NetworkTrace heard = new NetworkTrace(); int calls = 0;
+                heard.Flusher = delegate {
+                    if (++calls == 2) {
+                        foreach (int kind in new[] { 10, 26, 42, 58, 11, 27, 43, 59, 12 }) MadeUpEvent(heard, kind, kind, 8);
+                        MadeUpEvent(heard, 10, 1, 127); MadeUpEvent(heard, 11, 1, 127);
+                    }
+                    return true;
+                };
+                if (!heard.Rate(upload).Keys.OrderBy(id => id).SequenceEqual(upload ? new[] { 10, 26, 42, 58 } : new[] { 11, 27, 43, 59 })) return false;
+            }
+            return true;
         } finally { ProcessUsage.Pause = Thread.Sleep; }
+    }
+    // One network event in the shape Windows hands it over: 5 MB by a process, to an address that starts with the given number.
+    static void MadeUpEvent(NetworkTrace trace, int kind, int pid, byte address) {
+        IntPtr record = Marshal.AllocHGlobal(112), data = Marshal.AllocHGlobal(40);
+        try {
+            for (int i = 0; i < 112; i++) Marshal.WriteByte(record, i, 0);
+            for (int i = 0; i < 40; i++) Marshal.WriteByte(data, i, 0);
+            Marshal.WriteInt16(record, 40, (short)kind); Marshal.WriteInt16(record, 86, 40); Marshal.WriteIntPtr(record, 96, data);
+            Marshal.WriteInt32(data, 0, pid); Marshal.WriteInt32(data, 4, 5000000); Marshal.WriteByte(data, 8, address);
+            trace.OnRecord(record);
+        } finally { Marshal.FreeHGlobal(record); Marshal.FreeHGlobal(data); }
     }
     static int TestDataWindow() {
         long tick; int above, below;
@@ -6444,6 +6489,23 @@ static class Program {
         } finally { AppDialog.Quiet = quiet; }
         return 0;
     }
+    // An adapter's counters as Windows would give them (self-test).
+    sealed class MadeUpCounters : IPInterfaceStatistics {
+        readonly long sent, received;
+        public MadeUpCounters(long up, long down) { sent = up; received = down; }
+        public override long BytesSent { get { return sent; } }
+        public override long BytesReceived { get { return received; } }
+        public override long IncomingPacketsDiscarded { get { return 0; } }
+        public override long IncomingPacketsWithErrors { get { return 0; } }
+        public override long IncomingUnknownProtocolPackets { get { return 0; } }
+        public override long NonUnicastPacketsReceived { get { return 0; } }
+        public override long NonUnicastPacketsSent { get { return 0; } }
+        public override long OutgoingPacketsDiscarded { get { return 0; } }
+        public override long OutgoingPacketsWithErrors { get { return 0; } }
+        public override long OutputQueueLength { get { return 0; } }
+        public override long UnicastPacketsReceived { get { return 0; } }
+        public override long UnicastPacketsSent { get { return 0; } }
+    }
     // The self-test (--self-test <picture.png>): exit code 0 when every check passes, otherwise the number of the check.
     static int SelfTestRun(string[] args) {
         SelfTest = true;
@@ -6464,6 +6526,13 @@ static class Program {
         int dataWindow = TestDataWindow();
         if (dataWindow != 0) return dataWindow;
         if (Sampler.Speed(0, 1000000, 1) != 1 || Sampler.Speed(200,100,1) != 0 || Sampler.Speed(0,100,0) != 0 || Sampler.Speed(0,2000000,2) != 1) return 2;
+        // Two readings of an adapter two seconds apart: upload stays upload, two adapters add up, and a counter that starts again counts as nothing.
+        Rate step = new Rate();
+        Sampler.Add(step, Sampler.Counted(new MadeUpCounters(1000000, 5000000)), Sampler.Counted(new MadeUpCounters(3000000, 15000000)), 2);
+        if (step.Up != 1 || step.Down != 5 || step.BytesUp != 2000000 || step.BytesDown != 10000000) return 2;
+        Sampler.Add(step, new Counter(0, 0), new Counter(4000000, 2000000), 2);
+        Sampler.Add(step, new Counter(9000000, 9000000), new Counter(10, 20), 2);
+        if (step.Up != 3 || step.Down != 6 || step.BytesUp != 6000000 || step.BytesDown != 12000000) return 2;
         Application.EnableVisualStyles();
         Rectangle testBar = new Rectangle(0,0,1000,48);
         Rectangle[] testBlocks = {new Rectangle(300,0,200,48),new Rectangle(800,0,200,48)};
@@ -6473,6 +6542,13 @@ static class Program {
         if (settled != 50 || Meter.Settle(40, settled, ref shrink) != 40) return 7;
         if (ProcessUsage.PidOf("pid_1234_luid_0x00000000_0x0000E5C1_phys_0") != 1234 || ProcessUsage.PidOf("luid_0x0") != -1) return 7;
         if (GpuAdapter.Format(0, 0xE5C1) != "luid_0x00000000_0x0000E5C1") return 7;
+        // Code 34: the meter hides for a full-screen video or game on its own screen, and for nothing else.
+        Rectangle film = new Rectangle(0, 0, 2560, 1440), beside = new Rectangle(2560, 0, 1920, 1080);
+        Func<bool> yes = delegate { return true; }, no = delegate { return false; };
+        if (!Meter.HidesFor("Chrome_WidgetWin_1", false, film, film, no) || !Meter.HidesFor("UnityWndClass", false, new Rectangle(-8, -8, 2576, 1456), film, no) || !Meter.HidesFor("x", false, beside, beside, no)) return 34;
+        if (Meter.HidesFor("Chrome_WidgetWin_1", false, new Rectangle(-8, -8, 2576, 1408), film, no) || Meter.HidesFor("x", false, new Rectangle(0, 0, 2560, 1439), film, no)) return 34;   // maximized: the taskbar stays free
+        if (Meter.HidesFor("x", false, beside, film, no) || Meter.HidesFor("x", false, film, beside, no) || Meter.HidesFor("x", false, film, film, yes) || Meter.HidesFor("x", true, film, film, no)) return 34;   // another screen, Start or Search, the app itself
+        foreach (string part in new[] { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd" }) if (Meter.HidesFor(part, false, film, film, no)) return 34;   // the desktop and the taskbar
         // Wording helpers: every hidden state has a reason short enough for the 63-character tooltip; popup titles split lead and detail.
         foreach (string state in new[] { "No empty taskbar space", "Fullscreen app", "Waiting for taskbar layout", "Taskbar hidden", "Vertical taskbar unsupported", "Taskbar unavailable" })
             if (Meter.HiddenReason(state).Length == 0 || ("TaskbarNet · " + Meter.HiddenReason(state)).Length > 63) return 14;
@@ -6803,6 +6879,10 @@ static class Program {
                 if (!finished() || Updates.Now != Updates.Phase.Ready || Updates.Percent != 100 || downloads != 1 || Updates.StatusText() != "Version " + Program.Version + " is ready to install.") return 21;
                 offer = Say.AboutRows(tap, tap, tap, tap, tap, tap, tap);
                 if (offer[1].Text != "Restart to update" || offer[1].Busy || offer[1].Kind != DialogRow.Sort.MainButton || offer[2].Text != "See what's new in " + Program.Version) return 21;
+                // Every button and link does its own job.
+                string did = "";
+                foreach (DialogRow row in Say.AboutRows(delegate { did += "check "; }, delegate { did += "get "; }, delegate { did += "restart "; }, delegate { did += "news "; }, delegate { did += "page "; }, delegate { did += "folder "; }, delegate { did += "tour "; })) if (row.Run != null) row.Run();
+                if (did != "restart news tour page folder ") return 21;
                 foreach (AppDialog box in open) {
                     Control button = box.rowControls[1];
                     box.SetRows(offer);
@@ -6983,6 +7063,18 @@ static class Program {
                     Meter.Freshened = 0; hover = Stopwatch.StartNew();
                     while (Meter.Freshened == 0 && hover.ElapsedMilliseconds < 5000) { m.HoverTick(); Application.DoEvents(); Thread.Sleep(60); }
                     if (Meter.Freshened == 0) return 28;
+                    // And the new figure arrives in the popup's total (made-up figures in Windows' place).
+                    Func<DateTime, DateTime, DataRecord.Reading> windowsAsk = DataRecord.Ask;
+                    DataRecord.Ask = delegate { DataRecord.Reading reading = new DataRecord.Reading(); reading.Complete = true; DataRecord.Raw row = new DataRecord.Raw(); row.Id = @"\a\one"; row.Down = 987000000000000; reading.Rows.Add(row); return reading; };
+                    try {
+                        DataRecord.Forget(); Meter.FreshenInTest = true; hover = Stopwatch.StartNew();
+                        while (!m.TodayText().StartsWith("Today: 987000.0 GB down", StringComparison.Ordinal) && hover.ElapsedMilliseconds < 5000) { m.HoverTick(); Application.DoEvents(); Thread.Sleep(60); }
+                        if (!m.TodayText().StartsWith("Today: 987000.0 GB down", StringComparison.Ordinal)) return 28;
+                    } finally {
+                        Meter.FreshenInTest = false;
+                        while (Meter.Freshening && hover.ElapsedMilliseconds < 10000) Thread.Sleep(5);   // a reading under way ends with the made-up figures
+                        DataRecord.Ask = windowsAsk; DataRecord.Forget();
+                    }
                 }
                 aim = -1;
                 Func<bool> realAnimate = HoverCard.Animate; HoverCard.Animate = delegate { return true; };
@@ -7096,6 +7188,24 @@ static class Program {
                 } finally { DataRecord.Ask = realAsk; DataRecord.Forget(); m.SetLeftOut(new List<string>()); }
             } finally { AppDialog.Quiet = false; wayOut.Dispose(); DataRecord.FreeHours = hoursBefore; }
             if (m.MenuHas("Restart as administrator…") || m.MenuHas(Meter.NetworkMenuText) == Meter.IsAdmin() || !m.StartupChoices().SequenceEqual(new[] { "Off", "On" })) return 26;
+            // The tick box decides what the restarted copy is told. Windows' permission question is "declined" here: nothing
+            // starts, and this meter stays.
+            string started = "";
+            Meter.StartProcess = delegate(ProcessStartInfo info) { started = info.Verb + " " + info.Arguments; throw new System.ComponentModel.Win32Exception(1223); };
+            try {
+                foreach (bool keep in new[] { true, false }) {
+                    bool wanted = keep; started = "";
+                    AppDialog.Answer = delegate(DialogText text) {
+                        using (AppDialog dialog = new AppDialog(text, false, 1f)) { DialogCheck tick = dialog.rowControls.OfType<DialogCheck>().First(); if (tick.Checked != wanted) tick.Toggle(); }
+                        return 0;
+                    };
+                    m.AskForNetwork(Say.NetworkAccess(true, nothing));
+                    if (started != (keep ? "runas --relaunch --keep-admin" : "runas --relaunch") || KeepAsked(started.Split(' ').Skip(1).ToArray()) != keep) return 26;
+                }
+                AppDialog.Answer = delegate { return 1; }; started = "";
+                m.AskForNetwork(Say.NetworkAccess(true, nothing));
+                if (started != "") return 26;   // Cancel
+            } finally { AppDialog.Answer = null; Meter.StartProcess = Process.Start; }
             // Code 25 again: the tour really running, see-through and off-screen. It marks itself seen, follows its steps
             // with the highlight and the pointer, answers Next, Back, the arrow keys and Escape, and can be skipped.
             TourCard.Quiet = true;
@@ -7314,7 +7424,7 @@ static class Program {
         // Run by the uninstaller before it deletes the app: every person's sign-in task for this copy goes. No window.
         if (args.Length > 0 && args[0] == "--remove-tasks") { try { return Meter.RemoveAllTasks(); } catch (Exception) { return 1; } }
         if (TestQuiet) AppDialog.Quiet = true;
-        KeepAdminAsked = args.Length > 1 && args[0] == "--relaunch" && args.Contains(Meter.KeepAdminSwitch);
+        KeepAdminAsked = KeepAsked(args);
         // The meter belongs to the person signed in to Windows. Started with another account's administrator rights
         // (a password typed for someone else), it would run as that account on this person's taskbar. Checked before
         // the single-copy lock, which another account could not open anyway.

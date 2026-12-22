@@ -1,4 +1,4 @@
-﻿# Proves that the newer self-test checks (18, 20 to 29, 31, 33) and the build guard can fail: each case is a copy of the source
+﻿# Proves that the newer self-test checks (2, 18, 20 to 29, 31, 33, 34) and the build guard can fail: each case is a copy of the source
 # with one deliberate mistake, built in a work folder, which must end with the expected code.
 param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'), [int]$Part = 1, [int]$Of = 1, [int]$Code = 0)
 # -Part 2 -Of 4 runs the second quarter of the cases, so four windows can share the work; -Code 29 runs only that check's cases.
@@ -166,7 +166,19 @@ $cases = @(
     @{ want = 33; name = 'the scroll bar moves but the text stays'; old = 'bar.ValueChanged += delegate { sheet.Top = -bar.Value; };'; new = 'bar.ValueChanged += delegate { };' },
     @{ want = 33; name = 'an endless line holds up the window'; old = 'item.Length > 600 ? item.Substring(0, 600) + "…" : item'; new = 'item' },
     @{ want = 33; name = 'the closing line looks like part of the oldest version'; old = 'line.Kind == NewsLine.Sort.Closing ? Fluent.Dim(dark) : Fluent.Ink(dark)'; new = 'Fluent.Ink(dark)' },
-    @{ want = 33; name = 'a screen reader is not told the changes'; old = 'new[] { text.Body }.Concat(text.News.Select(line => line.Text))'; new = 'new[] { text.Body }' }
+    @{ want = 33; name = 'a screen reader is not told the changes'; old = 'new[] { text.Body }.Concat(text.News.Select(line => line.Text))'; new = 'new[] { text.Body }' },
+    @{ want = 2; name = 'the download speed shows the upload'; old = 'result.Down += Speed(old.Received, current.Received, elapsed);'; new = 'result.Down += Speed(old.Sent, current.Sent, elapsed);' },
+    @{ want = 2; name = 'an adapter''s sent and received bytes are swapped'; old = 'return new Counter(stats.BytesSent, stats.BytesReceived);'; new = 'return new Counter(stats.BytesReceived, stats.BytesSent);' },
+    @{ want = 21; name = '"Restart to update" only checks again'; old = 'DialogRow.Button("Restart to update", restart,'; new = 'DialogRow.Button("Restart to update", check,' },
+    @{ want = 26; name = 'the unticked box for starting as administrator is ignored'; old = 'RestartElevated(ask.Rows.Any(r => r.Kind == DialogRow.Sort.Check && r.Checked));'; new = 'RestartElevated(true);' },
+    @{ want = 26; name = 'the restarted copy does not hear that the box was ticked'; old = 'args.Contains(Meter.KeepAdminSwitch); }'; new = 'args.Contains("--keep"); }' },
+    @{ want = 27; name = 'an older settings file wins over a newer one'; old = 'newestFirst = newestFirst.OrderByDescending('; new = 'newestFirst = newestFirst.OrderBy(' },
+    @{ want = 27; name = 'the first settings file in the list wins'; old = 'try { return File.GetLastWriteTimeUtc(p); } catch (Exception) { return DateTime.MinValue; }'; new = 'return DateTime.MinValue;' },
+    @{ want = 28; name = 'the popup asks for today''s total but nothing is read'; old = 'ThreadPool.QueueUserWorkItem(delegate { try { DataRecord.ReadToday(60); }'; new = 'ThreadPool.QueueUserWorkItem(delegate { try { }' },
+    @{ want = 28; name = 'an app''s uploads count as downloads'; old = 'entry[send ? 0 : 1] += size;'; new = 'entry[send ? 1 : 0] += size;' },
+    @{ want = 28; name = 'one kind of network event counts for the wrong direction'; old = 'bool send = id == 10 || id == 26 || id == 42 || id == 58;'; new = 'bool send = id == 10 || id == 26 || id == 42 || id == 58 || id == 59;' },
+    @{ want = 34; name = 'the meter stays over a full-screen video'; old = 'window.Bottom >= screen.Bottom && !shellFlyout();'; new = 'window.Bottom >= screen.Bottom && shellFlyout();' },
+    @{ want = 34; name = 'the meter hides for a maximized window'; old = ' && window.Bottom >= screen.Bottom && '; new = ' && ' }
 )
 $cases = @($cases | Where-Object { -not $Code -or $_.want -eq $Code })
 if ($Of -gt 1) { $all = $cases; $cases = @(for ($i = $Part - 1; $i -lt $all.Count; $i += $Of) { $all[$i] }) }
