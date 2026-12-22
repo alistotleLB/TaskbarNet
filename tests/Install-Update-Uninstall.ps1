@@ -192,6 +192,25 @@ try {
     Check 'over an older copy: the new installer closes it and installs' ($code -eq 0 -and (TestMeters).Count -eq 0 -and (Get-Item $exe).VersionInfo.ProductVersion -eq $newVersion) "exit $code, $((TestMeters).Count) running, $((Get-Item $exe).VersionInfo.ProductVersion)"
     Check 'over an older copy: nothing extra is left in the install folder' (-not (Test-Path (Join-Path $home1 'TaskbarNet-close.exe')))
 
+    # ---- 3c. An update that cannot replace the app's file: the old version stays and its meter comes back ----------
+    $null = Run-Hidden $oldSetup "/S /D=$home1"
+    $mark = (LogText).Length
+    Start-Process $exe
+    $null = Wait-Until { (LogText).Substring($mark) -match '1\.1\.9 start: installed=True' } 15   # the process is there before its meter, and only a meter can be closed
+    Start-Sleep -Seconds 2
+    $was = @(TestMeters | ForEach-Object Id)
+    $mark = (LogText).Length
+    $hold = [IO.File]::Open($exe, 'Open', 'Read', 'Read')   # as a virus scanner might: it can be read and run, but not replaced
+    try { $code = Run-Hidden $newSetup "/S /update /D=$home1" 90 } finally { $hold.Dispose() }
+    Check 'blocked update: the installer gives up with 2' ($code -eq 2) "exit $code"
+    Check 'blocked update: the old version is still the installed one' ((Get-Item $exe).VersionInfo.ProductVersion -eq '1.1.9' -and (Get-ItemProperty $uninstKey).DisplayVersion -eq '1.1.9') "$((Get-Item $exe).VersionInfo.ProductVersion), record $((Get-ItemProperty $uninstKey).DisplayVersion)"
+    Check 'blocked update: the meter was closed and started again' ($was.Count -eq 1 -and (LogText).Substring($mark) -match '1\.1\.9 main: the meter closed' -and (Wait-Until { (LogText).Substring($mark) -match '1\.1\.9 start: installed=True' } 15) -and (Wait-Until { $now = @(TestMeters); $now.Count -eq 1 -and $now[0].Id -ne $was[0] -and $now[0].Path -eq $exe } 5)) "before $($was -join ','), after $((TestMeters | ForEach-Object Id) -join ',')"
+    Check 'blocked update: nothing extra is left in the install folder' (-not (Test-Path (Join-Path $home1 'TaskbarNet-close.exe')))
+    $code = Run-Hidden $newSetup "/S /update /D=$home1"
+    Check 'blocked update: the same update goes through once the file is free' ($code -eq 0 -and (Get-Item $exe).VersionInfo.ProductVersion -eq $newVersion -and (Wait-Until { (TestMeters).Count -eq 1 } 15)) "exit $code, $((Get-Item $exe).VersionInfo.ProductVersion), $((TestMeters).Count) running"
+    $null = Run-Hidden $exe '--exit' 20
+    $null = Wait-Until { (TestMeters).Count -eq 0 } 10
+
     # ---- 4. Uninstall while the installed copy is running ---------------------------------------------------------
     $state.tag = "v$newVersion"
     Start-Process $exe
