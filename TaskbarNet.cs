@@ -297,6 +297,7 @@ static class Native {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int capacity);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr window, uint key, byte alpha, uint flags);
+    [DllImport("user32.dll")] public static extern bool SystemParametersInfoW(uint action, uint size, ref int value, uint change);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
@@ -841,22 +842,49 @@ public sealed class NetworkTrace {
         lock (totalsLock) foreach (KeyValuePair<int, long[]> entry in totals) copy[entry.Key] = new long[] { entry.Value[0], entry.Value[1] };
         return copy;
     }
-    // Bytes per second for each process id since the previous call (the first call measures for one second).
+    // Windows hands the events over once a second (FlushTimer can't be shorter). This asks for the ones so far, now.
+    bool Flush() {
+        lock (gate) {
+            if (session == 0) return false;
+            IntPtr properties = BuildProperties();
+            try { uint result = ControlTraceW(session, null, properties, 3); return result == 0 || result == 234; }   // EVENT_TRACE_CONTROL_FLUSH; 234 = done, but not every name fitted in the answer
+            finally { Marshal.FreeHGlobal(properties); }
+        }
+    }
+    internal Func<bool> Flusher;   // a test stands in for Windows
+    internal void Count(int pid, long sent, long received) { lock (totalsLock) { long[] entry; if (!totals.TryGetValue(pid, out entry)) { entry = new long[2]; totals[pid] = entry; } entry[0] += sent; entry[1] += received; } }   // self-test
+    const int Arrive = 50;   // ms for the events to come in after asking for them
+    static bool Grew(Dictionary<int, long[]> before, Dictionary<int, long[]> now, int index) {
+        long[] old;
+        return now.Any(entry => entry.Value[index] > (before.TryGetValue(entry.Key, out old) ? old[index] : 0));
+    }
+    // Bytes per second for each process id since the previous call. The first call measures for ProcessUsage.Gap; for a whole
+    // second if Windows doesn't hand the events over sooner, or if nothing has come in by then.
     public Dictionary<int, double> Rate(bool upload) {
         lock (queryGate) {
             LastUse = Stopwatch.GetTimestamp();
             Dictionary<int, long[]> before = lastSnapshot;
             long beforeAt = lastSnapshotAt;
-            if (before == null || Stopwatch.GetTimestamp() - beforeAt > Stale) {
+            int index = upload ? 0 : 1;
+            Func<bool> flush = Flusher ?? Flush;
+            bool first = before == null || Stopwatch.GetTimestamp() - beforeAt > Stale;
+            if (first) {
+                if (flush()) ProcessUsage.Pause(Arrive);
                 before = Snapshot(); beforeAt = Stopwatch.GetTimestamp();
-                Thread.Sleep(1000);
             }
+            ProcessUsage.WaitSince(beforeAt);
+            bool handed = flush();
+            if (handed) ProcessUsage.Pause(Arrive);
             Dictionary<int, long[]> now = Snapshot();
+            if (first) for (int waited = ProcessUsage.Gap; waited < 1000 && !(handed && Grew(before, now, index)); waited += 150) {
+                ProcessUsage.Pause(150);
+                handed = flush();
+                now = Snapshot();
+            }
             long nowAt = Stopwatch.GetTimestamp();
             lastSnapshot = now; lastSnapshotAt = nowAt;
             double seconds = (nowAt - beforeAt) / (double)Stopwatch.Frequency;
             if (seconds <= 0) seconds = 1;
-            int index = upload ? 0 : 1;
             Dictionary<int, double> rates = new Dictionary<int, double>();
             foreach (KeyValuePair<int, long[]> entry in now) {
                 long[] old;
@@ -879,6 +907,19 @@ public sealed class ProcessUsage {
     Dictionary<string, CounterSample> lastGpu;
     long lastGpuAt;
     static readonly long Stale = 4 * Stopwatch.Frequency;
+    // Use is the difference between two readings. They are at least this many ms apart: long enough for the biggest apps to
+    // stand out, short enough that the popup opens with figures in it (Meter.HoverTick).
+    internal const int Gap = 400;
+    internal static Action<int> Pause = Thread.Sleep;   // a test counts the waiting instead
+    internal static void WaitSince(long reading) {
+        long passed = (Stopwatch.GetTimestamp() - reading) * 1000 / Stopwatch.Frequency;
+        if (passed < Gap) Pause((int)(Gap - passed));
+    }
+    // The first reading in a program takes Windows more than a second. Done ahead, so that the first popup doesn't wait for it.
+    internal static void WarmUp() {
+        ReadProcess("% Processor Time", new Dictionary<int, string>());
+        try { ReadGpuEngines(); } catch (Exception) { }   // no such counters without a graphics card
+    }
 
     static string BaseName(string instance) { int hash = instance.IndexOf('#'); return hash > 0 ? instance.Substring(0, hash) : instance; }
     static string PidName(int pid, Dictionary<int, string> cache) {
@@ -936,12 +977,10 @@ public sealed class ProcessUsage {
     public List<UsageRow> Cpu() {
         lock (gate) {
             Dictionary<int, string> names = new Dictionary<int, string>();
+            if (lastCpu == null || Stopwatch.GetTimestamp() - lastCpuAt > Stale) { lastCpu = ReadProcess("% Processor Time", names); lastCpuAt = Stopwatch.GetTimestamp(); }
+            WaitSince(lastCpuAt);
+            names.Clear();
             Dictionary<int, CounterSample> now = ReadProcess("% Processor Time", names);
-            if (lastCpu == null || Stopwatch.GetTimestamp() - lastCpuAt > Stale) {
-                lastCpu = now; Thread.Sleep(1000);
-                names = new Dictionary<int, string>();
-                now = ReadProcess("% Processor Time", names);
-            }
             Dictionary<string, Group> groups = new Dictionary<string, Group>();
             foreach (KeyValuePair<int, CounterSample> entry in now) {
                 CounterSample before;
@@ -966,8 +1005,9 @@ public sealed class ProcessUsage {
     }
     public List<UsageRow> Gpu() {
         lock (gate) {
+            if (lastGpu == null || Stopwatch.GetTimestamp() - lastGpuAt > Stale) { lastGpu = ReadGpuEngines(); lastGpuAt = Stopwatch.GetTimestamp(); }
+            WaitSince(lastGpuAt);
             Dictionary<string, CounterSample> now = ReadGpuEngines();
-            if (lastGpu == null || Stopwatch.GetTimestamp() - lastGpuAt > Stale) { lastGpu = now; Thread.Sleep(1000); now = ReadGpuEngines(); }
             // A process's GPU use is its busiest engine, like Task Manager.
             Dictionary<int, double> perProcess = new Dictionary<int, double>();
             string adapterKey = GpuAdapter.Key;
@@ -1590,21 +1630,60 @@ public sealed class HoverCard : Form {
     public HoverCard() {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None; DoubleBuffered = true;
+        fade.Interval = 10; fade.Tick += delegate { FadeStep(); };
     }
     protected override bool ShowWithoutActivation { get { return true; } }
+    // A quick fade in and out (Ali, 2026-12-22), like the panels at the right end of the taskbar. The window is always a
+    // see-through one (0x00080000) and only its strength changes: Form.Opacity would switch that style on and off.
+    const int FadeInMs = 150, FadeOutMs = 100;
+    readonly System.Windows.Forms.Timer fade = new System.Windows.Forms.Timer();
+    readonly Stopwatch fading = new Stopwatch();
+    bool leaving, unseen;
+    float level, fadeFrom;
+    // Off when "Animation effects" is off in Windows' settings (SPI_GETCLIENTAREAANIMATION).
+    internal static Func<bool> Animate = delegate { int on = 1; return !Native.SystemParametersInfoW(0x1042, 0, ref on, 0) || on != 0; };
+    internal bool Open { get { return Visible && !leaving; } }   // not when it is on its way out
+    internal float Level { get { return level; } }
+    void SetLevel(float value) {
+        level = value;
+        if (IsHandleCreated) Native.SetLayeredWindowAttributes(Handle, 0, (byte)(unseen ? 0 : Math.Round(value * 255)), 2);
+    }
+    void StartFade() {
+        fadeFrom = level;   // turned round halfway, it goes on from there
+        fading.Restart();
+        if (Animate()) fade.Start(); else FadeTo(1);
+    }
+    void FadeStep() { FadeTo(Math.Min(1f, fading.ElapsedMilliseconds / (float)(leaving ? FadeOutMs : FadeInMs))); }
+    void FadeTo(float part) {
+        float eased = 1 - (1 - part) * (1 - part);
+        SetLevel(fadeFrom + ((leaving ? 0 : 1) - fadeFrom) * eased);
+        if (part < 1) return;
+        fade.Stop();
+        if (leaving) { leaving = false; Hide(); }
+    }
+    public void FadeOut() {
+        if (!Open) return;
+        leaving = true; StartFade();
+    }
     // Always on top comes from the window style (0x8), not from Form.TopMost: with TopMost set, WinForms activates the
     // window when it is created and gives it the keyboard each time it is shown, taking both from whoever is working.
     internal static bool Quiet;   // a self-test shows the popup see-through and click-through
-    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x8 | (Quiet ? 0x00080000 | 0x20 : 0); return c; } }
-    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); rounded = false; ApplyCorners(); if (Quiet) Native.SetLayeredWindowAttributes(Handle, 0, 0, 2); }
+    protected override CreateParams CreateParams { get { CreateParams c = base.CreateParams; c.ExStyle |= 0x08000000 | 0x80 | 0x8 | 0x00080000 | (Quiet ? 0x20 : 0); return c; } }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); unseen = Quiet; SetLevel(level); rounded = false; ApplyCorners(); }
     bool roundedFor, rounded;
     // Shows the popup above every window. The always-on-top style alone was not enough: Windows can file a hidden window
     // far down among ordinary windows (seen 2026-12-04: 215th, under a maximised app) and showing it does not move it,
     // so the popup opened behind the app in front and nobody saw it. Raise it to the top each time it is shown.
     public void ShowOnTop() {
-        if (!Visible) Show();
+        if (!Open) {
+            if (!Visible) SetLevel(0);
+            leaving = false;
+            if (!Visible) Show();
+            StartFade();   // after Show: the first time that takes long enough to skip half the fade
+        }
         Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0400);   // HWND_TOPMOST; no move, size or activation
     }
+    internal string Shown { get { return rows.Count > 0 ? rows[0].Name : note; } }   // self-test
     // True when every window above the popup is also always on top (it is not hidden under an ordinary window).
     internal bool OnTop() {
         for (IntPtr above = Native.GetWindow(Handle, 3); above != IntPtr.Zero; above = Native.GetWindow(above, 3))
@@ -1616,7 +1695,7 @@ public sealed class HoverCard : Form {
         Fluent.Round(Handle, Fluent.Line(!light)); rounded = true; roundedFor = light;
     }
     protected override void Dispose(bool disposing) {
-        if (disposing) { if (font != null) font.Dispose(); if (bold != null) bold.Dispose(); }
+        if (disposing) { fade.Dispose(); if (font != null) font.Dispose(); if (bold != null) bold.Dispose(); }
         base.Dispose(disposing);
     }
     public void SetContent(string titleText, List<UsageRow> usageRows, string noteText, string footerText, float px, bool lightTheme, float scale) {
@@ -3492,9 +3571,27 @@ public sealed class DataWindow : Form {
         if (openMenu != null) openMenu.Dispose();
         openMenu = menu;
         if (AppDialog.Quiet || Behind) return;   // a test never puts a menu over someone's windows
+        menu.Closed += delegate { CloseIfLeft(); };   // a click elsewhere while the menu was open
         menu.Show(from, at);
     }
     internal ContextMenuStrip OpenMenu { get { return openMenu; } }   // self-test
+    // A click anywhere else closes the window (Ali, 2026-12-22), like the clock's or the volume's panel. A click on another
+    // window, the desktop or the taskbar takes the keyboard away from this one, which is what is noticed here; the meter
+    // never takes the keyboard, so it closes the window itself (Meter.Clicked and its menu). The window's own menus are part of it.
+    internal static Func<IntPtr> Front = Native.GetForegroundWindow;   // a test says which window is in front
+    internal bool IsLeftFor(IntPtr front) {
+        if (front == Handle) return false;
+        ToolStripDropDown drop = Control.FromHandle(front) as ToolStripDropDown;
+        while (drop != null && drop != openMenu) drop = drop.OwnerItem == null ? null : drop.OwnerItem.Owner as ToolStripDropDown;
+        return drop == null;
+    }
+    // Asked a moment later: while Windows is still changing over, no window or the wrong one is in front.
+    void CloseIfLeft() {
+        if (Behind || !IsHandleCreated) return;
+        try { BeginInvoke(new Action(delegate { if (!IsDisposed && !Disposing && IsLeftFor(Front())) Close(); })); } catch (InvalidOperationException) { }   // closing already
+    }
+    protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); CloseIfLeft(); }
+    internal void LoseKeyboard() { OnDeactivate(EventArgs.Empty); }   // self-test: sending Windows' own message could really bring the window to the front
     DayUse Day { get { return chart.Days[chart.Selected]; } }
     string DayTitle { get { DateTime last = chart.Newest, day = last.AddDays(chart.Selected - DayChart.Columns + 1); return day == last ? "Today" : day.ToString("dddd d MMMM", CultureInfo.InvariantCulture); } }
     // When Windows was last asked for today's figures; "" = not yet. A refresh that failed leaves the old time with the old figures.
@@ -3803,6 +3900,10 @@ public class Meter : Form {
     int hoverCell = -1, hoverGeneration;
     long hoverSince, lastQuery;
     bool cardShown, querying;
+    // What was measured before the popup opened.
+    bool measured;
+    List<UsageRow> readyRows;
+    string readyNote;
     static readonly int OwnPid = CurrentPid();
     static int CurrentPid() { using (Process p = Process.GetCurrentProcess()) return p.Id; }
     static readonly Media.Typeface MeterTypeface = new Media.Typeface(new Media.FontFamily("Segoe UI Variable Small"), Wpf.FontStyles.Normal, Wpf.FontWeights.Normal, Wpf.FontStretches.Normal);
@@ -3968,7 +4069,7 @@ public class Meter : Form {
             menuWatch.Tick += delegate { MenuWatchTick(); };
             // WinForms pre-cancels opening a menu that has no items yet, which made the first right-click
             // after start do nothing. The items are built here, so the menu may open.
-            menu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e) { menuOpen = true; menuScale = MenuScaleFor(menu.SourceControl as Meter); BuildMenu(); RefreshAdapters(); e.Cancel = false; };
+            menu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e) { CloseDataWindow(); menuOpen = true; menuScale = MenuScaleFor(menu.SourceControl as Meter); BuildMenu(); RefreshAdapters(); e.Cancel = false; };
             menu.Opened += delegate { menuWatch.Start(); TakeKeyboard(menu.SourceControl); };
             menu.Closing += delegate(object sender, ToolStripDropDownClosingEventArgs e) { GiveKeyboardBack(e.CloseReason); };
             menu.Closed += delegate { menuOpen = false; menuWatch.Stop(); };
@@ -4006,11 +4107,15 @@ public class Meter : Form {
             FollowTour();
         };
         layoutTimer.Start();
-        hoverTimer.Interval = 120;
+        hoverTimer.Interval = 60;
         hoverTimer.Tick += delegate { HoverTick(); };
         // Hover detection only runs while the pointer is over the meter.
         MouseMove += delegate { if (!hoverTimer.Enabled) hoverTimer.Start(); };
         MouseLeave += delegate { HoverTick(); };
+        if (owner == null && !Program.SelfTest) {
+            Thread ready = new Thread(delegate() { try { Thread.Sleep(5000); if (settings.HoverDetails) ProcessUsage.WarmUp(); } catch (Exception) { } });   // then the first popup takes its time, as before
+            ready.IsBackground = true; ready.Priority = ThreadPriority.BelowNormal; ready.Start();
+        }
         if (owner == null) ThreadPool.QueueUserWorkItem(delegate {
             try { if (isAdmin) MoveOldTask(); startupTask = HasTask(); } catch (Exception) { }
         });
@@ -4585,7 +4690,7 @@ public class Meter : Form {
         window.SetDays(DataRecord.Known(DataRecord.Now().Date), DataRecord.Now().Date, false);   // opens with the figures that are known already; Windows is asked for newer ones right after
         return window;
     }
-    // An ordinary window and not a dialog: it may stay open, and a dialog would keep the mouse from the meter all that time.
+    // An ordinary window and not a dialog: a dialog would keep the mouse from the meter, and a click there must close it.
     internal void ShowDataWindow() {
         if (dataWindow != null) { dataWindow.Activate(); return; }
         if (Program.SelfTest && !AppDialog.Quiet) return;
@@ -4598,6 +4703,12 @@ public class Meter : Form {
         if (!AppDialog.Quiet) window.Activate();
     }
     internal DataWindow OpenData { get { return dataWindow; } }
+    // True: it was open.
+    internal bool CloseDataWindow() {
+        DataWindow open = dataWindow;
+        if (open != null) open.Close();
+        return open != null;
+    }
     void ShowAbout() {
         if (about != null) return;   // already open: the tray icon's menu still works while a dialog is up
         if (Updates.Now == Updates.Phase.Never) Updates.Check();
@@ -4866,39 +4977,49 @@ public class Meter : Form {
     internal void Clicked(Point at) {
         if (!OpensData(at)) { if (ContextMenuStrip != null) ContextMenuStrip.Show(this, PointToClient(at)); return; }
         hushed = true; hoverCell = HitCell(at); hoverGeneration++; cardShown = false; querying = false;
-        if (card.Visible) card.Hide();
-        (primary ?? this).ShowDataWindow();
+        card.FadeOut();
+        if (!(primary ?? this).CloseDataWindow()) (primary ?? this).ShowDataWindow();   // a second click closes it again
     }
     internal void HoverTick() {
         long now = Stopwatch.GetTimestamp();
         if (noticeUntil != 0) {
             if (now < noticeUntil) return;
             noticeUntil = 0; hoverCell = -1;
-            if (card.Visible) card.Hide();
+            card.FadeOut();
         }
         int cell = -1;
         Point at = Pointer();
         if (Visible && IsHandleCreated && !menuOpen && !dragging && settings.HoverDetails && Bounds.Contains(at)) cell = HitCell(at);
         if (cell != hoverCell) {
-            hushed = false; hoverCell = cell; hoverSince = now; hoverGeneration++; cardShown = false; querying = false;
-            if (card.Visible) card.Hide();
+            hushed = false; hoverCell = cell; hoverSince = now; hoverGeneration++; cardShown = false; querying = false; measured = false; lastQuery = 0;
+            card.FadeOut();
             if (cell < 0) hoverTimer.Stop();
             return;
         }
         if (cell < 0) { hoverTimer.Stop(); return; }
         if (hushed) return;
-        if (!cardShown) {
-            if (now - hoverSince < Stopwatch.Frequency * 4 / 10) return;
-            cardShown = true; lastQuery = 0;
-            ShowReport(cell, null, cell < 2 && !isAdmin ? AdminNote : "Measuring…");
-        }
+        // Measuring starts as soon as the pointer rests on a number, before the popup opens, so the popup has figures in it
+        // from the start. When they take longer than usual it opens with "Measuring…".
         if (!querying && (lastQuery == 0 || now - lastQuery > Stopwatch.Frequency * 3 / 2)) {
             lastQuery = now;
-            if (cell < 2) FreshenToday();
-            if (cell < 2 && !isAdmin) ShowReport(cell, null, AdminNote);
+            if (cell < 2 && cardShown) FreshenToday();
+            if (cell < 2 && !isAdmin) Deliver(cell, null, AdminNote);
             else StartQuery(cell);
         }
+        if (!cardShown) {
+            if (now - hoverSince < Stopwatch.Frequency * (measured ? 4 : 7) / 10) return;
+            cardShown = true;
+            if (cell < 2) FreshenToday();
+            if (measured) ShowReport(cell, readyRows, readyNote); else ShowReport(cell, null, "Measuring…");
+        }
     }
+    void Deliver(int cell, List<UsageRow> rows, string note) {
+        querying = false; lastQuery = Stopwatch.GetTimestamp();
+        if (cardShown) { ShowReport(cell, rows, note); return; }
+        measured = true; readyRows = rows; readyNote = note;
+    }
+    internal Func<int, List<UsageRow>> Measure;   // a test stands in for the readings
+    internal bool Measured { get { return measured; } }
     const string AdminNote = Say.AdminNote;
     internal const string NetworkMenuText = "Show which apps use the network…";
     // AMD graphics memory is new and has never been run on a real AMD card (Ali, 2026-12-03: label it Experimental).
@@ -4912,7 +5033,8 @@ public class Meter : Form {
         ThreadPool.QueueUserWorkItem(delegate {
             List<UsageRow> rows = null; string note = "";
             try {
-                if (cell < 2) {
+                if (Measure != null) rows = Measure(cell);
+                else if (cell < 2) {
                     string error = network.Start();
                     if (error != null) note = error;
                     else rows = usage.Network(network, cell == 0, cell == 0 ? rate.Up : rate.Down);
@@ -4927,8 +5049,8 @@ public class Meter : Form {
             try {
                 BeginInvoke(new Action(delegate {
                     if (generation != hoverGeneration) return;
-                    querying = false; lastQuery = Stopwatch.GetTimestamp();
-                    ShowReport(cell, rows, note);
+                    Deliver(cell, rows, note);
+                    if (!cardShown) HoverTick();   // opens it now if it was only waiting for this
                 }));
             } catch (InvalidOperationException) { } // also covers ObjectDisposedException
         });
@@ -5663,7 +5785,7 @@ public static class InstallerArt {
 }
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.4.2";
+    public const string Version = "1.4.3";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
@@ -6128,6 +6250,61 @@ static class Program {
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr window, int message, IntPtr w, IntPtr l);
     // The "Data used by apps" window (code 31): the scale's numbers, a click and the arrow keys, a day that can't be read, midnight.
+    // The popup's fade: in from nothing, out to nothing, turned round halfway without a jump, and none when Windows' animations are off.
+    static bool TestFade() {
+        using (HoverCard card = new HoverCard()) {
+            Func<float, bool> reaches = delegate(float goal) {
+                Stopwatch wait = Stopwatch.StartNew();
+                while (card.Level != goal && wait.ElapsedMilliseconds < 5000) { Application.DoEvents(); Thread.Sleep(2); }
+                return card.Level == goal;
+            };
+            card.SetContent("CPU · 7%", new List<UsageRow>(), "Sample", "", 13f, false, 1f);
+            card.Location = new Point(-32000, -32000);
+            card.ShowOnTop();
+            if (!card.Open || card.Level != 0 || !reaches(1)) return false;
+            card.FadeOut();
+            if (card.Open || !card.Visible || card.Level != 1) return false;
+            Thread.Sleep(30); Application.DoEvents();
+            float halfway = card.Level;
+            if (card.Visible) {   // on a very busy PC it may be gone already
+                card.ShowOnTop();
+                if (!card.Open || card.Level != halfway || !reaches(1)) return false;
+                card.FadeOut();
+            }
+            if (!reaches(0) || card.Visible) return false;
+            HoverCard.Animate = delegate { return false; };
+            card.ShowOnTop();
+            if (!card.Open || card.Level != 1) return false;
+            card.FadeOut();
+            return !card.Visible && card.Level == 0;
+        }
+    }
+    // How long the popup's readings wait: short where that is enough, never so short that the figures mean nothing.
+    static bool TestReadings() {
+        int waited = 0;
+        ProcessUsage.Pause = delegate(int ms) { waited += ms; };
+        try {
+            ProcessUsage usage = new ProcessUsage();
+            usage.Cpu();
+            if (waited < 1 || waited > ProcessUsage.Gap) return false;
+            waited = 0; ProcessUsage.WaitSince(Stopwatch.GetTimestamp() - Stopwatch.Frequency);
+            if (waited != 0) return false;   // the last reading is old enough
+            // Per-app network: Windows hands over what has come in when asked.
+            Func<bool, long, NetworkTrace> trace = delegate(bool works, long bytes) {
+                NetworkTrace made = new NetworkTrace(); int calls = 0;
+                made.Flusher = delegate { if (++calls == 2) made.Count(7, 0, bytes); return works; };
+                return made;
+            };
+            waited = 0; NetworkTrace quick = trace(true, 5000000);
+            Dictionary<int, double> rates = quick.Rate(false);
+            if (!rates.ContainsKey(7) || waited > ProcessUsage.Gap + 100) return false;
+            waited = 0; rates = quick.Rate(false);
+            if (rates.Count != 0 || waited < 1 || waited > ProcessUsage.Gap + 100) return false;   // straight after: not measured over no time at all
+            waited = 0; if (trace(true, 0).Rate(false).Count != 0 || waited < 900) return false;   // nothing yet: a whole second
+            waited = 0; trace(false, 5000000).Rate(false);
+            return waited >= 900;   // Windows can't be asked: as before
+        } finally { ProcessUsage.Pause = Thread.Sleep; }
+    }
     static int TestDataWindow() {
         long tick; int above, below;
         DayChart.Fit(41000000000, 8800000000, out tick, out above, out below);
@@ -6283,6 +6460,7 @@ static class Program {
         int dataRecord = TestDataRecord();
         if (dataRecord == 0) dataRecord = TestKeepingDays();
         if (dataRecord != 0) return dataRecord;
+        if (!TestReadings()) return 28;
         int dataWindow = TestDataWindow();
         if (dataWindow != 0) return dataWindow;
         if (Sampler.Speed(0, 1000000, 1) != 1 || Sampler.Speed(200,100,1) != 0 || Sampler.Speed(0,100,0) != 0 || Sampler.Speed(0,2000000,2) != 1) return 2;
@@ -6712,7 +6890,7 @@ static class Program {
         // From here on the test uses the one real taskbar. Self-tests running side by side take turns for this part (they
         // pushed each other's meter and popup about: codes 6 and 28 at random). Windows frees the turn when the test ends.
         taskbarTurn = new Mutex(false, @"Local\TaskbarNet.SelfTest.Taskbar");
-        try { if (!taskbarTurn.WaitOne(90000)) return 32; } catch (AbandonedMutexException) { }   // 32: no turn in a minute and a half
+        try { if (!taskbarTurn.WaitOne(180000)) return 32; } catch (AbandonedMutexException) { }   // 32: no turn in three minutes
         using (Meter m = new Meter(null)) { m.Show(); Stopwatch wait = Stopwatch.StartNew();
             // Code 18 again: the test meter stays on top of the taskbar but never comes to the front or takes the keyboard.
             // On a busy PC the first look at the taskbar can take longer than 0.9 s.
@@ -6773,9 +6951,32 @@ static class Program {
                 Stopwatch hover = Stopwatch.StartNew();
                 // As on Ali's PC: the hidden popup filed under ordinary windows (HWND_BOTTOM). Showing it must still put it on top.
                 Native.SetWindowPos(m.Card.Handle, new IntPtr(1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0400);
-                while (!(m.Card.Visible && m.Card.OnTop()) && hover.ElapsedMilliseconds < 5000) { m.HoverTick(); Application.DoEvents(); Thread.Sleep(60); }
-                Program.TestLog("hover: card=" + m.Card.Visible + " onTop=" + m.Card.OnTop() + " after " + hover.ElapsedMilliseconds + " ms");
-                if (!m.Card.Visible || !m.Card.OnTop()) return 28;
+                while (!(m.Card.Open && m.Card.OnTop()) && hover.ElapsedMilliseconds < 5000) { m.HoverTick(); Application.DoEvents(); Thread.Sleep(60); }
+                Program.TestLog("hover: card=" + m.Card.Open + " onTop=" + m.Card.OnTop() + " after " + hover.ElapsedMilliseconds + " ms");
+                if (!m.Card.Open || !m.Card.OnTop()) return 28;
+                // Measuring starts before the popup opens, which then has the figures in it from the start...
+                Func<List<UsageRow>> one = delegate { UsageRow row = new UsageRow(); row.Name = "Sample app"; row.Value = "1.0%"; return new List<UsageRow> { row }; };
+                if (m.CellVisible(2)) try {
+                    bool asked = false, early = false;
+                    m.Measure = delegate { asked = true; return one(); };
+                    aim = -1; m.HoverTick(); aim = 2; hover = Stopwatch.StartNew();
+                    while (!asked && !m.Card.Open && hover.ElapsedMilliseconds < 5000) { m.HoverTick(); Thread.Sleep(10); }
+                    early = asked && !m.Card.Open;
+                    while (!m.Measured && !m.Card.Open && hover.ElapsedMilliseconds < 5000) { Application.DoEvents(); Thread.Sleep(10); }
+                    while (!m.Card.Open && hover.ElapsedMilliseconds < 5000) { m.HoverTick(); Thread.Sleep(10); }
+                    Program.TestLog("hover: early=" + early + " opened with " + m.Card.Shown);
+                    if (!early || !m.Card.Open || m.Card.Shown != "Sample app") return 28;
+                    // ...and when they take long it opens without them, and gets them when they are there.
+                    using (ManualResetEvent done = new ManualResetEvent(false)) {
+                        m.Measure = delegate { done.WaitOne(10000); return one(); };
+                        aim = -1; m.HoverTick(); aim = 2; hover = Stopwatch.StartNew();
+                        while (!m.Card.Open && hover.ElapsedMilliseconds < 5000) { m.HoverTick(); Application.DoEvents(); Thread.Sleep(10); }
+                        string first = m.Card.Open ? m.Card.Shown : "";
+                        done.Set(); hover = Stopwatch.StartNew();
+                        while (m.Card.Shown != "Sample app" && hover.ElapsedMilliseconds < 5000) { Application.DoEvents(); Thread.Sleep(10); }
+                        if (first != "Measuring…" || m.Card.Shown != "Sample app") return 28;
+                    }
+                } finally { m.Measure = null; }
                 // Upload and download: today's total is read again while the popup is open, also without administrator rights.
                 if (m.CellVisible(0)) {
                     aim = 0;
@@ -6784,8 +6985,14 @@ static class Program {
                     if (Meter.Freshened == 0) return 28;
                 }
                 aim = -1;
-                m.HoverTick();
-                if (m.Card.Visible) return 28;
+                Func<bool> realAnimate = HoverCard.Animate; HoverCard.Animate = delegate { return true; };
+                try {
+                    m.HoverTick();
+                    if (m.Card.Open || !m.Card.Visible) return 28;   // on its way out, not gone at once
+                    hover = Stopwatch.StartNew();
+                    while (m.Card.Visible && hover.ElapsedMilliseconds < 5000) { Application.DoEvents(); Thread.Sleep(5); }
+                    if (m.Card.Visible || !TestFade()) return 28;
+                } finally { HoverCard.Animate = realAnimate; }
             } finally { Meter.Pointer = realPointer; HoverCard.Quiet = false; }
             // Code 23: the menu at Windows 11's size (14 px text, 32 px rows) at each scaling, and the keyboard while it is open.
             foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f }) if (!m.MenuFits(scale)) return 23;
@@ -6823,7 +7030,7 @@ static class Program {
                         Meter.Pointer = delegate { return new Point(m.Left + m.CellCenterX(1), m.Top + m.Height * 3 / 4); };
                         m.Clicked(Meter.Pointer());
                         for (int i = 0; i < 12; i++) { Thread.Sleep(60); m.HoverTick(); }
-                        if (m.Card.Visible) return 31;
+                        if (m.Card.Open) return 31;
                     } finally { Meter.Pointer = pointer; HoverCard.Quiet = false; m.HoverTick(); }
                 } else m.ShowDataWindow();
                 wayOut.Stop();
@@ -6832,8 +7039,38 @@ static class Program {
                 if (Native.GetForegroundWindow() == open.Handle) return 18;
                 open.FreeChanged(true, 22, 6);
                 if (DataRecord.FreeHours != "22-6") return 31;
-                open.Close();
-                if (m.OpenData != null || !open.IsDisposed) return 31;
+                // A click elsewhere closes it; one in its own menu or in a list inside that menu doesn't. Which
+                // window is in front is made up: nothing here really gets the keyboard.
+                Func<IntPtr> realFront = DataWindow.Front;
+                using (Form other = new Form()) try {
+                    IntPtr front = open.Handle;
+                    DataWindow.Front = delegate { return front; };
+                    Action leave = delegate { open.LoseKeyboard(); Application.DoEvents(); };
+                    leave();
+                    if (m.OpenData != open) return 31;   // still in front: only its own parts changed places
+                    open.hours.Press();
+                    front = open.OpenMenu.Handle; leave();
+                    if (m.OpenData != open) return 31;
+                    front = open.OpenMenu.Items.OfType<ToolStripMenuItem>().First(i => i.DropDownItems.Count > 0).DropDown.Handle; leave();
+                    if (m.OpenData != open) return 31;
+                    front = m.RightClickMenu.Handle;   // the meter's menu is not the window's own
+                    if (!open.IsLeftFor(front) || !open.IsLeftFor(IntPtr.Zero)) return 31;
+                    front = other.Handle; leave();
+                    if (m.OpenData != null || !open.IsDisposed) return 31;
+                    if (Native.GetForegroundWindow() == other.Handle) return 18;
+                } finally { DataWindow.Front = realFront; }
+                // The meter never takes the keyboard: a second click on the number closes the window.
+                if (m.CellVisible(0)) {
+                    Point number = new Point(m.Left + m.CellCenterX(1), m.Top + m.Height * 3 / 4);
+                    HoverCard.Quiet = true;
+                    try {
+                        m.Clicked(number);
+                        open = m.OpenData;
+                        if (open == null) return 31;
+                        m.Clicked(number);
+                        if (m.OpenData != null || !open.IsDisposed) return 31;
+                    } finally { HoverCard.Quiet = false; m.HoverTick(); }
+                }
                 // The popup's total is Windows' figure; an incomplete one that is lower than the meter's own count is not used.
                 Func<DateTime, DateTime, DataRecord.Reading> realAsk = DataRecord.Ask;
                 long moved = 987000000000000; bool whole = true;

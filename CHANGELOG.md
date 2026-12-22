@@ -2,6 +2,13 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.4.3 (22 December 2026)
+
+- Quicker popups: point at a number and the top apps show about a second sooner.
+- Popups fade in and out, like the panels at the right end of the Windows taskbar.
+- Data used by apps closes when you click anywhere outside it. A second click on the upload or download number closes it too.
+- General performance and stability improvements.
+
 ## 1.4.2 (21 December 2026)
 
 - Click for data: a left click on the upload or download number opens Data used by apps. Right-click the meter for the menu.

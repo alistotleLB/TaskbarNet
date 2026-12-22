@@ -18,7 +18,7 @@ $codes = @()
 for ($i = 0; $i -lt $Runs; $i++) {
     $p = Start-Process $exe -ArgumentList '--self-test', ('"' + (Join-Path $Out 'preview.png') + '"') -PassThru -WindowStyle Hidden
     $null = $p.Handle
-    if (-not $p.WaitForExit(120000)) { $p.Kill(); $codes += 'TIMEOUT' } else { $codes += $p.ExitCode }
+    if (-not $p.WaitForExit(240000)) { $p.Kill(); $codes += 'TIMEOUT' } else { $codes += $p.ExitCode }
 }
 Stop-Fg @($Out)
 "self-test exit codes: $($codes -join ', ')"

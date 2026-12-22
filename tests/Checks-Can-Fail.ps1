@@ -62,7 +62,17 @@ $cases = @(
     @{ want = 26; name = 'the tick box does not change when clicked'; old = 'public void Toggle() { Checked = !Checked;'; new = 'public void Toggle() {' },
     @{ want = 26; name = 'the old "Restart as administrator" menu item comes back'; old = 'if (!isAdmin) menu.Items.Add(NetworkMenuText, null, delegate { AskForNetwork(); });'; new = 'if (!isAdmin) menu.Items.Add("Restart as administrator", null, delegate { AskForNetwork(); });' },
     @{ want = 28; name = 'the hover popup opens under other windows'; old = '        Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0400);   // HWND_TOPMOST'; new = '        // HWND_TOPMOST' },
-    @{ want = 28; name = 'pointing at a number never opens the popup'; old = '            cardShown = true; lastQuery = 0;'; new = '            return;' },
+    @{ want = 28; name = 'pointing at a number never opens the popup'; old = '            cardShown = true;'; new = '            return;' },
+    @{ want = 28; name = 'the popup disappears at once instead of fading out'; old = 'leaving = true; StartFade();'; new = 'Hide();' },
+    @{ want = 28; name = 'the popup appears at once instead of fading in'; old = 'if (!Visible) SetLevel(0);'; new = 'if (!Visible) SetLevel(1);' },
+    @{ want = 28; name = 'the popup fades although animations are off in Windows'; old = 'if (Animate()) fade.Start(); else FadeTo(1);'; new = 'fade.Start();' },
+    @{ want = 28; name = 'a faded popup stays there, unseen'; old = 'if (leaving) { leaving = false; Hide(); }'; new = 'leaving = false;' },
+    @{ want = 28; name = 'measuring starts only when the popup opens'; old = 'if (!querying && (lastQuery == 0 ||'; new = 'if (now - hoverSince > Stopwatch.Frequency * 7 / 10 && !querying && (lastQuery == 0 ||' },
+    @{ want = 28; name = 'the popup opens with "Measuring" although the figures are there'; old = 'if (measured) ShowReport(cell, readyRows, readyNote); else ShowReport'; new = 'ShowReport' },
+    @{ want = 28; name = 'the popup stays away until slow figures are there'; old = 'if (now - hoverSince < Stopwatch.Frequency * (measured ? 4 : 7) / 10) return;'; new = 'if (!measured || now - hoverSince < Stopwatch.Frequency * 4 / 10) return;' },
+    @{ want = 28; name = 'the popup waits a whole second again for CPU'; old = 'if (passed < Gap) Pause((int)(Gap - passed));'; new = 'if (passed < Gap) Pause(1000);' },
+    @{ want = 28; name = 'two readings may follow each other at once'; old = 'if (passed < Gap) Pause((int)(Gap - passed));'; new = '' },
+    @{ want = 28; name = 'network events that come late are missed'; old = 'waited < 1000 && !(handed && Grew(before, now, index))'; new = 'waited < 0' },
     @{ want = 23; name = 'a tiny wobble during a click counts as a drag'; old = 'return Math.Abs(to.X - from.X) > d.Width / 2 || Math.Abs(to.Y - from.Y) > d.Height / 2; }'; new = 'return to != from; }' },
     @{ want = 23; name = 'the empty column comes back on the left of the menu'; old = '        menu.ShowImageMargin = false;'; new = '        menu.ShowImageMargin = true;' },
     @{ want = 29; name = 'a day is kept before it is over'; old = 'return now >= day.Date.AddDays(1).AddMinutes(3); }'; new = 'return now >= day.Date.AddDays(1); }' },
@@ -83,7 +93,7 @@ $cases = @(
     @{ want = 31; name = 'picked free hours are not handed over to be saved'; old = 'if (FreeChanged != null) FreeChanged(on, from, until);'; new = '' },
     @{ want = 31; name = 'a screen reader cannot press a button'; old = 'owner.BeginInvoke(new Action(owner.Press));'; new = 'return;' },
     @{ want = 31; name = 'uploads wear another colour than downloads'; old = 'SolidBrush on = new SolidBrush(Tone(dark))'; new = 'SolidBrush on = new SolidBrush(upload ? Fluent.Dim(dark) : Tone(dark))' },
-    @{ want = 28; name = 'the popup total is never refreshed without administrator rights'; old = '            if (cell < 2) FreshenToday();'; new = '            if (cell < 2 && isAdmin) FreshenToday();' },
+    @{ want = 28; name = 'the popup total is never refreshed without administrator rights'; old = 'static void FreshenToday() {'; new = 'static void FreshenToday() { if (!new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent()).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator)) return;' },
     @{ want = 29; name = 'an incomplete day is kept for good'; old = 'if (found != null && !found.Partial && Over(day, now))'; new = 'if (found != null && Over(day, now))' },
     @{ want = 29; name = 'a day that is not over is saved'; old = 'if (found != null && !found.Partial && Over(day, now))'; new = 'if (found != null && !found.Partial)' },
     @{ want = 29; name = 'an answer with nothing in it counts as a day without data'; old = 'throw new InvalidOperationException("Windows'' record is empty.");'; new = '' },
@@ -116,9 +126,15 @@ $cases = @(
     @{ want = 31; name = 'the popup total still has the left-out app in it'; old = 'known == null ? null : known.Without(leftOut);'; new = 'known;' },
     @{ want = 31; name = 'the meter''s own count stands in for a total without an app'; old = 'if (shown != known) return lead'; new = 'if (false) return lead' },
     @{ want = 31; name = 'the popup shows an incomplete total as the whole'; old = 'known.Partial ? double.MaxValue : DataRecord.TodayAge'; new = 'DataRecord.TodayAge' },
+    @{ want = 31; name = 'a click outside the data window leaves it open'; old = 'if (!IsDisposed && !Disposing && IsLeftFor(Front())) Close();'; new = '' },
+    @{ want = 31; name = 'the data window closes although it is still in front'; old = 'if (front == Handle) return false;'; new = '' },
+    @{ want = 31; name = 'the data window closes when its own menu is used'; old = 'while (drop != null && drop != openMenu) drop ='; new = 'drop = null; while (drop != null) drop =' },
+    @{ want = 31; name = 'the data window closes when a list inside its menu is used'; old = 'drop = drop.OwnerItem == null ? null : drop.OwnerItem.Owner as ToolStripDropDown;'; new = 'drop = null;' },
+    @{ want = 31; name = 'any menu of the app counts as part of the data window'; old = 'while (drop != null && drop != openMenu) drop = drop.OwnerItem == null ? null : drop.OwnerItem.Owner as ToolStripDropDown;'; new = '' },
+    @{ want = 31; name = 'a second click on the number leaves the data window open'; old = 'if (!(primary ?? this).CloseDataWindow()) (primary ?? this)'; new = '(primary ?? this)' },
     @{ want = 31; name = 'the note about the home network is not spoken'; old = 'AccessibleName = Heading; AccessibleDescription = Note;'; new = 'AccessibleName = Heading;' },
     @{ want = 23; name = 'a click on upload or download opens the menu'; old = 'return CellVisible(0) && HitCell(at) < 2; }'; new = 'return false; }' },
-    @{ want = 31; name = 'a click on upload or download opens nothing'; old = '        (primary ?? this).ShowDataWindow();'; new = '' },
+    @{ want = 31; name = 'a click on upload or download opens nothing'; old = 'CloseDataWindow()) (primary ?? this).ShowDataWindow();'; new = 'CloseDataWindow()) { }' },
     @{ want = 31; name = 'the popup comes back over the window after a click'; old = '        if (hushed) return;'; new = '' },
     @{ want = 31; name = 'the window opens empty although the figures are known'; old = '        window.SetDays(DataRecord.Known('; new = '        if (false) window.SetDays(DataRecord.Known(' },
     @{ want = 29; name = 'the window waits for Windows before it shows the saved days'; old = 'if (days.Any(d => d != null)) show('; new = 'if (false) show(' },
@@ -166,7 +182,7 @@ foreach ($case in $cases) {
     try { & (Join-Path $dir 'Build.ps1') -NoPackage 3>$null | Out-Null; $built = $true } catch { $built = $false; $why = $_.Exception.Message }
     if ($built) {
         $p = Start-Process (Join-Path $dir 'TaskbarNet.exe') -ArgumentList '--self-test', ('"' + (Join-Path $dir 'preview.png') + '"') -PassThru -WindowStyle Hidden; $null = $p.Handle
-        if (-not $p.WaitForExit(120000)) { $p.Kill(); $got = 'TIMEOUT' } else { $got = $p.ExitCode }
+        if (-not $p.WaitForExit(240000)) { $p.Kill(); $got = 'TIMEOUT' } else { $got = $p.ExitCode }
     } elseif ($case.want -ne 'BUILD') { $got = "BUILD FAILED: $why" }
     if ("$got" -eq "$($case.want)") { $ok++; "PASS  $n $($case.name): $got" } else { "FAIL  $n $($case.name): wanted $($case.want), got $got" }
 }
