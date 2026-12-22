@@ -2,6 +2,10 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.4.4 (22 December 2026)
+
+- General performance and stability improvements.
+
 ## 1.4.3 (22 December 2026)
 
 - Quicker popups: point at a number and the top apps show about a second sooner.

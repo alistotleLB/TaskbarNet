@@ -5868,7 +5868,7 @@ public static class InstallerArt {
 }
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.4.3";
+    public const string Version = "1.4.4";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
@@ -6147,7 +6147,9 @@ static class Program {
         Updates.Reset();
         said = Meter.NewsText("1.2.0");
         List<string> heads = said.News.Where(l => l.Kind == NewsLine.Sort.Heading).Select(l => l.Text).ToList();
-        if (said.Heading != "What's new in TaskbarNet " + Program.Version || heads.Count < 5 || heads[0] != "TaskbarNet " + Program.Version || heads[heads.Count - 1] != "TaskbarNet 1.3.0" || !heads.Contains("TaskbarNet 1.4.0") || !heads.Contains("TaskbarNet 1.3.1")) return 33;
+        // A version with only the general line has no heading of its own, so the first heading can be an older one.
+        string firstHead = Changelog.Since(Changelog.Text, "1.2.0", Program.Version).First(v => v.Items.Any(item => !Changelog.IsGeneral(item))).Version;
+        if (said.Heading != "What's new in TaskbarNet " + Program.Version || heads.Count < 5 || Changelog.Since(Changelog.Text, "", Program.Version).Count != 1 || heads[0] != "TaskbarNet " + firstHead || heads[heads.Count - 1] != "TaskbarNet 1.3.0" || !heads.Contains("TaskbarNet 1.4.0") || !heads.Contains("TaskbarNet 1.3.1")) return 33;
         if (said.News.Count(l => Changelog.IsGeneral(l.Text)) != 1 || !Changelog.IsGeneral(said.News[said.News.Count - 1].Text)) return 33;
         foreach (string never in new[] { "", Program.Version, "99.0.0" }) if (Meter.NewsText(never).News.Any(l => l.Kind == NewsLine.Sort.Heading) || Meter.NewsText(never).News.Count == 0) return 33;
         int tall = NewsDialogCheck(said);
