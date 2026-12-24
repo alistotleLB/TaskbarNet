@@ -8,6 +8,8 @@ Run them from PowerShell, for example:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Build-And-SelfTest.ps1 -Runs 3
 ```
 
+While working, run only what a change affects: `Build-And-SelfTest.ps1 -NoPackage` after any change, `Checks-Can-Fail.ps1 -Code <n>` for a self-test check you added or changed, and `Install-Update-Uninstall.ps1` when the installer, updating or What's new changed. Run all of them once at the end.
+
 | Script | What it does | Takes about |
 |--------|--------------|-------------|
 | `Build-And-SelfTest.ps1` | Builds the app, the installer and the portable zip into the work folder and runs the app's self-test (`-Runs N` for several runs, `-NoPackage` for the app only). Ends with 1 if the self-test does not pass, a test window comes to the front, the installer is missing, a test build or another version, or the app finds no graphics card on a PC that has one. | 10 s |

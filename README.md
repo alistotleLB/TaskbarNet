@@ -65,14 +65,14 @@ TaskbarNet puts the six numbers that answer most of those questions where you ca
 5. **Right-click the meter** for the menu: what to show, the text colour, starting with Windows, and About.
 6. **Click the upload or download number** to see how much data your apps used, today and over the past week. Click anywhere else to close that window.
 
-Can't find it? Look for the small TaskbarNet icon by the clock (it may be under the **^** arrow). Point at it to see all six numbers, or to read why the meter is hidden.
+Can't find it? Look for the small TaskbarNet icon by the clock (it may be under the **^** arrow). Point at it to see the numbers, or to read why the meter is hidden.
 
 ## What you can do
 
 **See who is using what.** Point at CPU, GPU, RAM or VRAM to see the top three apps. Apps with many parts are added together, so a browser shows as one line, like `chrome ×18`.
 
 <p align="center">
-  <img src="docs/images/popups.png" alt="Five popups. CPU 42%: Resolve 31.2%, chrome 6.4%, obs64 3.1%. GPU 93% on an RTX 5080 Laptop GPU at 71 °C. RAM 48%, 30.6 GB of 63.7 GB. VRAM 34%, 5.4 GB of 15.9 GB. Download 12.48 MB/s: chrome 11.90 MB/s, OneDrive 0.41, svchost 0.12, and today's total of 3.8 GB down, 410 MB up">
+  <img src="docs/images/popups.png" alt="Six popups. CPU 42% at 65 °C: Resolve 31.2%, chrome 6.4%, obs64 3.1%. GPU 93% on an RTX 5080 Laptop GPU at 71 °C. RAM 48%, 30.6 GB of 63.7 GB. VRAM 34%, 5.4 GB of 15.9 GB. Download 12.48 MB/s: chrome 11.90 MB/s, OneDrive 0.41, svchost 0.12, and today's total of 3.8 GB down, 410 MB up. Disk C: 42% busy, reading 12.3 MB/s, writing 0.4 MB/s: Resolve 8.1 MB/s, chrome 2.9, MsMpEng 1.2">
   <br><sub>The popups you get when you point at a number.</sub>
 </p>
 
@@ -80,12 +80,14 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
 - **See which apps used the most data.** Click the upload or download number, or choose **Data used by apps...** in the menu. It shows the three apps that downloaded the most and the three that uploaded the most, and how much each used: today since midnight, and each of the seven days before. This needs no administrator rights.
 - **Keep free data apart.** Some internet plans don't count data at certain hours, for example from 11 pm to 7 am. Choose **Set free hours...** in that window, and data from those hours shows in a paler colour with its own total.
 - **See today's data.** The upload and download popups also show how much you have downloaded and uploaded today.
-- **Check your graphics card.** Point at GPU to see the card's name and, on NVIDIA cards, how hot it is.
+- **Check the heat.** Point at GPU to see the card's name and, on NVIDIA cards, how hot it is. Point at CPU to see how hot the processor is, if your PC reports it.
+- **Watch your disks.** Right-click the meter, choose **Display**, then **Show disk activity**, and tick one or two disks. The meter shows how busy each one is. Point at it to see how fast it reads and writes.
+- **See how much power your PC's main parts use.** Choose **Display**, then **Show power use**. The watts appear behind CPU and GPU.
 - **Works with any graphics card.** VRAM (graphics memory) shows on NVIDIA, Intel and AMD. AMD is experimental: it has not been tried on a real AMD card yet, and the popup says so.
 - **Fits your taskbar.** The text turns light or dark to match your taskbar, and the meter shows on every screen's taskbar if you have more than one.
-- **Show only what you want.** Turn the network, CPU and GPU, or RAM and VRAM columns on or off, and pick how often the numbers update (every 0.5, 1 or 2 seconds).
+- **Show only what you want.** Turn each group of numbers on or off, and pick how often the numbers update (every 0.5, 1 or 2 seconds).
 - **Start it with Windows,** so it is always there.
-- **Copy the readings** to paste into a message or a note.
+- **Fix a misbehaving taskbar.** Right-click the meter and choose **Restart Explorer**. It restarts the taskbar and the desktop, so you don't have to restart the PC. It asks first, because open folder windows can close.
 - **Stay up to date.** **About TaskbarNet...** shows which version you have, checks for a newer one, and shows what's new. It can also show the tour again.
 
 <p align="center">
@@ -101,7 +103,10 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
     <td width="50%" align="center"><img src="docs/images/meter-light.png" alt="The same meter with dark text on a light taskbar"><br><sub><b>Light taskbar.</b> The text follows your Windows colours.</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/images/menu.png" alt="The right-click menu: Network connection, Display, Position, Data used by apps, Copy readings, Start with Windows, Show which apps use the network, About TaskbarNet, Exit. Beside it, the Display list with its tick boxes"><br><sub><b>Right-click menu.</b> Everything you can change, in plain words.</sub></td>
+    <td colspan="2" align="center"><img src="docs/images/meter-more.png" alt="The meter with power use and two disks turned on: CPU 42% and 35 W, GPU 93% and 128 W, disk C: 6%, disk D: 0%"><br><sub><b>With power use and two disks turned on.</b> Both are off until you tick them.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/menu.png" alt="The right-click menu: Network connection, Display, Position, Data used by apps, Restart Explorer, Start with Windows, Show which apps use the network, About TaskbarNet, Exit. Beside it, the Display list with its tick boxes"><br><sub><b>Right-click menu.</b> Everything you can change, in plain words.</sub></td>
     <td width="50%" align="center"><img src="docs/images/about.png" alt="The About window: the icon, TaskbarNet, the version, Created by Ali Chehade Farhat, the line You have the latest version, a Check for updates button, and links to what's new and the tour"><br><sub><b>About.</b> Your version, updates, what's new and the tour.</sub></td>
   </tr>
   <tr>
@@ -131,6 +136,8 @@ Yes. It is free and open source, under the MIT license.
 - **↑ and ↓** are upload and download speed, in megabytes per second (MB/s). A 100 Mbps internet line downloads at up to about 12.5 MB/s.
 - **CPU** is how busy the processor is. **GPU** is how busy the graphics card is.
 - **RAM** is how much of the PC's memory is in use. **VRAM** is how much of the graphics card's own memory is in use.
+- **C:** or another drive letter (if you turned disks on) is how much of the time that disk is busy.
+- **W** (if you turned power use on) is watts: how much power the processor or the graphics card uses right now.
 
 **Is this an internet speed test?**
 No. It shows how fast data is moving right now, not the fastest your line can go. If nothing is downloading, the number is close to zero.
@@ -155,7 +162,9 @@ If you used the installer: open Windows **Settings**, then **Apps**, then **Inst
 
 ## Known limits
 
-- GPU temperature shows on NVIDIA cards only.
+- GPU temperature and GPU watts show on NVIDIA cards only.
+- Not every PC reports the processor's temperature or watts to Windows. Then the temperature is left out and the watts show a dash. On some PCs the only heat sensor sits near the processor, not in it, so take the temperature as a good guide. The temperature appears about half a minute after TaskbarNet starts.
+- The disk popup lists the apps that read and write the most on all disks together, and it can include some network use. Windows doesn't say which disk an app is using.
 - AMD graphics memory is experimental until someone has tried it on an AMD card. If you have one, [tell me how it goes](https://github.com/alistotleLB/TaskbarNet/issues).
 - When the Start menu opens, its animation can cover the meter for a moment.
 - Keeping administrator rights each time you sign in (the tick box under **Show which apps use the network...**) is only offered by the installed version, which lives in a folder that Windows protects. A copy without an installer (the portable one, or one you built yourself) can still restart as administrator until you sign out, and does not update itself.

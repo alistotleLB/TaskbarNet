@@ -2,6 +2,14 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.5.0 (24 December 2026)
+
+- Disk activity: see how busy one or two of your disks are, right on the meter. Turn it on under Display, Show disk activity.
+- Power use: see how many watts the processor and an NVIDIA graphics card use. Turn it on under Display, Show power use.
+- Processor temperature: point at CPU to see it, on PCs that report it to Windows.
+- Restart Explorer: a new line in the right-click menu that restarts the Windows taskbar and desktop when they misbehave. It asks first, and takes the place of Copy readings.
+- Icon by the clock: it now comes back after the taskbar restarts when TaskbarNet runs as administrator.
+
 ## 1.4.4 (22 December 2026)
 
 - General performance and stability improvements.

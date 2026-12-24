@@ -109,6 +109,110 @@ public sealed class Attachment {
     }
 }
 
+// Restarts Windows Explorer, the program that draws the taskbar and the desktop. Explorer is asked to close the way
+// installers ask it (Windows' Restart Manager), so it can save its own settings first and Windows doesn't record a crash.
+// One that refuses, hangs or stays is ended. From then on it watches until a new Explorer keeps a taskbar, and starts one
+// itself only when the old one is really gone and no other is on its way: a second one would just open a folder window.
+public static class ShellRestart {
+    internal const int Slow = 10000;        // it said it would close: this long before it is ended after all
+    internal const int Patience = 5000;     // nothing at all is running or starting: then the app starts one, again each time
+    internal const int Starting = 15000;    // one is starting but shows no taskbar
+    internal const int Steady = 1000;       // a new taskbar counts once it has stayed this long
+    internal const int Limit = 40000;
+    // True: a new Explorer runs the taskbar.
+    internal static bool Run(ShellSteps steps) {
+        uint old = steps.Shell(), fresh = 0;
+        if (old != 0) steps.Hold(old);
+        bool agreed = old != 0 && steps.Ask(old), ended = false;
+        long began = steps.Now(), quiet = began, since = 0;
+        while (true) {
+            long now = steps.Now();
+            uint shell = steps.Shell();
+            if (shell != 0 && shell != old) {
+                if (shell != fresh) { fresh = shell; since = now; }
+                if (now - since >= Steady) return true;
+                quiet = now;
+            } else {
+                fresh = 0;
+                if (old != 0 && steps.Running()) {
+                    quiet = now;
+                    if (!ended && (!agreed || now - began >= Slow)) { ended = true; steps.End(); }
+                } else if (now - quiet >= (steps.Coming(old) ? Starting : Patience)) { quiet = now; steps.Start(); }
+            }
+            if (now - began >= Limit) return false;
+            steps.Wait(100);
+        }
+    }
+}
+// What ShellRestart sees and does. The self-test has its own, with a made-up Explorer and clock.
+public class ShellSteps {
+    internal static bool AllowInTest;       // only for the test build's --restart-explorer
+    readonly DateTime begun = DateTime.Now;
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    Process held;   // the old Explorer. While it is held, Windows gives its number to no other program.
+    public virtual long Now() { return clock.ElapsedMilliseconds; }
+    public virtual void Wait(int milliseconds) { Thread.Sleep(milliseconds); }
+    // The Explorer that owns the taskbar and answers; 0 when there is none, or when another program stands in for it.
+    public virtual uint Shell() {
+        IntPtr bar = Native.FindWindow("Shell_TrayWnd", null);
+        uint pid = 0;
+        if (bar == IntPtr.Zero || Native.GetWindowThreadProcessId(bar, out pid) == 0) return 0;
+        try { using (Process process = Process.GetProcessById((int)pid)) return IsExplorer(process) && (held == null || (uint)held.Id == pid || !IsHungAppWindow(bar)) ? pid : 0; }
+        catch (Exception) { return 0; }   // it closed in between
+    }
+    static bool IsExplorer(Process process) { return string.Equals(process.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase); }
+    public virtual void Hold(uint pid) {
+        try { Process process = Process.GetProcessById((int)pid); if (process.Handle != IntPtr.Zero && IsExplorer(process)) held = process; } catch (Exception) { }
+    }
+    public virtual bool Running() { try { return held != null && !held.HasExited; } catch (Exception) { return false; } }
+    // A new Explorer has the desktop already, or was started since: its taskbar can still be on the way.
+    public virtual bool Coming(uint old) {
+        uint pid;
+        IntPtr desktop = GetShellWindow();
+        if (desktop != IntPtr.Zero && Native.GetWindowThreadProcessId(desktop, out pid) != 0 && pid != old) return true;
+        bool found = false;
+        using (Process me = Process.GetCurrentProcess()) foreach (Process process in Process.GetProcessesByName("explorer")) using (process) {
+            try { if ((uint)process.Id != old && process.SessionId == me.SessionId && process.StartTime >= begun) found = true; } catch (Exception) { }
+        }
+        return found;
+    }
+    static void Real() { if (!AllowInTest && (Program.SelfTest || Program.TestQuiet)) throw new InvalidOperationException("A test must not restart the real Explorer."); }
+    // True: Windows says that it closed and that a new one was started.
+    public virtual bool Ask(uint pid) {
+        Real();
+        if (held == null || IsHungAppWindow(Native.FindWindow("Shell_TrayWnd", null))) return false;   // it would only be waited for
+        uint session;
+        if (RmStartSession(out session, 0, new System.Text.StringBuilder(64)) != 0) return false;
+        try {
+            UniqueProcess[] one = new UniqueProcess[1];
+            one[0].Pid = held.Id; one[0].Started = held.StartTime.ToFileTimeUtc();
+            if (RmRegisterResources(session, 0, null, 1, one, 0, null) != 0) return false;
+            int closed = RmShutdown(session, 0, IntPtr.Zero);
+            int started = RmRestart(session, 0, IntPtr.Zero);   // also after a refusal: it undoes what was half done
+            Program.TestLog("restart Explorer: closed=" + closed + " started=" + started);
+            return closed == 0;
+        } catch (Exception) { return false; }
+        finally { RmEndSession(session); }
+    }
+    public virtual void End() {
+        Real();
+        // Exit code 1, as Task Manager gives: Windows then starts a new Explorer with the person's own rights.
+        try { if (held != null) Native.TerminateProcess(held.Handle, 1); } catch (Exception) { }
+    }
+    public virtual void Start() {
+        Real();
+        try { Process opened = Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe")); if (opened != null) opened.Dispose(); } catch (Exception) { }
+    }
+    [StructLayout(LayoutKind.Sequential, Pack = 4)] struct UniqueProcess { public int Pid; public long Started; }
+    [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr window);
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint session, int flags, System.Text.StringBuilder key);
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint session, uint files, string[] fileNames, uint processes, UniqueProcess[] which, uint services, string[] serviceNames);
+    [DllImport("rstrtmgr.dll")] static extern int RmShutdown(uint session, uint flags, IntPtr progress);
+    [DllImport("rstrtmgr.dll")] static extern int RmRestart(uint session, int flags, IntPtr progress);
+    [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session);
+}
+
 // Rectangles of the taskbar's buttons and boxes, read through Windows' native UI Automation (COM) interface.
 // The managed System.Windows.Automation client leaked native memory on every scan (about 20 MB an hour,
 // 2 GB after four days; measured 2026-11-21), and neither a cache request nor forced garbage collection
@@ -211,6 +315,8 @@ public class Settings {
     public bool ColorAlerts = true;     // amber/red values at high load
     public bool HoverDetails = true;    // top-3 popup
     public bool ShowNetwork = true, ShowCpuGpu = true, ShowMemory = true;
+    public bool ShowPower = false;      // watts behind CPU and GPU (this and Disks added in 1.5.0)
+    public List<string> Disks = new List<string>();   // up to two disks on the meter, each by its first drive letter ("C:"); none = no disk column. Replaced, never changed in place
     public int Interval = 1000;         // milliseconds: 500, 1000 or 2000
     public bool AllTaskbars = true;     // also show on taskbars of other monitors
     public int SecondaryOffset = 0;     // drag offset for other monitors without their own entry (settings from before 1.1.0)
@@ -318,6 +424,10 @@ static class Native {
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
+    [DllImport("user32.dll")] static extern bool ChangeWindowMessageFilter(uint message, uint action);
+    // Explorer tells every program when it has made a new taskbar, and the icon by the clock is put back on that word.
+    // Windows keeps it from a program with administrator rights unless the program asks for it.
+    public static void HearNewTaskbar() { try { ChangeWindowMessageFilter(RegisterWindowMessage("TaskbarCreated"), 1); } catch (Exception) { } }
     [DllImport("user32.dll")] public static extern bool ChangeWindowMessageFilterEx(IntPtr window, uint message, uint action, IntPtr info);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SetProp(IntPtr window, string name, IntPtr data);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr window, string name);
@@ -507,8 +617,8 @@ public sealed class HardwareUsage {
     [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetCount_v2(out uint count);
     [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetHandleByIndex_v2(uint index, out IntPtr device);
     [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetMemoryInfo(IntPtr device, out GpuMemory memory);
-    [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetName(IntPtr device, System.Text.StringBuilder name, uint length);
     [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetTemperature(IntPtr device, int sensor, out uint celsius);
+    [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetPowerUsage(IntPtr device, out uint milliwatts);
     [DllImport("nvml.dll", CallingConvention=CallingConvention.Cdecl)] static extern int nvmlShutdown();
     bool nvmlReady, nvmlMissing, nvmlLoaded;
     long nvmlRetryAt;   // after a failure the driver library is asked again at most once a minute (it is a heavy call)
@@ -553,6 +663,92 @@ public sealed class HardwareUsage {
         }
         return result;
     }
+    // A few of Windows' own counters that are read together. When they can't be opened (missing on this PC, or not ready
+    // right after sign-in) they are tried again once a minute.
+    sealed class Counters {
+        readonly string[] paths;
+        readonly IntPtr[] handles;
+        IntPtr query;
+        long retryAt;
+        int failed;
+        // Also when nobody looks at them any more: a rate would otherwise be the average since the last look.
+        public void Close() {
+            if (query != IntPtr.Zero) PdhCloseQuery(query);
+            query = IntPtr.Zero; retryAt = 0; failed = 0;
+        }
+        public Counters(params string[] what) { paths = what; handles = new IntPtr[what.Length]; }
+        // One dictionary (instance -> value) per path; null when there is nothing to read.
+        public Dictionary<string, double>[] Read() {
+            if (query == IntPtr.Zero) {
+                if (retryAt != 0 && Stopwatch.GetTimestamp() < retryAt) return null;
+                retryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60;
+                IntPtr opened;
+                if (PdhOpenQueryW(null, IntPtr.Zero, out opened) != 0) return null;
+                for (int i = 0; i < paths.Length; i++) if (PdhAddEnglishCounterW(opened, paths[i], IntPtr.Zero, out handles[i]) != 0) { PdhCloseQuery(opened); return null; }
+                query = opened;
+            }
+            if (PdhCollectQueryData(query) == 0) { failed = 0; return handles.Select(handle => ReadCounterArray(handle)).ToArray(); }
+            if (++failed >= 5) { Close(); retryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60; }   // start afresh a minute later
+            return null;
+        }
+    }
+    // ---- Disk activity: how much of the time a disk was busy, as Task Manager's "Active time" ----
+    readonly Counters disks = new Counters(@"\PhysicalDisk(*)\% Idle Time", @"\PhysicalDisk(*)\Disk Read Bytes/sec", @"\PhysicalDisk(*)\Disk Write Bytes/sec");
+    public volatile string[] DiskKeys = new string[0];             // which disks to read; set by the meter
+    public volatile DiskUse[] Disks = new DiskUse[0];              // the same disks, in the same order
+    internal static DiskUse[] DisksFrom(string[] keys, Dictionary<string, double> idle, Dictionary<string, double> read, Dictionary<string, double> written) {
+        return keys.Select(delegate(string key) {
+            DiskUse use = new DiskUse(); use.Key = key;
+            foreach (KeyValuePair<string, double> entry in idle) if (DiskList.IsOn(entry.Key, key)) {
+                // A drive that is spread over several disks shows the busiest of them.
+                double busy = 100 - entry.Value, value;
+                if (use.Busy == "—" || busy > use.Share) { use.Share = busy; use.Busy = Percent(busy); }
+                use.Read += read.TryGetValue(entry.Key, out value) ? value : double.NaN;   // one unknown part makes the whole unknown
+                use.Written += written.TryGetValue(entry.Key, out value) ? value : double.NaN;
+            }
+            return use;
+        }).ToArray();
+    }
+    void ReadDisks() {
+        string[] keys = DiskKeys;
+        if (keys.Length == 0) { disks.Close(); Disks = new DiskUse[0]; return; }
+        Dictionary<string, double> none = new Dictionary<string, double>();
+        Dictionary<string, double>[] values = disks.Read() ?? new[] { none, none, none };
+        Disks = DisksFrom(keys, values[0], values[1], values[2]);
+    }
+    // ---- Power: the processor through Windows' energy meter (Intel's and AMD's own count, "RAPL"), an NVIDIA card through its driver ----
+    readonly Counters energy = new Counters(@"\Energy Meter(*)\Power");
+    public volatile bool WantPower;                                // set by the meter
+    public volatile string CpuPower = "—", GpuPower = "—";
+    internal static string Watts(double milliwatts) {
+        double watts = Math.Round(milliwatts / 1000);
+        return milliwatts <= 0 || watts > 5000 ? "—" : watts.ToString(CultureInfo.InvariantCulture) + " W";
+    }
+    // "PKG" is the whole processor; the other lines are parts of it. A PC with two processors has two.
+    internal static string ProcessorPower(Dictionary<string, double> meters) {
+        return Watts(meters.Where(entry => entry.Key.EndsWith("_PKG", StringComparison.OrdinalIgnoreCase)).Sum(entry => entry.Value));
+    }
+    void ReadCpuPower() {
+        if (!WantPower) { energy.Close(); CpuPower = "—"; return; }
+        Dictionary<string, double>[] values = energy.Read();
+        CpuPower = values == null ? "—" : ProcessorPower(values[0]);
+    }
+    // ---- Processor temperature: the heat sensor that the PC itself reports to Windows, in tenths of a kelvin ----
+    readonly Counters heat = new Counters(@"\Thermal Zone Information(*)\High Precision Temperature");
+    readonly HeatSensor sensor = new HeatSensor();
+    long heatAt;
+    public volatile bool WantHeat = true;                          // off when the popups are off
+    public volatile bool WatchHeat;                                // the CPU popup is open: every reading, not every ten seconds
+    public volatile int CpuTemperature = -1;                       // degrees Celsius, -1 when unknown
+    void ReadHeat() {
+        if (!WantHeat) { CpuTemperature = -1; return; }
+        if (heatAt != 0 && !WatchHeat && Stopwatch.GetTimestamp() - heatAt < Stopwatch.Frequency * 10) return;
+        heatAt = Stopwatch.GetTimestamp();
+        Dictionary<string, double>[] values = heat.Read();
+        string zone = null;
+        int celsius = values == null ? -1 : HeatSensor.Processor(values[0], out zone);
+        CpuTemperature = sensor.Believe(zone, celsius);
+    }
     static readonly object CounterGate = new object();
     static IntPtr CounterBuffer;
     static uint CounterBufferSize;
@@ -594,7 +790,7 @@ public sealed class HardwareUsage {
     long lastIdle, lastTotal;
     Dictionary<string, CounterSample> lastGpu = new Dictionary<string, CounterSample>();
     int busy;
-    public volatile string Cpu = "—", Gpu = "—", Ram = "—", Vram = "—", MainGpu = "Main GPU";
+    public volatile string Cpu = "—", Gpu = "—", Ram = "—", Vram = "—";
     public ulong VramUsed, VramTotal, RamUsed, RamTotal;
     public volatile int GpuTemperature = -1;   // degrees Celsius of the main NVIDIA GPU, -1 when unknown
 
@@ -668,11 +864,17 @@ public sealed class HardwareUsage {
             catch (Exception) { }
             if (value != "—") { VramShared = false; return value; }
         }
-        GpuTemperature = -1;
+        GpuTemperature = -1; GpuPower = "—";
         ulong used, total;
         if (!ReadVramWindows(adapter, out used, out total)) return "—";
         VramUsed = used; VramTotal = total; VramShared = adapter.UsesShared;
         return Percent(100.0 * used / total);
+    }
+    bool noGpuPower;   // a driver without this question keeps its other readings
+    string ReadGpuPower(IntPtr card) {
+        uint milliwatts;
+        try { return !noGpuPower && nvmlDeviceGetPowerUsage(card, out milliwatts) == 0 ? Watts(milliwatts) : "—"; }
+        catch (EntryPointNotFoundException) { noGpuPower = true; return "—"; }
     }
     string ReadVramNvidia() {
         if (!nvmlReady) {
@@ -697,10 +899,9 @@ public sealed class HardwareUsage {
             }
         }
         if (largest.Total == 0) { NvmlLost(); return "—"; }
-        var name = new System.Text.StringBuilder(128);
-        if (nvmlDeviceGetName(main, name, 128) == 0) MainGpu = name.ToString();
         uint celsius;   // sensor 0 = NVML_TEMPERATURE_GPU (the GPU core)
         GpuTemperature = nvmlDeviceGetTemperature(main, 0, out celsius) == 0 ? (int)celsius : -1;
+        GpuPower = WantPower ? ReadGpuPower(main) : "—";
         VramUsed = largest.Used; VramTotal = largest.Total;
         return Percent(100.0 * largest.Used / largest.Total);
     }
@@ -747,7 +948,25 @@ public sealed class HardwareUsage {
         lastGpu = next;
         return engines.Count == 0 ? "—" : Percent(engines.Values.Max());
     }
+    // A test stops the readings, puts its own figures in and lets them go again.
+    internal bool Hold(bool on) {
+        if (!on) { Interlocked.Exchange(ref busy, 0); Interlocked.Exchange(ref sensing, 0); return true; }
+        return SpinWait.SpinUntil(() => Interlocked.CompareExchange(ref busy, 1, 0) == 0, 20000) && SpinWait.SpinUntil(() => Interlocked.CompareExchange(ref sensing, 1, 0) == 0, 20000);
+    }
+    int sensing;
+    // On a turn of its own, so that a slow answer here never holds up CPU, GPU, RAM and VRAM.
+    void RefreshSensors() {
+        if (Interlocked.CompareExchange(ref sensing, 1, 0) != 0) return;
+        ThreadPool.QueueUserWorkItem(delegate {
+            try {
+                try { ReadDisks(); } catch (Exception) { Disks = new DiskUse[0]; }
+                try { ReadCpuPower(); } catch (Exception) { CpuPower = "—"; }
+                try { ReadHeat(); } catch (Exception) { CpuTemperature = -1; }
+            } finally { Interlocked.Exchange(ref sensing, 0); }
+        });
+    }
     public void Refresh() {
+        RefreshSensors();
         if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
         ThreadPool.QueueUserWorkItem(delegate {
             // An unhandled exception on a thread-pool thread would end the whole process,
@@ -760,6 +979,87 @@ public sealed class HardwareUsage {
             } catch (Exception) { }
             finally { Interlocked.Exchange(ref busy, 0); }
         });
+    }
+}
+// What one disk was doing between two readings. Busy: how much of the time, as shown; Read and Written: bytes per second, NaN when unknown.
+public sealed class DiskUse {
+    public string Key = "", Busy = "—";
+    public double Share, Read, Written;
+}
+// The PC's disks as a person knows them: by drive letter and name. Windows' counters call them "0 C:", or "1 D: E:" when
+// one disk holds two drives. A disk without a letter is left out: there is nothing to recognise it by.
+public static class DiskList {
+    public const int Most = 2;
+    public sealed class Entry {
+        public string Key = "", Name = ""; public string[] Letters = new string[0];
+        public bool In(List<string> keys) { return Letters.Any(keys.Contains); }   // chosen under any of its letters: the first one can change
+    }
+    public static volatile Entry[] Known = new Entry[0];
+    static int reading;
+    static bool IsLetter(string text) { return text != null && text.Length == 2 && text[1] == ':' && text[0] >= 'A' && text[0] <= 'Z'; }
+    static string[] Letters(string instance) { return instance.ToUpperInvariant().Split(' ').Skip(1).Where(IsLetter).ToArray(); }
+    internal static bool IsOn(string instance, string key) { return Letters(instance).Contains(key); }
+    // What the settings file may hold: at most two different drive letters, in order.
+    internal static List<string> Tidy(IEnumerable<string> keys) {
+        return (keys ?? new string[0]).Select(key => (key ?? "").Trim().ToUpperInvariant()).Where(IsLetter).Distinct().Take(Most).OrderBy(key => key, StringComparer.Ordinal).ToList();
+    }
+    internal static List<string> With(List<string> keys, Entry disk) { return disk.In(keys) ? keys.Where(key => !disk.Letters.Contains(key)).ToList() : Tidy(keys.Concat(new[] { disk.Key })); }
+    // One entry per disk, named by all its drives. describe: a drive letter -> its name.
+    internal static Entry[] From(IEnumerable<string> instances, Func<string, string> describe) {
+        List<Entry> found = new List<Entry>(); HashSet<string> seen = new HashSet<string>();
+        foreach (string[] letters in instances.Select(Letters).Where(letters => letters.Length > 0).OrderBy(letters => letters[0], StringComparer.Ordinal)) {
+            if (!seen.Add(letters[0])) continue;   // one drive spread over several disks
+            Entry entry = new Entry(); entry.Key = letters[0]; entry.Letters = letters; entry.Name = string.Join(", ", letters.Select(describe).ToArray());
+            found.Add(entry);
+        }
+        return found.ToArray();
+    }
+    // As File Explorer names a drive, with its size: "Local Disk (C:) · 1.8 TB".
+    static string Describe(string letter) {
+        string name = "", size = "";
+        try {
+            DriveInfo drive = new DriveInfo(letter);
+            if (drive.IsReady) { name = drive.VolumeLabel; size = " · " + Size(drive.TotalSize); }
+        } catch (Exception) { }   // locked, or taken out in between: the letter alone
+        return (string.IsNullOrEmpty(name) ? "Local Disk" : name) + " (" + letter + ")" + size;
+    }
+    internal static string Size(double bytes) {
+        double gigabytes = bytes / 1073741824.0;
+        return gigabytes >= 1000 ? (gigabytes / 1024).ToString("0.0", CultureInfo.InvariantCulture) + " TB" : gigabytes.ToString("0", CultureInfo.InvariantCulture) + " GB";
+    }
+    // In the background, and only when somebody opens the list of disks: asking for names can wake a sleeping disk.
+    public static bool Read;                                     // has been read at least once
+    public static void Refresh(Action done) {
+        if (Interlocked.CompareExchange(ref reading, 1, 0) != 0) return;
+        ThreadPool.QueueUserWorkItem(delegate {
+            try { Known = From(new PerformanceCounterCategory("PhysicalDisk").GetInstanceNames(), Describe); }
+            catch (Exception) { }
+            Read = true; Interlocked.Exchange(ref reading, 0);
+            try { done(); } catch (InvalidOperationException) { }   // the meter closed meanwhile
+        });
+    }
+}
+// Which of the PC's heat sensors is the processor's, and whether to believe it. Many desktop boards report one that never
+// moves (28 degrees all day), so a sensor counts only after it has shown three different temperatures.
+public sealed class HeatSensor {
+    readonly HashSet<int> seen = new HashSet<int>();
+    string trusted;
+    internal int Believe(string zone, int celsius) {
+        if (celsius < 0) return -1;
+        if (zone != trusted) { trusted = zone; seen.Clear(); }   // another sensor has to show it again
+        if (seen.Count < 3) seen.Add(celsius);
+        return seen.Count >= 3 ? celsius : -1;
+    }
+    // The one that is named after the processor, or the only one there is; with several unnamed ones nobody can tell. -1 = unknown.
+    internal static int Processor(Dictionary<string, double> zones, out string zone) {
+        zone = null;
+        List<string> named = zones.Keys.Where(name => name.IndexOf("CPU", StringComparison.OrdinalIgnoreCase) >= 0).ToList();
+        if (named.Count == 0 && zones.Count == 1) named = zones.Keys.ToList();
+        if (named.Count == 0) return -1;
+        zone = named.OrderByDescending(name => zones[name]).First();   // several: the hottest
+        int celsius = (int)Math.Round(zones[zone] / 10 - 273.15);
+        if (named.Count > 1) zone = "several";
+        return celsius > 0 && celsius < 126 ? celsius : -1;
     }
 }
 // Per-application network totals from the Windows kernel network event provider.
@@ -1102,6 +1402,41 @@ public sealed class ProcessUsage {
             return Top(groups, Percent1, 100, 0.05);
         }
     }
+    // What each app read and wrote. Windows counts all disks together, and what an app reads and writes through other
+    // devices too; the disk alone needs administrator rights. The popup says so.
+    Dictionary<int, long> lastIo;
+    long lastIoAt;
+    static Dictionary<int, long> ReadIo(Dictionary<int, string> names) {
+        InstanceDataCollectionCollection all = new PerformanceCounterCategory("Process").ReadCategory();
+        InstanceDataCollection read = all["IO Read Bytes/sec"], written = all["IO Write Bytes/sec"], ids = all["ID Process"];
+        Dictionary<int, long> result = new Dictionary<int, long>();
+        foreach (InstanceData data in read.Values) {
+            string instance = data.InstanceName;
+            if (instance == "_Total" || instance == "Idle" || !ids.Contains(instance) || !written.Contains(instance)) continue;
+            int pid = (int)ids[instance].RawValue;
+            result[pid] = data.RawValue + written[instance].RawValue;
+            names[pid] = BaseName(instance);
+        }
+        return result;
+    }
+    public List<UsageRow> Disk() {
+        lock (gate) {
+            Dictionary<int, string> names = new Dictionary<int, string>();
+            if (lastIo == null || Stopwatch.GetTimestamp() - lastIoAt > Stale) { lastIo = ReadIo(names); lastIoAt = Stopwatch.GetTimestamp(); }
+            WaitSince(lastIoAt);
+            names.Clear();
+            Dictionary<int, long> now = ReadIo(names);
+            long at = Stopwatch.GetTimestamp();
+            Dictionary<string, Group> groups = new Dictionary<string, Group>();
+            foreach (KeyValuePair<int, long> entry in now) {
+                long before;
+                if (lastIo.TryGetValue(entry.Key, out before) && entry.Value >= before) Add(groups, names[entry.Key], (entry.Value - before) * (double)Stopwatch.Frequency / (at - lastIoAt));
+            }
+            lastIo = now; lastIoAt = at;
+            return Top(groups, DiskSpeed, groups.Values.Sum(g => g.Sum), 50000);
+        }
+    }
+    internal static string DiskSpeed(double bytes) { return double.IsNaN(bytes) ? "—" : (bytes / 1000000).ToString("0.0", CultureInfo.InvariantCulture) + " MB/s"; }
     static string MegabytesPerSecond(double value) { return value.ToString("0.00", CultureInfo.InvariantCulture) + " MB/s"; }
     public List<UsageRow> Network(NetworkTrace trace, bool upload, double totalMegabytes) {
         Dictionary<int, double> rates = trace.Rate(upload);
@@ -2606,6 +2941,12 @@ public static class Say {
         text.Buttons = new[] { "Restart as administrator", "Cancel" };
         return text;
     }
+    public static DialogText RestartExplorer() {
+        DialogText text = new DialogText("Restart Explorer?", "The taskbar and the desktop disappear for a moment while Windows Explorer starts again. Open folder windows can close, and files it is still copying or moving can stop.", null);
+        text.Buttons = new[] { "Restart Explorer", "Cancel" };
+        return text;
+    }
+    public static DialogText ExplorerFailed() { return new DialogText("Couldn't restart Explorer", "If the taskbar is missing, press Ctrl+Shift+Esc, choose Run new task, type explorer and press Enter.", null); }
     // The popup for upload or download, without administrator rights: two plain lines at normal brightness.
     public const string AdminNote = "Per-app network needs administrator rights.\nRight-click the meter to turn it on.";
     public static DialogText StartupFailed(bool turningOff, string details) { return new DialogText(turningOff ? "Couldn't turn off Start with Windows" : "Couldn't set TaskbarNet to start with Windows", "Try again, or restart your PC first.", details); }
@@ -3931,10 +4272,10 @@ public class Meter : Form {
         } catch (Exception) { }
     }
     readonly HardwareUsage hardware;
-    int hardwareWidth, memoryWidth, valueWidthCache, arrowWidthCache;
-    int neededValue, neededHardware, neededMemory, shrinkValue, shrinkHardware, shrinkMemory;
+    int hardwareWidth, memoryWidth, diskWidth, valueWidthCache, arrowWidthCache;
+    int neededValue, neededHardware, neededMemory, neededDisk, shrinkValue, shrinkHardware, shrinkMemory, shrinkDisk;
     // innerPx: label to its own number. colGapPx: between the three groups. Labels end on one line (labelHardware / labelMemory wide).
-    int innerPx = 4, outerPx = 2, colGapPx = 12, labelHardware, labelMemory;
+    int innerPx = 4, outerPx = 2, colGapPx = 12, labelHardware, labelMemory, labelDisk;
     // Widen immediately, but only narrow after the smaller size has lasted (~5 s), so the meter does not jitter.
     internal static int Settle(int needed, int current, ref int shrink) {
         if (needed > current || current == 0) { shrink = 0; return needed; }
@@ -3965,6 +4306,7 @@ public class Meter : Form {
     internal static Func<ProcessStartInfo, Process> StartProcess = Process.Start;   // the self-test starts nothing
     void RestartElevated() { RestartElevated(false); }
     void RestartElevated(bool keep) {
+        if (Later(delegate { RestartElevated(keep); })) return;
         try {
             ProcessStartInfo info = new ProcessStartInfo(Application.ExecutablePath, keep ? "--relaunch " + KeepAdminSwitch : "--relaunch");
             info.UseShellExecute = true; info.Verb = "runas"; info.WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory;
@@ -3975,7 +4317,7 @@ public class Meter : Form {
     }
     readonly HoverCard card = new HoverCard();
     readonly System.Windows.Forms.Timer hoverTimer = new System.Windows.Forms.Timer();
-    static readonly string[] CellNames = { "Upload", "Download", "CPU", "GPU", "RAM", "VRAM" };
+    static readonly string[] CellNames = { "Upload", "Download", "CPU", "GPU", "RAM", "VRAM", "Disk", "Disk" };
     int hoverCell = -1, hoverGeneration;
     long hoverSince, lastQuery;
     bool cardShown, querying;
@@ -3986,7 +4328,7 @@ public class Meter : Form {
     static readonly int OwnPid = CurrentPid();
     static int CurrentPid() { using (Process p = Process.GetCurrentProcess()) return p.Id; }
     static readonly Media.Typeface MeterTypeface = new Media.Typeface(new Media.FontFamily("Segoe UI Variable Small"), Wpf.FontStyles.Normal, Wpf.FontWeights.Normal, Wpf.FontStretches.Normal);
-    readonly string settingsPath = SettingsPath;
+    readonly string settingsPath = Program.SelfTest ? "" : SettingsPath;   // a self-test reads and writes nobody's settings
     // Where settings.xml is SAVED. A portable copy: beside the executable, or in the user's %APPDATA%\TaskbarNet when
     // its folder cannot be written. The installed copy: in %APPDATA%\TaskbarNet; but while it runs as administrator,
     // beside the executable in the install folder, because a program with full rights must not write into a folder
@@ -4125,6 +4467,7 @@ public class Meter : Form {
         DoubleBuffered = true;
         BackColor = Color.Black; ForeColor = Color.White;
         if (owner == null) {
+        if (isAdmin) Native.HearNewTaskbar();
         RefreshTheme(Stopwatch.GetTimestamp()); UpdateTrayIcon();
         tray.Text = "TaskbarNet — MB/s"; tray.Visible = !Program.TestQuiet && !Program.SelfTest;   // a test shows no tray icon
         tray.ContextMenuStrip = menu;
@@ -4179,6 +4522,7 @@ public class Meter : Form {
         layoutTimer.Interval = 250;
         layoutTimer.Tick += delegate {
             Place();
+            RestartDone();
             if (tourAt != 0 && Visible && Stopwatch.GetTimestamp() > tourAt) { tourAt = 0; StartTour(); }
             FollowTour();
         };
@@ -4276,7 +4620,7 @@ public class Meter : Form {
     bool settingsExisted;
     Settings LoadSettings() {
         bool found;
-        Settings loaded = ReadSettings(SettingsPlaces(settingsPath), settingsPath, out found);
+        Settings loaded = ReadSettings(Program.SelfTest ? new string[0] : SettingsPlaces(settingsPath), settingsPath, out found);
         settingsExisted = found;
         return loaded;
     }
@@ -4304,7 +4648,8 @@ public class Meter : Form {
         if (loaded.Interval != 500 && loaded.Interval != 1000 && loaded.Interval != 2000) loaded.Interval = 1000;
         if (DataRecord.HoursKey(loaded.FreeFrom, loaded.FreeUntil).Length == 0) { loaded.FreeFrom = 23; loaded.FreeUntil = 7; }
         loaded.LeftOut = (loaded.LeftOut ?? new List<string>()).Where(name => !string.IsNullOrEmpty(name)).Distinct(StringComparer.Ordinal).ToList();
-        if (!loaded.ShowNetwork && !loaded.ShowCpuGpu && !loaded.ShowMemory) loaded.ShowNetwork = loaded.ShowCpuGpu = loaded.ShowMemory = true;
+        loaded.Disks = DiskList.Tidy(loaded.Disks);
+        if (!loaded.ShowNetwork && !loaded.ShowCpuGpu && !loaded.ShowMemory && !loaded.ShowPower && loaded.Disks.Count == 0) loaded.ShowNetwork = loaded.ShowCpuGpu = loaded.ShowMemory = true;
         return loaded;
     }
     bool closing;   // while closing, a failed save is not announced (the app is going away; a dialog would hold it open)
@@ -4588,7 +4933,7 @@ public class Meter : Form {
     }
     void Changed() {
         SaveSettings(); lastSync = 0;
-        foreach (Meter m in new[] { this }.Concat(secondaries)) { m.lastRenderKey = null; m.lastMeasureKey = null; m.Place(); }
+        foreach (Meter m in new[] { this }.Concat(secondaries)) { m.lastRenderKey = null; m.lastMeasureKey = null; m.hardwareWidth = m.diskWidth = 0; m.Place(); }
     }
     // Pick-one lists are marked with a dot, on/off switches with a tick, as Windows does.
     internal const string PickOne = "pick-one";
@@ -4596,19 +4941,81 @@ public class Meter : Form {
     void AddInterval(ToolStripMenuItem parent, string text, int milliseconds) {
         parent.DropDownItems.Add(Choice(text, settings.Interval == milliseconds, delegate { settings.Interval = milliseconds; timer.Interval = milliseconds; sampler.Reset(); }));
     }
-    void CopyStats() {
-        string vram = hardware.Vram + (hardware.Vram != "—" && hardware.VramTotal > 0 ? " (" + ProcessUsage.Bytes(hardware.VramUsed) + " of " + ProcessUsage.Bytes(hardware.VramTotal) + (hardware.VramShared ? " shared" : "") + ")" : "");
-        string text = "TaskbarNet " + Program.Version + "\r\nConnection: " + rate.Name + "\r\nUpload: " + Format(rate.Up) + " MB/s\r\nDownload: " + Format(rate.Down) + " MB/s\r\nCPU: " + hardware.Cpu + "\r\nGPU: " + hardware.Gpu +
-            "\r\nGPU name: " + (GpuAdapter.ShortName ?? hardware.MainGpu) + (GpuTemperatureText().Length > 0 ? "\r\nGPU temperature: " + GpuTemperatureText() : "") + "\r\n" + TodayText() + "\r\nRAM: " + hardware.Ram + " (" + ProcessUsage.Bytes(hardware.RamUsed) + " of " + ProcessUsage.Bytes(hardware.RamTotal) + ")\r\nVRAM: " + vram;
-        // Say what happened: the menu has closed by now and nothing else shows that the copy worked.
-        bool copied = false;
-        try { Clipboard.SetText(text); copied = true; } catch (Exception) { }
-        ShowNotice(copied ? "Copied" : "Couldn't copy");
+    // "Restart Explorer": asks first, because folder windows can close and a file copy can stop. The work happens on its own
+    // thread. Whatever would close the app meanwhile (Exit, an update, more rights) waits until Explorer is back.
+    internal const string RestartMenuText = "Restart Explorer";
+    internal static Func<bool> RestartShell = delegate { return ShellRestart.Run(new ShellSteps()); };   // the self-test restarts nothing
+    volatile int restarting;   // 0 no, 1 under way, 2 it is back, 3 it isn't
+    Action afterRestart;
+    internal bool Restarting { get { return restarting != 0; } }
+    internal void RestartExplorer() {
+        if (Restarting || AppDialog.Show(Say.RestartExplorer(), DarkText()) != 0 || Restarting) return;
+        restarting = 1;
+        Thread work = new Thread(delegate() {
+            bool back = false;
+            try { back = RestartShell(); } catch (Exception e) { Program.Trouble("restart Explorer", e); }
+            restarting = back ? 2 : 3;
+        });
+        work.Start();   // not a background thread: signing out aside, the app never ends without a taskbar
+    }
+    // Asked by the layout timer and not sent by the thread: the meter may get a new window meanwhile, and a message to the old one is lost.
+    void RestartDone() {
+        if (restarting < 2) return;
+        bool back = restarting == 2;
+        restarting = 0;
+        if (!back) AppDialog.Show(Say.ExplorerFailed(), DarkText());
+        Action next = afterRestart; afterRestart = null;
+        if (next != null) next();
+    }
+    // True: Explorer is being restarted, and this is done right after.
+    internal bool Later(Action what) { if (!Restarting) return false; afterRestart = what; return true; }
+    protected override void OnFormClosing(FormClosingEventArgs e) {
+        if (primary == null && e.CloseReason != CloseReason.WindowsShutDown && e.CloseReason != CloseReason.TaskManagerClosing && Later(Close)) { e.Cancel = true; return; }
+        base.OnFormClosing(e);
     }
     void OpenFolder() {
         try { Process opened = Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\') + "\""); if (opened != null) opened.Dispose(); }
         catch (Exception) { }
     }
+    // The PC's disks with a tick for each one on the meter. With two ticked the others wait until one is unticked.
+    // Opening the list looks for the disks, and fills it again when they are known.
+    internal ToolStripMenuItem DiskMenu() {
+        ToolStripMenuItem list = new ToolStripMenuItem("Show disk activity");
+        FillDisks(list);
+        list.DropDownOpening += delegate { LookForDisks(list); };
+        return list;
+    }
+    void LookForDisks(ToolStripMenuItem list) {
+        DiskList.Refresh(delegate { BeginInvoke(new Action(delegate {
+            if (list.IsDisposed || (string)list.Tag == DisksShown()) return;
+            // Closed and opened again when there is something new, so that Windows' menu finds a place where all of it fits.
+            bool open = list.DropDown.Visible;
+            if (open) list.HideDropDown();
+            FillDisks(list); DressMenu(list.DropDown);
+            foreach (ToolStripMenuItem item in list.DropDownItems) SizeRow(item, menuScale);
+            if (open) list.ShowDropDown();
+        })); });
+    }
+    static string DisksShown() { return DiskList.Read + string.Join("|", DiskList.Known.Select(disk => disk.Name).ToArray()); }
+    void FillDisks(ToolStripMenuItem list) {
+        list.Tag = DisksShown();
+        List<string> chosen = settings.Disks;
+        DiskList.Entry[] known = DiskList.Known;
+        List<DiskList.Entry> all = known.Concat(chosen.Where(key => !known.Any(disk => disk.Letters.Contains(key))).Select(delegate(string key) { DiskList.Entry gone = new DiskList.Entry(); gone.Key = key; gone.Letters = new[] { key }; gone.Name = DiskList.Read ? key + " (not connected)" : key; return gone; })).ToList();
+        while (list.DropDownItems.Count > 0) { ToolStripItem old = list.DropDownItems[0]; list.DropDownItems.RemoveAt(0); old.Dispose(); }
+        ToolStripMenuItem head = new ToolStripMenuItem(!DiskList.Read ? "Looking for disks…" : all.Count == 0 ? "No disks found" : "Choose up to two"); head.Enabled = false;
+        list.DropDownItems.Add(head);
+        list.Checked = chosen.Count > 0;
+        bool only = ColumnCount() == 1 && chosen.Count > 0;
+        foreach (DiskList.Entry one in all) {
+            DiskList.Entry disk = one;
+            ToolStripMenuItem item = Toggle(disk.Name.Replace("&", "&&"), disk.In(chosen), delegate { settings.Disks = DiskList.With(settings.Disks, disk); });
+            // The last thing on the meter can't be switched off.
+            item.Enabled = item.Checked ? !(only && DiskList.With(chosen, disk).Count == 0) : chosen.Count < DiskList.Most;
+            list.DropDownItems.Add(item);
+        }
+    }
+    internal void FillMenu() { BuildMenu(); }   // self-test
     void BuildMenu() {
         // Dispose removed items so rebuilding the adapter list does not leak handles.
         while (menu.Items.Count > 0) { ToolStripItem item = menu.Items[0]; menu.Items.RemoveAt(0); item.Dispose(); }
@@ -4630,12 +5037,15 @@ public class Meter : Form {
         menu.Items.Add(adapters);
 
         ToolStripMenuItem display = new ToolStripMenuItem("Display");
-        int visible = ColumnCount();
         ToolStripMenuItem showNet = Toggle("Show upload and download", settings.ShowNetwork, delegate { settings.ShowNetwork = !settings.ShowNetwork; });
         ToolStripMenuItem showHw = Toggle("Show CPU and GPU", settings.ShowCpuGpu, delegate { settings.ShowCpuGpu = !settings.ShowCpuGpu; });
         ToolStripMenuItem showMem = Toggle("Show RAM and VRAM", settings.ShowMemory, delegate { settings.ShowMemory = !settings.ShowMemory; });
-        if (visible <= 1) { foreach (ToolStripMenuItem one in new[] { showNet, showHw, showMem }) if (one.Checked) one.Enabled = false; }
-        display.DropDownItems.Add(showNet); display.DropDownItems.Add(showHw); display.DropDownItems.Add(showMem);
+        ToolStripMenuItem showPower = Toggle("Show power use", settings.ShowPower, delegate { settings.ShowPower = !settings.ShowPower; });
+        ToolStripMenuItem showDisks = DiskMenu();
+        // The last thing on the meter can't be switched off.
+        List<ToolStripMenuItem> ticked = new[] { showNet, showHw, showPower, showMem }.Where(one => one.Checked).ToList();
+        if (ticked.Count <= 1 && settings.Disks.Count == 0) foreach (ToolStripMenuItem one in ticked) one.Enabled = false;
+        display.DropDownItems.Add(showNet); display.DropDownItems.Add(showHw); display.DropDownItems.Add(showPower); display.DropDownItems.Add(showMem); display.DropDownItems.Add(showDisks);
         display.DropDownItems.Add(new ToolStripSeparator());
         ToolStripMenuItem speed = new ToolStripMenuItem("Update speed");
         AddInterval(speed, "Fast (0.5 s)", 500); AddInterval(speed, "Normal (1 s)", 1000); AddInterval(speed, "Slow (2 s)", 2000);
@@ -4653,7 +5063,7 @@ public class Meter : Form {
         defaults.Click += delegate {
             Settings d = new Settings();
             settings.AutoTheme = d.AutoTheme; settings.Light = d.Light; settings.ColorAlerts = d.ColorAlerts; settings.HoverDetails = d.HoverDetails;
-            settings.ShowNetwork = d.ShowNetwork; settings.ShowCpuGpu = d.ShowCpuGpu; settings.ShowMemory = d.ShowMemory; settings.Interval = d.Interval; settings.AllTaskbars = d.AllTaskbars;
+            settings.ShowNetwork = d.ShowNetwork; settings.ShowCpuGpu = d.ShowCpuGpu; settings.ShowMemory = d.ShowMemory; settings.ShowPower = d.ShowPower; settings.Disks = d.Disks; settings.Interval = d.Interval; settings.AllTaskbars = d.AllTaskbars;
             timer.Interval = settings.Interval; Changed();
         };
         display.DropDownItems.Add(defaults);
@@ -4668,7 +5078,7 @@ public class Meter : Form {
         menu.Items.Add(new ToolStripSeparator());
 
         menu.Items.Add(DataMenuText, null, delegate { ShowDataWindow(); });
-        menu.Items.Add("Copy readings", null, delegate { CopyStats(); });
+        menu.Items.Add(RestartMenuText, null, delegate { RestartExplorer(); });
         menu.Items.Add(new ToolStripSeparator());
 
         ToolStripMenuItem startup = new ToolStripMenuItem("Start with Windows");
@@ -4739,7 +5149,7 @@ public class Meter : Form {
     // Hands over to the downloaded installer and closes, so the installer can replace the app and start it again.
     // If Windows' permission question is declined, nothing changes and "Restart to update" stays where it is.
     void RestartToUpdate() {
-        if (!Updates.RunSetup()) return;
+        if (Later(RestartToUpdate) || !Updates.RunSetup()) return;
         Program.TestLog("restart to update: installer started");
         if (about != null && !about.IsDisposed) about.Close();
         if (dataWindow != null && !dataWindow.IsDisposed) dataWindow.Close();
@@ -4895,7 +5305,7 @@ public class Meter : Form {
     string RateText(double mb) { return rate.Error.Length > 0 ? "—" : Format(mb); }
     void UpdateMeter() {
         if (menuOpen) return;
-        hardware.Refresh();
+        AskFor(); hardware.Refresh();
         long nowStamp = Stopwatch.GetTimestamp();
         if (nextUpdateCheck != 0 && nowStamp > nextUpdateCheck) { nextUpdateCheck = nowStamp + Stopwatch.Frequency * 86400; Updates.Check(); }   // once a day
         if (network.Running && nowStamp - network.LastUse > Stopwatch.Frequency * 30) { network.LastUse = nowStamp; ThreadPool.QueueUserWorkItem(delegate { try { network.Stop(); } catch (Exception e) { Program.Trouble("network stop", e); } }); }
@@ -4916,8 +5326,7 @@ public class Meter : Form {
         // Windows cuts tooltips at 63 characters. A screen reader reads this, so it carries every reading;
         // when the meter cannot be shown it says why instead, because otherwise the app just looks dead.
         string hidden = HiddenReason(placement);
-        string trayText = hidden.Length > 0 ? "TaskbarNet · " + hidden
-            : "↑" + RateText(rate.Up) + " ↓" + RateText(rate.Down) + " MB/s, CPU " + hardware.Cpu + ", GPU " + hardware.Gpu + ", RAM " + hardware.Ram + ", VRAM " + hardware.Vram;
+        string trayText = hidden.Length > 0 ? "TaskbarNet · " + hidden : TrayReadings();
         trayText = trayText.Substring(0, Math.Min(63, trayText.Length));
         if (tray.Text != trayText) tray.Text = trayText;
         if (statusPath != null && ++tick % 2 == 0) {
@@ -4990,35 +5399,65 @@ public class Meter : Form {
         ThreadPool.QueueUserWorkItem(delegate { try { DataRecord.ReadToday(60); } catch (Exception) { } finally { Interlocked.Exchange(ref readingToday, 0); } });
     }
     string GpuTemperatureText() { int t = hardware.GpuTemperature; return t >= 0 ? t.ToString(CultureInfo.InvariantCulture) + " °C" : ""; }
-    // Cells: 0 upload, 1 download, 2 CPU, 3 GPU, 4 RAM, 5 VRAM.
-    int ColumnCount() { return (settings.ShowNetwork ? 1 : 0) + (settings.ShowCpuGpu ? 1 : 0) + (settings.ShowMemory ? 1 : 0); }
-    string ColumnKey() { return (settings.ShowNetwork ? "N" : "-") + (settings.ShowCpuGpu ? "C" : "-") + (settings.ShowMemory ? "M" : "-"); }
-    // Left/right edges (relative to the window) of the network, CPU/GPU and RAM/VRAM columns; hidden columns are -1.
-    void ColumnEdges(out int netLeft, out int netRight, out int hwLeft, out int hwRight, out int memLeft, out int memRight) {
-        netLeft = netRight = hwLeft = hwRight = memLeft = memRight = -1;
-        int right = Width - outerPx;
-        if (settings.ShowMemory) { memRight = right; memLeft = right - memoryWidth; right = memLeft - colGapPx; }
-        if (settings.ShowCpuGpu) { hwRight = right; hwLeft = right - hardwareWidth; right = hwLeft - colGapPx; }
-        if (settings.ShowNetwork) { netRight = right; netLeft = right - valueWidthCache - arrowWidthCache; }
+    // Whole readings only, as many as fit: first what the meter shows, then the rest of the six main ones.
+    internal string TrayReadings() {
+        string network = "↑" + RateText(rate.Up) + " ↓" + RateText(rate.Down) + " MB/s";
+        List<string> parts = new List<string>(), rest = new List<string>();
+        (settings.ShowNetwork ? parts : rest).Add(network);
+        (settings.ShowCpuGpu ? parts : rest).AddRange(new[] { "CPU " + hardware.Cpu, "GPU " + hardware.Gpu });
+        (settings.ShowMemory ? parts : rest).AddRange(new[] { "RAM " + hardware.Ram, "VRAM " + hardware.Vram });
+        for (int row = 0; row < settings.Disks.Count; row++) parts.Add(DiskKey(row) + " " + DiskAt(row).Busy);
+        if (settings.ShowPower) parts.AddRange(new[] { "CPU " + hardware.CpuPower, "GPU " + hardware.GpuPower });
+        string text = "";
+        foreach (string part in parts.Concat(rest)) { if (text.Length + part.Length + 2 > 63) break; text += (text.Length > 0 ? ", " : "") + part; }
+        return text;
     }
-    // Cells: 0 upload, 1 download, 2 CPU, 3 GPU, 4 RAM, 5 VRAM.
-    internal bool CellVisible(int cell) { int c = cell / 2; return c == 0 ? settings.ShowNetwork : c == 1 ? settings.ShowCpuGpu : settings.ShowMemory; }
+    // Only what is shown is read; the temperature more often while somebody points at CPU.
+    internal void AskFor() {
+        hardware.DiskKeys = settings.Disks.ToArray(); hardware.WantPower = settings.ShowPower; hardware.WantHeat = settings.HoverDetails;
+        hardware.WatchHeat = hoverCell == 2 || secondaries.Any(other => other.hoverCell == 2);
+    }
+    string CpuTemperatureText() { int t = hardware.CpuTemperature; return t >= 0 ? t.ToString(CultureInfo.InvariantCulture) + " °C" : ""; }
+    // Cells: 0 upload, 1 download, 2 CPU, 3 GPU, 4 RAM, 5 VRAM, 6 and 7 the chosen disks. Two to a column, top and bottom.
+    // Power has no cell of its own: the watts stand behind CPU and GPU, in the same rows.
+    const int Columns = 4;
+    bool ColumnShown(int column) { return column == 0 ? settings.ShowNetwork : column == 1 ? settings.ShowCpuGpu || settings.ShowPower : column == 2 ? settings.ShowMemory : settings.Disks.Count > 0; }
+    int ColumnWidth(int column) { return column == 0 ? arrowWidthCache + valueWidthCache : column == 1 ? hardwareWidth : column == 2 ? memoryWidth : diskWidth; }
+    int ColumnCount() { return Enumerable.Range(0, Columns).Count(ColumnShown); }
+    string ColumnKey() { return (settings.ShowNetwork ? "N" : "-") + (settings.ShowCpuGpu ? "C" : "-") + (settings.ShowPower ? "P" : "-") + (settings.ShowMemory ? "M" : "-") + string.Join("", settings.Disks.ToArray()); }
+    // Left/right edges of the columns, relative to the window; hidden ones are -1.
+    void ColumnEdges(out int[] left, out int[] right) {
+        left = new int[Columns]; right = new int[Columns];
+        int edge = Width - outerPx;
+        for (int column = Columns - 1; column >= 0; column--) {
+            left[column] = right[column] = -1;
+            if (!ColumnShown(column)) continue;
+            right[column] = edge; left[column] = edge - ColumnWidth(column); edge = left[column] - colGapPx;
+        }
+    }
+    internal bool CellVisible(int cell) { return ColumnShown(cell / 2) && (cell != 7 || settings.Disks.Count > 1); }
     internal int HitCell(Point screenPoint) {
-        int x = screenPoint.X - Left, y = screenPoint.Y - Top;
-        int netLeft, netRight, hwLeft, hwRight, memLeft, memRight;
-        ColumnEdges(out netLeft, out netRight, out hwLeft, out hwRight, out memLeft, out memRight);
-        int half = colGapPx / 2;
-        int column = memLeft >= 0 && x >= memLeft - half ? 2 : hwLeft >= 0 && x >= hwLeft - half ? 1 : netLeft >= 0 ? 0 : hwLeft >= 0 ? 1 : 2;
-        return column * 2 + (y >= Height / 2 ? 1 : 0);
+        int x = screenPoint.X - Left, y = screenPoint.Y - Top, half = colGapPx / 2;
+        int[] left, right;
+        ColumnEdges(out left, out right);
+        int first = Enumerable.Range(0, Columns).First(column => left[column] >= 0 || column == Columns - 1), at = first;
+        for (int column = first; column < Columns; column++) if (left[column] >= 0 && x >= left[column] - half) at = column;
+        int cell = at * 2 + (y >= Height / 2 ? 1 : 0);
+        return cell == 7 && !CellVisible(7) ? 6 : cell;   // one disk: the empty row below it belongs to it
     }
     internal int CellCenterX(int cell) {
-        int netLeft, netRight, hwLeft, hwRight, memLeft, memRight;
-        ColumnEdges(out netLeft, out netRight, out hwLeft, out hwRight, out memLeft, out memRight);
-        int column = cell / 2;
-        if (column == 2) return (memLeft + memRight) / 2;
-        if (column == 1) return (hwLeft + hwRight) / 2;
-        return (netLeft + netRight) / 2;
+        int[] left, right;
+        ColumnEdges(out left, out right);
+        return (left[cell / 2] + right[cell / 2]) / 2;
     }
+    string DiskKey(int row) { List<string> chosen = settings.Disks; return row < chosen.Count ? chosen[row] : ""; }
+    DiskUse DiskAt(int row) { string key = DiskKey(row); return hardware.Disks.FirstOrDefault(disk => disk.Key == key) ?? new DiskUse(); }
+    internal int FreshWidth(float scale) {                         // self-test: as if nothing was measured before
+        valueWidthCache = hardwareWidth = memoryWidth = diskWidth = 0; lastMeasureKey = null;
+        return MeasureWidth(scale, "0.00", "0.00");
+    }
+    internal Settings Choices { get { return settings; } }          // self-test
+    internal HardwareUsage Readings { get { return hardware; } }    // self-test
     // A second copy that was started by hand says where the first one is. It stays silent while the first copy is still
     // starting (no meter window yet) and in its first 15 seconds, so two startup entries at sign-in never show a message.
     internal const int QuietStartMs = 15000;
@@ -5121,6 +5560,10 @@ public class Meter : Form {
                 else if (cell == 2) rows = usage.Cpu();
                 else if (cell == 3) rows = usage.Gpu();
                 else if (cell == 4) rows = usage.Memory(ramTotal);
+                else if (cell >= 6) {
+                    if (DiskAt(cell - 6).Busy == "—") { rows = new List<UsageRow>(); note = "Windows has no reading for this disk."; }
+                    else rows = usage.Disk();
+                }
                 else if (hardware.Vram == "—") { rows = new List<UsageRow>(); note = "Windows isn't reporting graphics memory for this card."; }
                 else rows = usage.Vram(vramTotal, vramUsed);
                 if (rows != null && rows.Count == 0 && note.Length == 0) note = "No significant activity";
@@ -5140,7 +5583,7 @@ public class Meter : Form {
         string rest = string.Join(" · ", (details ?? new string[0]).Where(d => !string.IsNullOrEmpty(d)).ToArray());
         return name + " · " + reading + (rest.Length > 0 ? "\n" + rest : "");
     }
-    // A short confirmation above the meter ("Copied"), in the popup's look, gone after 1.5 s.
+    // A short confirmation above the meter ("TaskbarNet will start with Windows"), in the popup's look, gone after 1.5 s.
     long noticeUntil;
     void ShowNotice(string text) {
         if (!Visible || !IsHandleCreated) return;
@@ -5156,20 +5599,31 @@ public class Meter : Form {
         noticeUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 2;
         hoverTimer.Start();
     }
-    void ShowReport(int cell, List<UsageRow> rows, string note) {
-        if (!Visible || cell != hoverCell) return;
+    internal string TitleFor(int cell) {
         string title;
         switch (cell) {
             case 0: title = CardTitle(CellNames[cell], Format(rate.Up) + " MB/s"); break;
             case 1: title = CardTitle(CellNames[cell], Format(rate.Down) + " MB/s"); break;
-            case 2: title = CardTitle(CellNames[cell], hardware.Cpu); break;
+            case 2: title = CardTitle(CellNames[cell], hardware.Cpu, CpuTemperatureText()); break;
             case 3: title = CardTitle(CellNames[cell], hardware.Gpu, GpuAdapter.ShortName, GpuTemperatureText()); break;
             case 4: title = CardTitle(CellNames[cell], hardware.Ram, ProcessUsage.Bytes(hardware.RamUsed) + " of " + ProcessUsage.Bytes(hardware.RamTotal)); break;
+            case 6: case 7:
+                DiskUse disk = DiskAt(cell - 6);
+                title = disk.Busy == "—" ? CardTitle(CellNames[cell] + " " + DiskKey(cell - 6), disk.Busy) : CardTitle(CellNames[cell] + " " + DiskKey(cell - 6), disk.Busy + " busy", "reading " + ProcessUsage.DiskSpeed(disk.Read), "writing " + ProcessUsage.DiskSpeed(disk.Written)); break;
             default: title = CardTitle(CellNames[cell], hardware.Vram, hardware.Vram != "—" && hardware.VramTotal > 0 ? ProcessUsage.Bytes(hardware.VramUsed) + " of " + ProcessUsage.Bytes(hardware.VramTotal) + (hardware.VramShared ? " shared" : "") : null); break;
         }
+        return title;
+    }
+    // The grey line at the bottom of the popup.
+    internal string FooterFor(int cell, int listed) {
+        return cell < 2 ? (rate.Error.Length > 0 ? "" : rate.Name + " · ") + TodayText() : cell == 5 ? VramFootnote(GpuAdapter.Main, hardware.Vram) : cell >= 6 && listed > 0 ? "Apps: all disks together, and some network use" : "";
+    }
+    void ShowReport(int cell, List<UsageRow> rows, string note) {
+        if (!Visible || cell != hoverCell) return;
+        string title = TitleFor(cell);
         float px = meterFont != null ? meterFont.Size : 12f, scale = px / 12f;
         card.NoteBright = (rows == null || rows.Count == 0) && note == AdminNote;
-        card.SetContent(title, rows ?? new List<UsageRow>(), note, cell < 2 ? (rate.Error.Length > 0 ? "" : rate.Name + " · ") + TodayText() : cell == 5 ? VramFootnote(GpuAdapter.Main, hardware.Vram) : "", px + scale, DarkText(), scale);
+        card.SetContent(title, rows ?? new List<UsageRow>(), note, FooterFor(cell, rows == null ? 0 : rows.Count), px + scale, DarkText(), scale);
         Rectangle area = Screen.FromRectangle(Bounds).Bounds;
         int x = Left + CellCenterX(cell) - card.Width / 2;
         x = Math.Max(area.Left + 4, Math.Min(x, area.Right - card.Width - 4));
@@ -5180,7 +5634,7 @@ public class Meter : Form {
         card.ShowOnTop();
         card.Invalidate();
     }
-    // Sizes the three groups and returns the meter's width. Text is measured by the engine that draws it (WPF):
+    // Sizes the groups and returns the meter's width. Text is measured by the engine that draws it (WPF):
     // measuring with GDI came out 7-8 px wider per word, and that slack sat between each label and its own number,
     // so labels looked attached to the neighbouring number. Now a label ends innerPx before its number and
     // groups are colGapPx apart. Room for "100%" is always kept, so labels never shift when a reading hits 100.
@@ -5193,7 +5647,7 @@ public class Meter : Form {
         int padding = Math.Max(3, (int)(4 * scale));
         outerPx = Math.Max(2, padding / 2); innerPx = Math.Max(2, (int)Math.Round(4 * scale)); colGapPx = Math.Max(6, (int)Math.Round(12 * scale));
         string cpuText = hardware.Cpu, gpuText = hardware.Gpu, ramText = hardware.Ram, vramText = hardware.Vram;
-        string measureKey = meterFont.Size.ToString("R", CultureInfo.InvariantCulture) + "|" + upText + "|" + downText + "|" + cpuText + "|" + gpuText + "|" + ramText + "|" + vramText + "|" + innerPx;
+        string measureKey = meterFont.Size.ToString("R", CultureInfo.InvariantCulture) + "|" + upText + "|" + downText + "|" + cpuText + "|" + gpuText + "|" + ramText + "|" + vramText + "|" + innerPx + "|" + hardware.CpuPower + "|" + hardware.GpuPower + "|" + DiskAt(0).Busy + "|" + DiskAt(1).Busy + "|" + ColumnKey();
         if (measureKey != lastMeasureKey) {
             // Text measurement is slow; only repeat it when the font or the displayed text changes.
             float size = meterFont.Size;
@@ -5201,7 +5655,10 @@ public class Meter : Form {
             int percent = W("100%");
             neededValue = new[] { W("0.00"), W(upText), W(downText) }.Max();
             labelHardware = Math.Max(W("CPU"), W("GPU")); labelMemory = Math.Max(W("RAM"), W("VRAM"));
-            neededHardware = labelHardware + innerPx + new[] { percent, W(cpuText), W(gpuText) }.Max();
+            int share = new[] { percent, W(cpuText), W(gpuText) }.Max(), watts = new[] { W("100 W"), W(hardware.CpuPower), W(hardware.GpuPower) }.Max();
+            neededHardware = labelHardware + innerPx + (settings.ShowCpuGpu ? share : 0) + (settings.ShowCpuGpu && settings.ShowPower ? innerPx : 0) + (settings.ShowPower ? watts : 0);
+            labelDisk = Math.Max(W(DiskKey(0)), W(DiskKey(1)));
+            neededDisk = labelDisk + innerPx + new[] { percent, W(DiskAt(0).Busy), W(DiskAt(1).Busy) }.Max();
             neededMemory = labelMemory + innerPx + new[] { percent, W(ramText), W(vramText) }.Max();
             arrowWidthCache = Math.Max(W("↑"), W("↓")) + Math.Max(2, (int)Math.Round(3 * scale));
             lastMeasureKey = measureKey;
@@ -5209,7 +5666,8 @@ public class Meter : Form {
         valueWidthCache = Settle(neededValue, valueWidthCache, ref shrinkValue);
         hardwareWidth = Settle(neededHardware, hardwareWidth, ref shrinkHardware);
         memoryWidth = Settle(neededMemory, memoryWidth, ref shrinkMemory);
-        return outerPx * 2 + Math.Max(0, ColumnCount() - 1) * colGapPx + (settings.ShowNetwork ? arrowWidthCache + valueWidthCache : 0) + (settings.ShowCpuGpu ? hardwareWidth : 0) + (settings.ShowMemory ? memoryWidth : 0);
+        diskWidth = Settle(neededDisk, diskWidth, ref shrinkDisk);
+        return outerPx * 2 + Math.Max(0, ColumnCount() - 1) * colGapPx + Enumerable.Range(0, Columns).Where(ColumnShown).Sum(column => ColumnWidth(column));
     }
     void Place() {
         if (menuOpen) return;
@@ -5261,7 +5719,7 @@ public class Meter : Form {
         // Redraw only when something visible changed (previously every 250 ms).
         RefreshTheme(Stopwatch.GetTimestamp());
         if (trayDirty && primary == null) UpdateTrayIcon();
-        string renderKey = string.Join("|", new[] { nextBounds.ToString(), DarkText().ToString(), ColumnKey(), pointCell.ToString(CultureInfo.InvariantCulture), tourCell.ToString(CultureInfo.InvariantCulture), upText, downText, hardware.Cpu, hardware.Gpu, hardware.Ram, hardware.Vram });
+        string renderKey = string.Join("|", new[] { nextBounds.ToString(), DarkText().ToString(), ColumnKey(), pointCell.ToString(CultureInfo.InvariantCulture), tourCell.ToString(CultureInfo.InvariantCulture), upText, downText, hardware.Cpu, hardware.Gpu, hardware.Ram, hardware.Vram, hardware.CpuPower, hardware.GpuPower, DiskAt(0).Busy, DiskAt(1).Busy });
         if (!Visible || renderKey != lastRenderKey) lastRenderKey = RenderLayered() ? renderKey : null;
         if (!Visible) Show();
         RaiseMeter();
@@ -5465,9 +5923,9 @@ public class Meter : Form {
     }
     // Where the highlight sits: the pair's own column, one row, 4 px beyond the words on each side (half the gap to the next pair).
     internal Rectangle HighlightBounds(int cell) {
-        int netLeft, netRight, hwLeft, hwRight, memLeft, memRight;
-        ColumnEdges(out netLeft, out netRight, out hwLeft, out hwRight, out memLeft, out memRight);
-        int column = cell / 2, left = column == 0 ? netLeft : column == 1 ? hwLeft : memLeft, right = column == 0 ? netRight : column == 1 ? hwRight : memRight;
+        int[] lefts, rights;
+        ColumnEdges(out lefts, out rights);
+        int left = lefts[cell / 2], right = rights[cell / 2];
         int side = Math.Max(1, Math.Min(colGapPx / 2 - 1, (int)Math.Round(4 * (meterFont != null ? meterFont.Size / 12f : 1f)))), half = Height / 2;
         return Rectangle.FromLTRB(Math.Max(0, left - side), cell % 2 == 0 ? 0 : half, Math.Min(Width, right + side), cell % 2 == 0 ? half : Height);
     }
@@ -5493,21 +5951,29 @@ public class Meter : Form {
         string up = RateText(rate.Up);
         string down = RateText(rate.Down);
         string cpu = hardware.Cpu, gpu = hardware.Gpu, ram = hardware.Ram, vram = hardware.Vram;
-        int netLeft, netRight, hwLeft, hwRight, memLeft, memRight;
-        ColumnEdges(out netLeft, out netRight, out hwLeft, out hwRight, out memLeft, out memRight);
+        int[] left, right;
+        ColumnEdges(out left, out right);
+        int netLeft = left[0], netRight = right[0], hwLeft = left[1], hwRight = right[1], memLeft = left[2];
         if (settings.ShowNetwork) {
             DrawText(drawing, "↑", netLeft, 0, half, font.Size, dim, false);
             DrawText(drawing, "↓", netLeft, half, half, font.Size, dim, false);
             DrawText(drawing, up, netRight, 0, half, font.Size, brush, true);
             DrawText(drawing, down, netRight, half, half, font.Size, brush, true);
         }
-        if (settings.ShowCpuGpu) {
+        if (ColumnShown(1)) {
             // Labels end on one shared line; each number starts innerPx after its own label.
             int labelEnd = hwLeft + labelHardware, valueStart = labelEnd + innerPx;
             DrawText(drawing, "CPU", labelEnd, 0, half, font.Size, dim, true);
             DrawText(drawing, "GPU", labelEnd, half, half, font.Size, dim, true);
-            DrawText(drawing, cpu, valueStart, 0, half, font.Size, LoadBrush(cpu, brush), false);
-            DrawText(drawing, gpu, valueStart, half, half, font.Size, LoadBrush(gpu, brush), false);
+            if (settings.ShowCpuGpu) {
+                DrawText(drawing, cpu, valueStart, 0, half, font.Size, LoadBrush(cpu, brush), false);
+                DrawText(drawing, gpu, valueStart, half, half, font.Size, LoadBrush(gpu, brush), false);
+            }
+            if (settings.ShowPower) {   // behind the percentages the watts line up on the right; alone they follow their label
+                bool after = settings.ShowCpuGpu;
+                DrawText(drawing, hardware.CpuPower, after ? hwRight : valueStart, 0, half, font.Size, brush, after);
+                DrawText(drawing, hardware.GpuPower, after ? hwRight : valueStart, half, half, font.Size, brush, after);
+            }
         }
         if (settings.ShowMemory) {
             int labelEnd = memLeft + labelMemory, valueStart = labelEnd + innerPx;
@@ -5515,6 +5981,12 @@ public class Meter : Form {
             DrawText(drawing, "VRAM", labelEnd, half, half, font.Size, dim, true);
             DrawText(drawing, ram, valueStart, 0, half, font.Size, LoadBrush(ram, brush), false);
             DrawText(drawing, vram, valueStart, half, half, font.Size, LoadBrush(vram, brush), false);
+        }
+        for (int row = 0; row < settings.Disks.Count; row++) {
+            int labelEnd = left[3] + labelDisk;
+            string busy = DiskAt(row).Busy;
+            DrawText(drawing, DiskKey(row), labelEnd, row * half, half, font.Size, dim, true);
+            DrawText(drawing, busy, labelEnd + innerPx, row * half, half, font.Size, LoadBrush(busy, brush), false);
         }
     }
     static void DrawText(Media.DrawingContext drawing, string value, double x, double y, int rowHeight, float size, Media.Brush brush, bool alignRight) {
@@ -5868,7 +6340,7 @@ public static class InstallerArt {
 }
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.4.4";
+    public const string Version = "1.5.0";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
@@ -7348,8 +7820,8 @@ static class Program {
                     m.SetLeftOut(new List<string> { "one" });
                     if (m.TodayText() != "Today: 0 KB down, 0 KB up (may be incomplete)") return 31;
                     m.SetLeftOut(new List<string>());
-                    moved = 90000000; DataRecord.ReadToday(0);   // more than the meter counted, but a connection is missing: it says so
-                    if (m.TodayText() != "Today: 90 MB down, 0 KB up (may be incomplete)") return 31;
+                    moved = 987000000000000; DataRecord.ReadToday(0);   // more than the meter counted (its real count of today is in there: never a small number here), but a connection is missing: it says so
+                    if (m.TodayText() != "Today: 987000.0 GB down, 0 KB up (may be incomplete)") return 31;
                 } finally { DataRecord.Ask = realAsk; DataRecord.Forget(); m.SetLeftOut(new List<string>()); }
             } finally { AppDialog.Quiet = false; wayOut.Dispose(); DataRecord.FreeHours = hoursBefore; }
             if (m.MenuHas("Restart as administrator…") || m.MenuHas(Meter.NetworkMenuText) == Meter.IsAdmin() || !m.StartupChoices().SequenceEqual(new[] { "Off", "On" })) return 26;
@@ -7371,6 +7843,10 @@ static class Program {
                 m.AskForNetwork(Say.NetworkAccess(true, nothing));
                 if (started != "") return 26;   // Cancel
             } finally { AppDialog.Answer = null; Meter.StartProcess = Process.Start; }
+            int restart = RestartTest(m);
+            if (restart != 0) return restart;
+            int sensors = SensorTest(m);
+            if (sensors != 0) return sensors;
             // Code 25 again: the tour really running, see-through and off-screen. It marks itself seen, follows its steps
             // with the highlight and the pointer, answers Next, Back, the arrow keys and Escape, and can be skipped.
             TourCard.Quiet = true;
@@ -7420,6 +7896,226 @@ static class Program {
         } m.Close(); }
         return 0;
     }
+#if TESTID
+    // The real steps, written down.
+    sealed class NotedSteps : ShellSteps {
+        readonly Action<string> note;
+        public NotedSteps(Action<string> write) { note = write; }
+        public override bool Ask(uint pid) { bool done = base.Ask(pid); note("asked to close: " + done); return done; }
+        public override void End() { note("ended"); base.End(); }
+        public override void Start() { note("started by the app"); base.Start(); }
+    }
+#endif
+    // A made-up Explorer (number 1) and clock. Times are in milliseconds; -1 = never.
+    sealed class MadeUpShell : ShellSteps {
+        const long Never = long.MaxValue;
+        public bool Agrees = true, Shows = true;   // Shows: a new one can be seen starting before it has a taskbar
+        public int ClosesAfterAsk = 300, ClosesAfterEnd = 200, WindowsStarts = 500, AppStarts = 800, CrashesAfter = -1;
+        public string Did = "";
+        long time, gone = Never, back = Never;
+        static long At(long from, int after) { return after < 0 ? Never : from + after; }
+        public override long Now() { return time; }
+        public override void Wait(int milliseconds) { time += milliseconds; }
+        public override uint Shell() {
+            if (time < gone) return 1;
+            if (time < back) return 0;
+            if (CrashesAfter < 0 || time < back + CrashesAfter) return 2;
+            return time < back + CrashesAfter + 700 ? 0u : 3u;
+        }
+        public override void Hold(uint pid) { }
+        public override bool Running() { return time < gone; }
+        public override bool Coming(uint old) { return Shows && back != Never && time < back; }
+        void Close(int after) { gone = At(time, after); back = gone == Never ? Never : At(gone, WindowsStarts); }
+        public override bool Ask(uint pid) { Did += "ask "; if (Agrees) Close(ClosesAfterAsk); return Agrees; }
+        public override void End() { Did += "end "; Close(ClosesAfterEnd); }
+        public override void Start() { Did += "start "; if (AppStarts >= 0) back = time + AppStarts; }
+        public bool Goes(bool wanted, string steps) { return ShellRestart.Run(this) == wanted && (wanted ? Did == steps : Did.StartsWith(steps, StringComparison.Ordinal)); }
+    }
+    // Code 35: "Restart Explorer". Every step is a stand-in: the real Explorer is never touched.
+    static int RestartTest(Meter m) {
+        if (!new MadeUpShell().Goes(true, "ask ")) return 35;   // the usual way: nothing is forced
+        if (!new MadeUpShell { Agrees = false }.Goes(true, "ask end ")) return 35;   // it refuses; Windows starts a new one
+        if (!new MadeUpShell { ClosesAfterAsk = -1 }.Goes(true, "ask end ")) return 35;   // it says yes and stays
+        if (!new MadeUpShell { WindowsStarts = -1 }.Goes(true, "ask start ")) return 35;   // it closed and nobody starts a new one: the app does
+        if (!new MadeUpShell { Agrees = false, ClosesAfterEnd = 12000, WindowsStarts = -1 }.Goes(true, "ask end start ")) return 35;   // it takes its time to end
+        if (!new MadeUpShell { WindowsStarts = 12000 }.Goes(true, "ask ")) return 35;   // the new one takes its time: no second one beside it
+        MadeUpShell shaky = new MadeUpShell { CrashesAfter = 500 };   // the new one ends at once, and the next one stays
+        if (!shaky.Goes(true, "ask ") || shaky.Shell() != 3) return 35;
+        if (!new MadeUpShell { WindowsStarts = -1, AppStarts = -1 }.Goes(false, "ask start start ")) return 35;   // tried again, and never called a success
+        MadeUpShell stuck = new MadeUpShell { Agrees = false, ClosesAfterEnd = -1 };
+        if (!stuck.Goes(false, "ask end ") || stuck.Did != "ask end ") return 35;   // never a second Explorer beside the old one
+        // The menu: in, out, and the question first.
+        if (!m.MenuHas(Meter.RestartMenuText) || m.MenuHas("Copy readings")) return 35;
+        foreach (DialogText said in new[] { Say.RestartExplorer(), Say.ExplorerFailed() })
+            foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f })
+                using (AppDialog dialog = new AppDialog(said, lightTheme, scale)) if (!dialog.LayoutOk() || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != said.Buttons.Length - 1) return 35;
+        Func<bool> real = Meter.RestartShell;
+        using (ManualResetEvent hold = new ManualResetEvent(true)) try {
+            foreach (bool yes in new[] { false, true }) foreach (bool works in new[] { true, false }) {
+                List<string> heard = new List<string>(); bool agree = yes, good = works; int runs = 0;
+                Meter.RestartShell = delegate { runs++; hold.WaitOne(10000); return good; };
+                AppDialog.Answer = delegate(DialogText text) { heard.Add(text.Heading); return agree ? 0 : 1; };
+                ToolStripItem line = m.RightClickMenu.Items.Cast<ToolStripItem>().First(item => item.Text == Meter.RestartMenuText);
+                // Exit in the middle of it waits; here something else then takes the place of closing the meter.
+                bool after = false;
+                hold.Reset(); line.PerformClick();
+                if (yes) { line.PerformClick(); m.Close(); if (m.IsDisposed || !m.Later(delegate { after = true; })) return 35; }
+                hold.Set();
+                for (int i = 0; i < 500 && m.Restarting; i++) { Application.DoEvents(); Thread.Sleep(10); }
+                if (m.Restarting || runs != (yes ? 1 : 0) || after != yes || m.Later(delegate { })) return 35;
+                if (!heard.SequenceEqual(yes && !works ? new[] { Say.RestartExplorer().Heading, Say.ExplorerFailed().Heading } : new[] { Say.RestartExplorer().Heading })) return 35;
+            }
+            return 0;
+        } finally { hold.Set(); AppDialog.Answer = null; Meter.RestartShell = real; }
+    }
+    static Dictionary<string, double> Counted(params object[] pairs) {
+        Dictionary<string, double> all = new Dictionary<string, double>();
+        for (int i = 0; i < pairs.Length; i += 2) all[(string)pairs[i]] = Convert.ToDouble(pairs[i + 1], CultureInfo.InvariantCulture);
+        return all;
+    }
+    static DiskList.Entry Lettered(params string[] letters) { DiskList.Entry disk = new DiskList.Entry(); disk.Key = letters[0]; disk.Letters = letters; return disk; }
+    // Code 36: disk activity, power use and the processor's temperature, with made-up figures.
+    static int SensorTest(Meter m) {
+        // Which disks: at most two, known by their first drive letter.
+        Func<IEnumerable<string>, string> list = keys => string.Join(" ", keys.ToArray());
+        if (list(DiskList.Tidy(new[] { " d:", null, "", "CD", "C:", "c:", "E:" })) != "C: D:" || DiskList.Tidy(null).Count != 0) return 36;
+        List<string> two = new List<string> { "C:", "D:" };
+        if (list(DiskList.With(two, Lettered("E:"))) != "C: D:" || list(DiskList.With(two, Lettered("C:"))) != "D:" || list(DiskList.With(new List<string> { "D:" }, Lettered("C:"))) != "C: D:" || list(DiskList.With(two, Lettered("B:", "D:"))) != "C:" || list(two) != "C: D:") return 36;
+        // One disk with two drives, a disk without a letter, and a drive spread over two disks.
+        DiskList.Entry[] found = DiskList.From(new[] { "_Total", "3 S:", "1 D: E:", "0 C:", "2", "4 S:" }, letter => "Drive " + letter);
+        if (list(found.Select(disk => disk.Key + "=" + disk.Name + ";")) != "C:=Drive C:; D:=Drive D:, Drive E:; S:=Drive S:;") return 36;
+        if (DiskList.Size(2000398934016.0) != "1.8 TB" || DiskList.Size(256355860480.0) != "239 GB") return 36;
+        DiskUse[] used = HardwareUsage.DisksFrom(new[] { "C:", "S:", "Z:" }, Counted("_Total", 1, "0 C:", 58.4, "3 S:", 91, "4 S:", 97), Counted("0 C:", 2500000, "3 S:", 1000000, "4 S:", 3000000), Counted("0 C:", 1000000));
+        if (list(used.Select(disk => disk.Key + disk.Busy)) != "C:42% S:9% Z:—" || used[0].Read != 2500000 || used[0].Written != 1000000 || used[1].Read != 4000000 || !double.IsNaN(used[1].Written) || ProcessUsage.DiskSpeed(used[1].Written) != "—") return 36;
+        if (HardwareUsage.DisksFrom(new[] { "C:" }, Counted("0 C:", 100.7), Counted(), Counted())[0].Busy != "0%") return 36;
+        // Watts: the whole processor, never its parts or the total line (which stays 0); no meter is a dash, not 0.
+        if (HardwareUsage.ProcessorPower(Counted("RAPL_Package0_DRAM", 2000, "RAPL_Package0_PKG", 55037, "RAPL_Package0_PP0", 40000, "_Total", 0)) != "55 W") return 36;
+        if (HardwareUsage.ProcessorPower(Counted("RAPL_Package0_PKG", 30000, "RAPL_Package1_PKG", 31000)) != "61 W" || HardwareUsage.ProcessorPower(Counted("_Total", 0)) != "—" || HardwareUsage.Watts(9000000) != "—") return 36;
+        // Heat: the only sensor or the one named after the processor; never a guess, an impossible value or one that doesn't move.
+        string zone;
+        Func<Dictionary<string, double>, int> heat = zones => { string which; return HeatSensor.Processor(zones, out which); };
+        if (heat(Counted(@"\_TZ.THRM", 3382)) != 65 || heat(Counted("A", 3382, "B", 3002)) != -1 || heat(Counted("A", 3502, @"\_TZ.CPUZ", 3382)) != 65) return 36;
+        if (heat(Counted("A", 2732)) != -1 || heat(Counted("A", 4100)) != -1 || heat(Counted("A", 3382, "B", 2732)) != -1 || heat(Counted()) != -1) return 36;
+        if (HeatSensor.Processor(Counted("A", 3502, "CPU1", 3382), out zone) != 65 || zone != "CPU1") return 36;
+        HeatSensor still = new HeatSensor(), moving = new HeatSensor();
+        for (int i = 0; i < 50; i++) if (still.Believe("A", 28 + i % 2) != -1) return 36;
+        if (moving.Believe("A", 60) != -1 || moving.Believe("A", 61) != -1 || moving.Believe(null, -1) != -1 || moving.Believe("A", 64) != 64 || moving.Believe("A", 60) != 60 || moving.Believe("B", 60) != -1) return 36;
+        // The settings file: what is wrong in it is put right, and a meter with only the new columns stays as it is.
+        string folder = Path.Combine(Path.GetTempPath(), "TaskbarNet-sensors-" + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture)), file = Path.Combine(folder, "settings.xml");
+        try {
+            Directory.CreateDirectory(folder);
+            foreach (bool none in new[] { false, true }) {
+                Settings kept = new Settings(); kept.ShowNetwork = kept.ShowCpuGpu = kept.ShowMemory = false; kept.ShowPower = false; kept.Disks = none ? new List<string> { "?" } : new List<string> { "e:", "C:", "D:" };
+                Meter.WriteSettings(file, kept);
+                bool there; Settings back = Meter.ReadSettings(new[] { file }, file, out there);
+                if (!there || back.ShowPower || back.ShowNetwork != none || back.ShowMemory != none || list(back.Disks) != (none ? "" : "C: E:")) return 36;
+            }
+            Settings watts = new Settings(); watts.ShowNetwork = watts.ShowCpuGpu = watts.ShowMemory = false; watts.ShowPower = true; bool read;
+            Meter.WriteSettings(file, watts); watts = Meter.ReadSettings(new[] { file }, file, out read);
+            if (!read || !watts.ShowPower || watts.ShowNetwork || watts.ShowCpuGpu || watts.ShowMemory) return 36;
+        } finally { try { Directory.Delete(folder, true); } catch (Exception) { } }
+        // The real counters of this PC: a disk that Windows lists has a reading within half a minute. Without the counters there is nothing to check.
+        string[] listed = new string[0];
+        try { listed = new PerformanceCounterCategory("PhysicalDisk").GetInstanceNames(); } catch (Exception) { }
+        string[] letters = DiskList.From(listed, letter => letter).Select(disk => disk.Key).ToArray();
+        HardwareUsage real = new HardwareUsage(); real.DiskKeys = letters;
+        Stopwatch wait = Stopwatch.StartNew();
+        while (letters.Length > 0 && !real.Disks.Any(disk => disk.Busy != "—")) { if (wait.ElapsedMilliseconds > 30000) return 36; real.Refresh(); Thread.Sleep(200); }
+
+        Settings s = m.Choices; HardwareUsage h = m.Readings; DiskList.Entry[] known = DiskList.Known; bool knownRead = DiskList.Read;
+        bool net = s.ShowNetwork, hw = s.ShowCpuGpu, mem = s.ShowMemory, power = s.ShowPower; List<string> disks = s.Disks; int width = m.Width;
+        if (!h.Hold(true)) return 36;
+        try {
+            // Off until somebody ticks them, and nothing is read for them until then.
+            Settings fresh = new Settings();
+            if (fresh.ShowPower || fresh.Disks.Count != 0) return 36;
+            s.ShowPower = false; s.Disks = new List<string>(); m.AskFor(); if (h.WantPower || h.DiskKeys.Length != 0) return 36;
+            s.ShowPower = true; s.Disks = two; m.AskFor(); if (!h.WantPower || list(h.DiskKeys) != "C: D:") return 36;
+            // Every mix of columns: each number is under the pointer at its own place, and no column touches the next.
+            for (int mix = 1; mix < 48; mix++) {
+                s.ShowNetwork = mix % 2 == 1; s.ShowCpuGpu = mix / 2 % 2 == 1; s.ShowMemory = mix / 4 % 2 == 1; s.ShowPower = mix / 8 % 2 == 1;
+                s.Disks = mix < 16 ? new List<string>() : mix < 32 ? new List<string> { "D:" } : two;
+                h.CpuPower = "148 W"; h.GpuPower = "320 W"; h.Disks = HardwareUsage.DisksFrom(two.ToArray(), Counted("0 C:", 0, "1 D:", 97), Counted(), Counted());
+                m.Width = m.FreshWidth(1.5f);
+                int edge = -1;
+                for (int cell = 0; cell < 8; cell++) {
+                    bool there = cell < 2 ? s.ShowNetwork : cell < 4 ? s.ShowCpuGpu || s.ShowPower : cell < 6 ? s.ShowMemory : cell - 6 < s.Disks.Count;
+                    if (m.CellVisible(cell) != there) return 36;
+                    if (!there) continue;
+                    if (m.HitCell(new Point(m.Left + m.CellCenterX(cell), m.Top + (cell % 2 == 0 ? m.Height / 4 : m.Height * 3 / 4))) != cell) return 36;
+                    Rectangle spot = m.HighlightBounds(cell);
+                    if (spot.Left < (cell % 2 == 0 ? edge : 0) || spot.Right > m.Width || spot.Width < 20) return 36;
+                    if (cell % 2 == 1 || (cell == 6 && s.Disks.Count == 1)) edge = spot.Right;
+                }
+                if (s.Disks.Count == 1 && m.HitCell(new Point(m.Right - 4, m.Bottom - 3)) != 6) return 36;   // the empty row under a single disk
+            }
+            // What is drawn: a new reading changes the picture in its own place and nowhere else.
+            s.ShowNetwork = s.ShowCpuGpu = s.ShowMemory = s.ShowPower = true; s.Disks = two;
+            Action<string, string, int> put = delegate(string cpu, string gpu, int idle) { h.CpuPower = cpu; h.GpuPower = gpu; h.Disks = HardwareUsage.DisksFrom(two.ToArray(), Counted("0 C:", 50, "1 D:", idle), Counted(), Counted()); };
+            put("35 W", "20 W", 50); m.Width = m.FreshWidth(1.5f);
+            using (Bitmap before = m.RenderBitmap())
+                for (int part = 0; part < 3; part++) {
+                    put(part == 0 ? "71 W" : "35 W", part == 1 ? "84 W" : "20 W", part == 2 ? 23 : 50);
+                    Rectangle spot = m.HighlightBounds(new[] { 2, 3, 7 }[part]); int inside = 0;
+                    using (Bitmap after = m.RenderBitmap())
+                        for (int y = 0; y < before.Height; y++) for (int x = 0; x < before.Width; x++) if (before.GetPixel(x, y) != after.GetPixel(x, y)) { if (!spot.Contains(x, y)) return 36; inside++; }
+                    if (inside < 5) return 36;
+                }
+            // Room for the watts and the disks is made, and given back when they go.
+            int wide = m.FreshWidth(1f); s.ShowPower = false; int slim = m.FreshWidth(1f); s.Disks = new List<string>(); int slimmest = m.FreshWidth(1f);
+            if (wide - slim < 25 || slim - slimmest < 40) return 36;
+            // The popups.
+            s.Disks = two; h.Cpu = "42%"; h.CpuTemperature = 65;
+            if (m.TitleFor(2) != "CPU · 42%\n65 °C") return 36;
+            h.CpuTemperature = -1; if (m.TitleFor(2) != "CPU · 42%") return 36;
+            h.Disks = HardwareUsage.DisksFrom(two.ToArray(), Counted("1 D:", 58), Counted("1 D:", 12300000), Counted("1 D:", 400000));
+            if (m.TitleFor(7) != "Disk D: · 42% busy\nreading 12.3 MB/s · writing 0.4 MB/s" || m.TitleFor(6) != "Disk C: · —" || m.FooterFor(7, 3).Length == 0 || m.FooterFor(7, 0) != "" || m.FooterFor(2, 3) != "") return 36;
+            // The menu: a third disk waits, one that is gone can still be unticked, and the last thing on the meter stays.
+            DiskList.Known = DiskList.From(new[] { "0 C:", "1 D:", "2 H:" }, letter => letter + " & co");
+            DiskList.Read = true;
+            Func<string> lines = delegate { using (ToolStripMenuItem menu = m.DiskMenu()) return string.Join("|", menu.DropDownItems.OfType<ToolStripMenuItem>().Skip(1).Select(item => item.Text + (item.Checked ? "+" : "") + (item.Enabled ? "" : "-")).ToArray()); };
+            if (lines() != "C: && co+|D: && co+|H: && co-") return 36;
+            s.Disks = new List<string> { "Z:" }; if (lines() != "C: && co|D: && co|H: && co|Z: (not connected)+") return 36;
+            using (ToolStripMenuItem menu = m.DiskMenu()) menu.DropDownItems.OfType<ToolStripMenuItem>().First(item => item.Text.StartsWith("D:", StringComparison.Ordinal)).PerformClick();
+            if (list(s.Disks) != "D: Z:") return 36;
+            // D: became the second drive of the first disk: still the same disk, ticked once, and unticked once.
+            DiskList.Known = DiskList.From(new[] { "0 C: D:", "2 H:" }, letter => letter); s.Disks = two;
+            if (lines() != "C:, D:+|H:-") return 36;
+            using (ToolStripMenuItem menu = m.DiskMenu()) menu.DropDownItems.OfType<ToolStripMenuItem>().First(item => item.Checked).PerformClick();
+            if (s.Disks.Count != 0) return 36;
+            // What the tray icon says: whole readings, and what is on the meter first.
+            s.ShowNetwork = s.ShowCpuGpu = s.ShowMemory = s.ShowPower = false; s.Disks = two; h.Disks = HardwareUsage.DisksFrom(two.ToArray(), Counted("0 C:", 94, "1 D:", 0), Counted(), Counted());
+            if (!m.TrayReadings().StartsWith("C: 6%, D: 100%, ↑", StringComparison.Ordinal)) return 36;
+            s.ShowNetwork = s.ShowCpuGpu = s.ShowMemory = s.ShowPower = true; h.Cpu = h.Gpu = h.Ram = h.Vram = "100%";
+            if (m.TrayReadings().Length > 63 || !m.TrayReadings().EndsWith("%", StringComparison.Ordinal)) return 36;
+            Func<string, ToolStripMenuItem> display = text => m.RightClickMenu.Items.OfType<ToolStripMenuItem>().First(item => item.Text == "Display").DropDownItems.OfType<ToolStripMenuItem>().First(item => item.Text == text);
+            s.ShowNetwork = s.ShowCpuGpu = s.ShowMemory = s.ShowPower = false; s.Disks = new List<string> { "D:" }; m.FillMenu();
+            if (display("Show disk activity").DropDownItems.OfType<ToolStripMenuItem>().Single(item => item.Checked).Enabled || !display("Show disk activity").Checked || !display("Show disk activity").Enabled) return 36;
+            display("Show power use").PerformClick(); if (!s.ShowPower) return 36;
+            m.FillMenu(); if (!display("Show power use").Enabled || !display("Show disk activity").DropDownItems.OfType<ToolStripMenuItem>().Single(item => item.Checked).Enabled) return 36;
+            display("Restore display defaults").PerformClick(); if (s.ShowPower || s.Disks.Count != 0 || !s.ShowNetwork || !s.ShowCpuGpu || !s.ShowMemory) return 36;
+            // Opening the list the first time: it says that it is looking, then fills itself with this PC's disks.
+            DiskList.Known = new DiskList.Entry[0]; DiskList.Read = false;
+            // Really open, but see-through, in the corner of the screen where the clock is.
+            using (ContextMenuStrip host = new ContextMenuStrip()) {
+                ToolStripMenuItem menu = m.DiskMenu(); host.Items.Add(menu);
+                if (menu.DropDownItems.Count != 1 || menu.DropDownItems[0].Text != "Looking for disks…") return 36;
+                host.Opacity = 0; host.AutoClose = false; menu.DropDown.Opacity = 0; menu.DropDown.AutoClose = false;
+                Rectangle screen = Screen.PrimaryScreen.Bounds;
+                host.Show(new Point(screen.Right - 5, screen.Bottom - 5)); menu.ShowDropDown(); wait.Restart();
+                while (menu.DropDownItems[0].Text == "Looking for disks…") { if (wait.ElapsedMilliseconds > 30000) return 36; Application.DoEvents(); Thread.Sleep(10); }
+                Rectangle at = menu.DropDown.Bounds, over = Rectangle.Intersect(at, host.Bounds);
+                if (menu.DropDownItems.Count != letters.Length + 1 || !menu.DropDown.Visible || !screen.Contains(at) || (over.Width > 12 && over.Height > 0)) return 36;
+                int row = menu.DropDownItems[0].Height;
+                foreach (ToolStripItem item in menu.DropDownItems) if (item.Height != row || row < 28) return 36;
+                menu.HideDropDown(); host.Close();
+            }
+            return 0;
+        } finally {
+            s.ShowNetwork = net; s.ShowCpuGpu = hw; s.ShowMemory = mem; s.ShowPower = power; s.Disks = disks; DiskList.Known = known; DiskList.Read = knownRead;
+            m.FreshWidth(1f); m.Width = width; m.AskFor(); m.FillMenu(); h.Hold(false);
+        }
+    }
     [STAThread] static int Main(string[] args) {
         try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
         TestLog("main: " + string.Join(" ", args));
@@ -7448,6 +8144,20 @@ static class Program {
             File.WriteAllLines(args[1], new[] { "asked: " + Program.Repo, "state: " + Updates.Now, "shown: " + Updates.StatusText(), "latest: " + Updates.Latest, "new: " + string.Join(", ", Updates.News.Select(v => v.Version + " (" + v.Items.Count + ")").ToArray()), "took: " + waited.ElapsedMilliseconds + " ms" });
             return 0;
         }
+        // Disks, power and processor temperature, read through the meter's own code: --sensor-probe <file.txt>. No window.
+        if (args.Length >= 2 && args[0] == "--sensor-probe") {
+            List<string> found = new List<string>();
+            DiskList.Refresh(delegate { });
+            HardwareUsage sensors = new HardwareUsage(); sensors.WantPower = true; sensors.WatchHeat = true;
+            for (int i = 0; i < 15; i++) {
+                sensors.DiskKeys = DiskList.Known.Select(disk => disk.Key).ToArray();
+                sensors.Refresh(); Thread.Sleep(1000);
+                found.Add(DateTime.Now.ToString("HH:mm:ss") + " CPU " + sensors.Cpu + " " + sensors.CpuPower + " " + sensors.CpuTemperature + " °C, GPU " + sensors.GpuPower + ", " + string.Join(", ", sensors.Disks.Select(disk => disk.Key + " " + disk.Busy + " r " + ProcessUsage.DiskSpeed(disk.Read) + " w " + ProcessUsage.DiskSpeed(disk.Written)).ToArray()));
+            }
+            found.AddRange(DiskList.Known.Select(disk => disk.Key + " = " + disk.Name));
+            found.AddRange(new ProcessUsage().Disk().Select(row => "app " + row.Name + " " + row.Value));
+            File.WriteAllLines(args[1], found.ToArray()); return 0;
+        }
         if (args.Length >= 2 && args[0] == "--probe") {
             List<string> lines = new List<string>();
             Sampler s = new Sampler();
@@ -7459,6 +8169,24 @@ static class Program {
             File.WriteAllLines(args[1], lines.ToArray()); return 0;
         }
 #if TESTID
+        // Test builds only. Really restarts Explorer through the app's own code and writes what happened: --restart-explorer <file.txt>.
+        // Folder windows close and a file copy stops, so never run it without the word of the person at the PC.
+        if (args.Length >= 2 && args[0] == "--restart-explorer") {
+            Func<int> folders = delegate { return Native.TopWindows().Count(delegate(IntPtr window) { System.Text.StringBuilder cls = new System.Text.StringBuilder(64); Native.GetClassName(window, cls, cls.Capacity); return cls.ToString() == "CabinetWClass"; }); };
+            List<string> lines = new List<string>();
+            Stopwatch clock = Stopwatch.StartNew();
+            Action<string> note = delegate(string line) { lines.Add(clock.ElapsedMilliseconds + " ms  " + line); };
+            File.WriteAllText(args[1], "started\r\n");   // a place that can't be written ends it here, before anything happens
+            ShellSteps.AllowInTest = true;
+            ShellSteps steps = new NotedSteps(note);
+            note("Explorer " + steps.Shell() + ", folder windows " + folders());
+            bool back = ShellRestart.Run(steps);
+            note("back: " + back + ", Explorer " + steps.Shell());
+            Thread.Sleep(5000);
+            note("folder windows " + folders());
+            File.WriteAllLines(args[1], lines.ToArray());
+            return back ? 0 : 1;
+        }
         // Test builds only. What's new as after an update from this version, opened below every other window.
         if (args.Length >= 2 && args[0] == "--news-window") {
             Application.EnableVisualStyles();   // the scroll bar as the real app shows it
