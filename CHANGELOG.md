@@ -2,6 +2,15 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.5.1 (25 December 2026)
+
+- Safer updates: if an update can't finish, your old version comes back, starts again and tells you.
+- Start with Windows: the menu now shows Off when you switched TaskbarNet off in Task Manager, and Off really stays off.
+- Taskbar that hides by itself: the meter now comes and goes with it, also over a maximized window.
+- Graphics use per app: the popup now shows a correct share for apps that run in several parts, such as browsers.
+- Several people on one PC: each person's settings and record of data used by apps are now private.
+- General performance and stability improvements.
+
 ## 1.5.0 (24 December 2026)
 
 - Disk activity: see how busy one or two of your disks are, right on the meter. Turn it on under Display, Show disk activity.

@@ -7,10 +7,13 @@ set "LOG=%~dp0build-test.log"
 echo === %date% %time% === > "%LOG%"
 echo Building... >> "%LOG%"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Build.ps1" >> "%LOG%" 2>&1
-if errorlevel 1 (
-  echo BUILD FAILED >> "%LOG%"
-) else (
-  echo BUILD OK >> "%LOG%"
-  start /wait "" "%~dp0TaskbarNet.exe" --self-test "%~dp0preview.png"
-  echo SELFTEST_EXIT=%errorlevel% >> "%LOG%"
-)
+if errorlevel 1 goto failed
+echo BUILD OK >> "%LOG%"
+start /wait "" "%~dp0TaskbarNet.exe" --self-test "%~dp0preview.png"
+rem Not inside brackets: there Windows would fill in the result from before the test.
+set "RESULT=%errorlevel%"
+echo SELFTEST_EXIT=%RESULT% >> "%LOG%"
+exit /b %RESULT%
+:failed
+echo BUILD FAILED >> "%LOG%"
+exit /b 1

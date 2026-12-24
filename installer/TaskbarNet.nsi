@@ -132,34 +132,86 @@ Function un.CloseApp
   !insertmacro CloseAppBody
 FunctionEnd
 
-; Starts the app as the person using the PC, never with the installer's administrator rights: through the
-; "start as administrator" task when that is set up (it is that person's own choice), otherwise through Explorer.
+; Starts the app as the person using the PC, never with the installer's administrator rights, and looks whether it came
+; (see Install.Launch in the app). The installed program is the new version here, so it knows the switch.
 Function LaunchApp
-  !ifdef TESTID
-    ; A test installer has no administrator rights to shed, and a test must stay inside whatever started it
-    ; (a sandboxed test runner keeps its own registry; a copy started through Explorer would not see it).
-    Exec '"$INSTDIR\TaskbarNet.exe"'
-  !else
-    ; Windows' own schtasks.exe by its full path: started by name only, Windows would look first in this installer's
-    ; own folder (Downloads, or the update folder), where any program could have put a program of that name.
-    ; Each person has their own task, "TaskbarNet (name)" (see Meter.TaskName).
-    ReadEnvStr $R2 USERNAME   ; read when the installer runs ($%...% would be the name of whoever built it)
-    nsExec::Exec '"$SYSDIR\schtasks.exe" /Query /TN "${APPID} ($R2)"'
-    Pop $0
-    ${If} $0 == "0"
-      nsExec::Exec '"$SYSDIR\schtasks.exe" /Run /TN "${APPID} ($R2)"'
-      Pop $0
-    ${EndIf}
-    ${If} $0 != "0"   ; no such task, or it could not be started (switched off, for example)
-      Exec '"$WINDIR\explorer.exe" "$INSTDIR\TaskbarNet.exe"'
-    ${EndIf}
-  !endif
+  Exec '"$INSTDIR\TaskbarNet.exe" --launch'
 FunctionEnd
 
+; One installation or removal at a time on this PC, whoever started it: they use the same file names.
+!macro OneAtATime
+  System::Call 'kernel32::CreateMutexW(p 0, i 1, w "Global\${APPID}-setup") p .r1 ?e'
+  Pop $R2
+  ${If} $1 = 0
+  ${OrIf} $R2 = 183   ; it exists already
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONINFORMATION "${APPNAME} is already being installed or removed. Wait until that is done."
+    ${EndIf}
+    SetErrorLevel 4
+    Quit
+  ${EndIf}
+!macroend
+
 Var Update   ; "1" when started by the app itself as "/S /update"
+Var Was      ; "1" = a meter ran before this installation closed it
+Var Fresh    ; "1" = nothing was installed before
+Var Swapped  ; "1" from the moment the installed program has been set aside until the new one is complete
+
+; An installation that stops half-way, for whatever reason (a full disk ends the section by itself): the version that was
+; there comes back, and so does its meter when "Restart to update" had closed it. Its About still offers the update.
+Function .onInstFailed
+  SetErrorLevel 2
+  Delete "$INSTDIR\TaskbarNet.new.exe"
+  Delete "$INSTDIR\Uninstall.new.exe"
+  ${If} $Swapped == "1"
+    ; A virus scanner may be looking at the new file: try for ten seconds. If it can't be done, the old file stays beside it.
+    StrCpy $1 0
+    ${Do}
+      Delete "$INSTDIR\TaskbarNet.exe"
+      ClearErrors
+      Rename "$INSTDIR\TaskbarNet.old.exe" "$INSTDIR\TaskbarNet.exe"
+      ${IfNot} ${Errors}
+        ${ExitDo}
+      ${EndIf}
+      Sleep 500
+      IntOp $1 $1 + 1
+    ${LoopUntil} $1 >= 20
+  ${EndIf}
+  ${If} $Fresh == "1"
+    ; Nothing was installed before, so nothing stays.
+    Delete "$INSTDIR\TaskbarNet.exe"
+    DeleteRegKey SHCTX "${UNINSTKEY}"
+  ${EndIf}
+  ${If} $Update == "1"
+    StrCpy $Was "1"
+  ${EndIf}
+  ${If} $Was == "1"
+  ${AndIf} ${FileExists} "$INSTDIR\TaskbarNet.exe"
+    ; The version that came back may be too old for --launch (it would take it for an ordinary start, with this
+    ; installer's rights), so the new version's helper does it.
+    ${If} ${FileExists} "$INSTDIR\TaskbarNet-close.exe"
+      ClearErrors
+      ExecWait '"$INSTDIR\TaskbarNet-close.exe" --launch'
+      ${If} ${Errors}   ; the helper itself is incomplete
+        Exec '"$WINDIR\explorer.exe" "$INSTDIR\TaskbarNet.exe"'
+      ${EndIf}
+    ${Else}
+      Exec '"$WINDIR\explorer.exe" "$INSTDIR\TaskbarNet.exe"'
+    ${EndIf}
+  ${EndIf}
+  Delete "$INSTDIR\TaskbarNet-close.exe"
+  ${If} $Fresh == "1"
+    SetOutPath "$TEMP"
+    RMDir "$INSTDIR"   ; only if empty
+  ${EndIf}
+FunctionEnd
 
 Function .onInit
   StrCpy $Update "0"
+  StrCpy $Swapped "0"
+  StrCpy $Was "0"
+  StrCpy $Fresh "0"
+  !insertmacro OneAtATime
   ${GetParameters} $R0
   ClearErrors
   ${GetOptions} $R0 "/update" $R1
@@ -184,35 +236,67 @@ Section "Install"
   DetailPrint "Copying ${APPNAME} to this PC..."
   SetDetailsPrint none
   SetOutPath "$INSTDIR"
-  retry:
+  ; An installation that was cut off between the two names (the power went): the program that was there comes back first.
+  ${If} ${FileExists} "$INSTDIR\TaskbarNet.old.exe"
+  ${AndIfNot} ${FileExists} "$INSTDIR\TaskbarNet.exe"
+    Rename "$INSTDIR\TaskbarNet.old.exe" "$INSTDIR\TaskbarNet.exe"
+  ${EndIf}
   ; The new version's own --exit first: up to 1.3.2 the installed copy could miss a meter that Windows had lifted into
   ; the Start menu's layer. It runs from the install folder, not the temp folder, because it has administrator rights.
+  ; It stays until the end: if something fails, it starts the meter again (.onInstFailed).
+  ${If} ${FileExists} "$INSTDIR\Uninstall.exe.old"
+  ${AndIfNot} ${FileExists} "$INSTDIR\Uninstall.exe"
+    Rename "$INSTDIR\Uninstall.exe.old" "$INSTDIR\Uninstall.exe"
+  ${EndIf}
+  ReadRegStr $R7 SHCTX "${UNINSTKEY}" "UninstallString"
   File "/oname=TaskbarNet-close.exe" "${EXE}"
+  StrCpy $0 0
+  ExecWait '"$INSTDIR\TaskbarNet-close.exe" --running' $0
+  ${If} $0 = 1
+    StrCpy $Was "1"
+  ${EndIf}
+  retry:
   ExecWait '"$INSTDIR\TaskbarNet-close.exe" --exit'
-  Delete "$INSTDIR\TaskbarNet-close.exe"
   Call CloseApp
   Pop $0
   ${If} $0 == "busy"
     ${IfNot} ${Silent}
-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${APPNAME} is still running. Right-click the meter and choose Exit, then choose Retry." IDRETRY retry
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${APPNAME} is still running. Right-click the meter and choose Exit, then choose Retry.$\r$\n$\r$\nIf someone else is also signed in to this PC, it may be running there." IDRETRY retry
     ${EndIf}
-    ; "Restart to update" has already closed the meter: start it again before giving up, so the person is never left
-    ; without it. Its About still offers the update.
-    ${If} $Update == "1"
-      Call LaunchApp
-    ${EndIf}
-    SetErrorLevel 2
     Abort "${APPNAME} is still running."
   ${EndIf}
-  SetOverwrite on
-  File "/oname=TaskbarNet.exe" "${EXE}"
-  File "/oname=LICENSE.txt" "${ROOT}\LICENSE"
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ; Everything new is written beside the old first, and only a complete copy takes its place. Each step is looked at: the
+  ; version in Windows' record is written last, so it never names a version that isn't there.
+  SetOverwrite try
+  ClearErrors
+  File "/oname=TaskbarNet.new.exe" "${EXE}"
+  WriteUninstaller "$INSTDIR\Uninstall.new.exe"
+  ${If} ${Errors}
+    Abort "The new version could not be copied."
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\TaskbarNet.exe"
+    Delete "$INSTDIR\TaskbarNet.old.exe"
+    ClearErrors
+    Rename "$INSTDIR\TaskbarNet.exe" "$INSTDIR\TaskbarNet.old.exe"
+    ${If} ${Errors}
+      Abort "The version that is there could not be replaced."
+    ${EndIf}
+    StrCpy $Swapped "1"
+  ${ElseIf} $R7 == ""
+    StrCpy $Fresh "1"
+  ${EndIf}
+  ClearErrors
+  Rename "$INSTDIR\TaskbarNet.new.exe" "$INSTDIR\TaskbarNet.exe"
+  ${If} ${Errors}
+    Abort "The new version could not be put in place."
+  ${EndIf}
   ; A copy running from somewhere else (a portable one) would stop the installed one from starting: close it too.
   ExecWait '"$INSTDIR\TaskbarNet.exe" --exit'
 
+  StrCpy $R5 "0"   ; "1" = the old uninstaller is set aside
+  StrCpy $R6 "0"   ; "1" = something could not be written
+  ClearErrors
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "${SHOWNAME}"
-  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr SHCTX "${UNINSTKEY}" "Publisher" "${PUBLISHER}"
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayIcon" "$INSTDIR\TaskbarNet.exe"
   WriteRegStr SHCTX "${UNINSTKEY}" "InstallLocation" "$INSTDIR"
@@ -222,6 +306,43 @@ Section "Install"
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoModify" 1
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" 1
   WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" 400
+  ${If} ${Errors}
+    StrCpy $R6 "1"
+  ${EndIf}
+  Delete "$INSTDIR\Uninstall.exe.old"
+  ${If} ${FileExists} "$INSTDIR\Uninstall.exe"
+    ClearErrors
+    Rename "$INSTDIR\Uninstall.exe" "$INSTDIR\Uninstall.exe.old"
+    ${If} ${Errors}
+      StrCpy $R6 "1"
+    ${Else}
+      StrCpy $R5 "1"
+    ${EndIf}
+  ${EndIf}
+  ${If} $R6 == "0"
+    ClearErrors
+    Rename "$INSTDIR\Uninstall.new.exe" "$INSTDIR\Uninstall.exe"
+    ${IfNot} ${Errors}
+      WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
+    ${EndIf}
+    ${If} ${Errors}
+      StrCpy $R6 "1"
+    ${EndIf}
+  ${EndIf}
+  ${If} $R6 == "1"
+    ${If} $R5 == "1"
+      Delete "$INSTDIR\Uninstall.exe"
+      Rename "$INSTDIR\Uninstall.exe.old" "$INSTDIR\Uninstall.exe"
+    ${EndIf}
+    Abort "Windows' record of the new version could not be written."
+  ${EndIf}
+  StrCpy $Fresh "0"
+  StrCpy $Swapped "0"   ; from here on the new version is the one that is installed
+  Delete /REBOOTOK "$INSTDIR\TaskbarNet.old.exe"
+  Delete "$INSTDIR\Uninstall.exe.old"
+  Delete "$INSTDIR\TaskbarNet-close.exe"
+  ; Nice to have, and no reason to go back to the old version.
+  File "/oname=LICENSE.txt" "${ROOT}\LICENSE"
   CreateShortcut "$SMPROGRAMS\${SHOWNAME}.lnk" "$INSTDIR\TaskbarNet.exe"
 
   ; If Start with Windows was set up for a copy somewhere else, the installed copy takes it over (see Install.AfterInstall).
@@ -233,6 +354,7 @@ Section "Install"
 SectionEnd
 
 Function un.onInit
+  !insertmacro OneAtATime
   !ifndef TESTID
     SetShellVarContext all
     SetRegView 64
@@ -256,23 +378,45 @@ Section "Uninstall"
   Pop $0
   ${If} $0 == "busy"
     ${IfNot} ${Silent}
-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${APPNAME} is still running. Right-click the meter and choose Exit, then choose Retry." IDRETRY retry
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${APPNAME} is still running. Right-click the meter and choose Exit, then choose Retry.$\r$\n$\r$\nIf someone else is also signed in to this PC, it may be running there." IDRETRY retry
     ${EndIf}
     SetErrorLevel 2
     Abort "${APPNAME} is still running."
   ${EndIf}
-  ; Start with Windows, in both its forms: every person's sign-in task for this copy (the app removes them, by the
-  ; full path of Windows' own schtasks.exe), and this person's startup entry. Done only now that the app is known to
-  ; be closed and its file free (CloseApp above), so a removal that fails leaves Start with Windows as it was.
-  ExecWait '"$INSTDIR\TaskbarNet.exe" --remove-tasks'
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APPID}"
-
-  Delete "$INSTDIR\TaskbarNet.exe"
+  ; The program gets another name first. If Windows refuses that, nothing has been changed yet and it can be tried again.
+  ; Without the program under its own name, an earlier removal stopped half-way: this one goes on from there.
   ${If} ${FileExists} "$INSTDIR\TaskbarNet.exe"
-    ; Still there (in use again, or it could not be deleted): stop, and leave Windows' record so it can be tried again.
-    SetErrorLevel 2
-    Abort "${APPNAME} could not be removed."
+    Delete "$INSTDIR\TaskbarNet-remove.exe"
+    ClearErrors
+    Rename "$INSTDIR\TaskbarNet.exe" "$INSTDIR\TaskbarNet-remove.exe"
+    ${If} ${Errors}
+      SetErrorLevel 2
+      Abort "${APPNAME} could not be removed."
+    ${EndIf}
+  ${ElseIf} ${FileExists} "$INSTDIR\TaskbarNet-remove.exe"
+    ExecWait '"$INSTDIR\TaskbarNet-remove.exe" --exit'   ; a meter can still be running from it
   ${EndIf}
+  ; Start with Windows, in both its forms (every person's sign-in task for this copy, and the startup entry of the person
+  ; signed in), and what is never needed again in that person's own folders: today's data per app and a downloaded update.
+  ; The app does it (Install.Leave): those folders are controlled by other programs, and this runs with administrator rights.
+  StrCpy $0 1
+  ExecWait '"$INSTDIR\TaskbarNet-remove.exe" --uninstall' $0
+  ${If} $0 != 0
+  ${AndIfNot} ${Silent}
+    MessageBox MB_OK|MB_ICONINFORMATION "Windows kept a sign-in task for ${APPNAME}. It does nothing once ${APPNAME} is gone. You can delete it in Windows' Task Scheduler."
+  ${EndIf}
+  ; It has only just ended, and a virus scanner may still be looking at it: try for five seconds.
+  StrCpy $1 0
+  ${Do}
+    ClearErrors
+    Delete "$INSTDIR\TaskbarNet-remove.exe"
+    ${IfNot} ${Errors}
+      ${ExitDo}
+    ${EndIf}
+    Sleep 250
+    IntOp $1 $1 + 1
+  ${LoopUntil} $1 >= 20
+  Delete /REBOOTOK "$INSTDIR\TaskbarNet-remove.exe"
   Delete "$SMPROGRAMS\${SHOWNAME}.lnk"
   Delete "$INSTDIR\LICENSE.txt"
   ; The settings are kept, as the page says: those in %APPDATA%, and those an administrator-run meter saved here
@@ -282,18 +426,12 @@ Section "Uninstall"
   Delete "$INSTDIR\errors.log"
   Delete "$INSTDIR\data-use*.xml"   ; which apps used how much data, per day: not a setting, so it goes
   Delete "$INSTDIR\data-use*.tmp"
-  Delete "$INSTDIR\${APPID}-task.xml"
+  Delete "$INSTDIR\${APPID}-task*.xml"
+  Delete "$INSTDIR\TaskbarNet.old.exe"
+  Delete "$INSTDIR\TaskbarNet.new.exe"
+  Delete "$INSTDIR\TaskbarNet-close.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\update"
   RMDir "$INSTDIR"   ; only if empty: nothing that the installer or the app did not put there is ever deleted
   DeleteRegKey SHCTX "${UNINSTKEY}"
-
-  ; A downloaded update of the person removing the app. This runs with administrator rights in a folder that other
-  ; programs control, so it removes one kind of file by name and empty folders, and never a whole folder tree.
-  SetShellVarContext current
-  Delete "$APPDATA\${APPID}\data-use.xml"
-  Delete "$APPDATA\${APPID}\data-use.xml.tmp"
-  Delete "$LOCALAPPDATA\${APPID}\update\TaskbarNet-Setup-*"
-  RMDir "$LOCALAPPDATA\${APPID}\update"
-  RMDir "$LOCALAPPDATA\${APPID}"
 SectionEnd

@@ -4,6 +4,9 @@
 param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\live'), [string[]]$AlsoUntouched = @(), [switch]$NoBuild)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Foreground.ps1')
+. (Join-Path $PSScriptRoot 'Work-Folder.ps1')
+Assert-TestFolder $Work
+Enter-TestTurn
 $S = $Work
 $pf = Join-Path $S 'pf'                       # stands in for Program Files
 $home1 = Join-Path $pf 'TaskbarNetTest'       # where the test copy is installed
@@ -52,8 +55,8 @@ $feed = $null
 try {
     # ---- 0. Two test builds: an older one (1.1.9) and the current source -------------------------------------
     if (-not $NoBuild) {
-        if (Test-Path $S) { Remove-Item $S -Recurse -Force }
-        $null = New-Item -ItemType Directory -Force $S, (Join-Path $S 'src-old\installer')
+        Use-TestFolder $S -Clear
+        $null = New-Item -ItemType Directory -Force (Join-Path $S 'src-old\installer')
         foreach ($f in 'TaskbarNet.cs', 'app.manifest', 'TaskbarNet.ico', 'CHANGELOG.md', 'LICENSE', 'Build.ps1') { Copy-Item (Join-Path $Project $f) (Join-Path $S 'src-old') }
         Copy-Item (Join-Path $Project 'installer\*') (Join-Path $S 'src-old\installer')
         $utf8 = New-Object Text.UTF8Encoding($false)
@@ -69,6 +72,8 @@ try {
         & (Join-Path $Project 'Build.ps1') -OutDir (Join-Path $S 'new') -TestId 3>$null | Out-Null
     }
     $oldSetup = Join-Path $S 'old\dist\TaskbarNet-Setup.exe'; $newSetup = Join-Path $S 'new\dist\TaskbarNet-Setup.exe'
+    # A real installer would ask Windows for permission and work on the real app: never run one here (-NoBuild takes what is there).
+    foreach ($setup in $oldSetup, $newSetup) { if ((Get-Item -LiteralPath $setup).VersionInfo.Comments -notlike 'Test build*') { throw "Not a test installer: $setup" } }
     $newVersion = (Get-Item (Join-Path $S 'new\TaskbarNet.exe')).VersionInfo.ProductVersion
     Check 'two test builds exist (old 1.1.9, new from the source)' ((Get-Item $oldSetup).VersionInfo.ProductVersion -eq '1.1.9' -and (Get-Item $newSetup).VersionInfo.ProductVersion -eq $newVersion -and $newVersion -ne '1.1.9') "old $((Get-Item $oldSetup).VersionInfo.ProductVersion), new $newVersion"
     foreach ($leftover in $home1, $roaming, $local, $log) { if (Test-Path $leftover) { Remove-Item $leftover -Recurse -Force } }
@@ -206,10 +211,60 @@ try {
     Check 'blocked update: the old version is still the installed one' ((Get-Item $exe).VersionInfo.ProductVersion -eq '1.1.9' -and (Get-ItemProperty $uninstKey).DisplayVersion -eq '1.1.9') "$((Get-Item $exe).VersionInfo.ProductVersion), record $((Get-ItemProperty $uninstKey).DisplayVersion)"
     Check 'blocked update: the meter was closed and started again' ($was.Count -eq 1 -and (LogText).Substring($mark) -match '1\.1\.9 main: the meter closed' -and (Wait-Until { (LogText).Substring($mark) -match '1\.1\.9 start: installed=True' } 15) -and (Wait-Until { $now = @(TestMeters); $now.Count -eq 1 -and $now[0].Id -ne $was[0] -and $now[0].Path -eq $exe } 5)) "before $($was -join ','), after $((TestMeters | ForEach-Object Id) -join ',')"
     Check 'blocked update: nothing extra is left in the install folder' (-not (Test-Path (Join-Path $home1 'TaskbarNet-close.exe')))
+    # ---- 3d. An update that stops half-way (a folder stands where a file has to go): the old version, its record and its meter come back
+    foreach ($way in @(@{ name = 'TaskbarNet.new.exe'; what = 'the new file cannot be written' }, @{ name = 'TaskbarNet.old.exe'; what = 'the old file cannot be set aside' }, @{ name = 'Uninstall.exe.old'; what = 'it stops after the program was replaced' })) {
+        $block = Join-Path $home1 $way.name
+        $null = Wait-Until { (TestMeters).Count -eq 1 } 15; Start-Sleep -Seconds 2
+        $was = @(TestMeters | ForEach-Object Id); $mark = (LogText).Length
+        $null = New-Item -ItemType Directory -Force $block; Set-Content (Join-Path $block 'keep.txt') 'x'
+        $code = Run-Hidden $newSetup "/S /update /D=$home1" 90
+        Check "half an update ($($way.what)): the installer gives up with 2" ($code -eq 2) "exit $code"
+        Check "half an update ($($way.what)): the old version and its record are back" ((Test-Path $exe -PathType Leaf) -and (Get-Item $exe).VersionInfo.ProductVersion -eq '1.1.9' -and (Get-ItemProperty $uninstKey).DisplayVersion -eq '1.1.9' -and (Get-Item (Join-Path $home1 'Uninstall.exe')).VersionInfo.ProductVersion -eq '1.1.9') "$((Get-Item $exe -ErrorAction SilentlyContinue).VersionInfo.ProductVersion), record $((Get-ItemProperty $uninstKey).DisplayVersion), uninstaller $((Get-Item (Join-Path $home1 'Uninstall.exe')).VersionInfo.ProductVersion)"
+        Check "half an update ($($way.what)): its meter runs again" ($was.Count -eq 1 -and (Wait-Until { (LogText).Substring($mark) -match '1\.1\.9 start: installed=True' } 15) -and (Wait-Until { $now = @(TestMeters); $now.Count -eq 1 -and $now[0].Id -ne $was[0] -and $now[0].Path -eq $exe } 5)) "before $($was -join ','), after $((TestMeters | ForEach-Object Id) -join ',')"
+        Remove-Item $block -Recurse -Force
+        Check "half an update ($($way.what)): nothing extra is left" (@(Get-ChildItem $home1 -Force | Where-Object { $_.Name -match '^TaskbarNet[-.](close|new|old)|^Uninstall\.(new|exe\.old)' }).Count -eq 0) "$((Get-ChildItem $home1 | ForEach-Object Name) -join ', ')"
+    }
+    # The same when the installer was started by hand (no /update): the meter that ran comes back too.
+    $block = Join-Path $home1 'TaskbarNet.old.exe'; $null = Wait-Until { (TestMeters).Count -eq 1 } 15; Start-Sleep -Seconds 2; $was = @(TestMeters | ForEach-Object Id)
+    $null = New-Item -ItemType Directory -Force $block; Set-Content (Join-Path $block 'keep.txt') 'x'
+    $code = Run-Hidden $newSetup "/S /D=$home1" 90
+    Check 'half an installation by hand: gives up with 2 and the meter that ran is back' ($code -eq 2 -and $was.Count -eq 1 -and (Wait-Until { $now = @(TestMeters); $now.Count -eq 1 -and $now[0].Id -ne $was[0] } 20)) "exit $code, before $($was -join ','), after $((TestMeters | ForEach-Object Id) -join ',')"
+    Remove-Item -LiteralPath $block -Recurse -Force
+    # Two at once: the second leaves everything alone.
+    $made = $false; $other = New-Object Threading.Mutex($true, 'Global\TaskbarNetTest-setup', [ref]$made); $was = @(TestMeters | ForEach-Object Id)
+    $code = Run-Hidden $newSetup "/S /update /D=$home1" 30
+    Check 'two installers at once: the second one gives up and touches nothing' ($made -and $code -eq 4 -and (Get-Item $exe).VersionInfo.ProductVersion -eq '1.1.9' -and "$(@(TestMeters | ForEach-Object Id))" -eq "$was") "exit $code"
+    $other.Dispose()
+    # A first installation that fails leaves nothing.
+    $fresh = Join-Path (Split-Path $home1) 'TaskbarNetTest-fresh'; Rename-Item -LiteralPath $uninstKey 'TaskbarNetTest-kept'
+    $null = New-Item -ItemType Directory -Force (Join-Path $fresh 'Uninstall.exe'); Set-Content (Join-Path $fresh 'Uninstall.exe\keep.txt') 'x'; $null = New-Item -ItemType Directory -Force (Join-Path $fresh 'Uninstall.exe.old'); Set-Content (Join-Path $fresh 'Uninstall.exe.old\keep.txt') 'x'
+    $code = Run-Hidden $newSetup "/S /D=$fresh" 90
+    Check 'a first installation that fails: 2, no program and no record left' ($code -eq 2 -and -not (Test-Path (Join-Path $fresh 'TaskbarNet.exe')) -and -not (Test-Path $uninstKey)) "exit $code, $((Get-ChildItem $fresh | ForEach-Object Name) -join ', '), record $(Test-Path $uninstKey)"
+    if (Test-Path $uninstKey) { Remove-Item $uninstKey -Recurse -Force }
+    Rename-Item -LiteralPath ($uninstKey + '-kept') 'TaskbarNetTest'
+    # The person is told: a meter that finds the older version after it had started an update says so, once.
+    # The older test copy's own --exit finds nothing (see above), so the new version's closes it.
+    $null = Run-Hidden (Join-Path $S 'new\TaskbarNet.exe') '--exit' 20; $null = Wait-Until { (TestMeters).Count -eq 0 } 10
+    $own = Join-Path $roaming 'settings.xml'
+    [IO.File]::WriteAllText($own, ([IO.File]::ReadAllText($own) -replace '<UpdatingTo\s*/>|<UpdatingTo>.*?</UpdatingTo>', "<UpdatingTo>$newVersion</UpdatingTo>"))
+    foreach ($told in $true, $false) {
+        $mark = (LogText).Length; Start-Process $exe
+        $null = Wait-Until { (LogText).Substring($mark) -match '1\.1\.9 start: installed=True' } 15
+        $said = Wait-Until { (LogText).Substring($mark) -match "dialog: The update didn't finish" } 6
+        Check "half an update: the next start says so ($(if ($told) { 'the first time' } else { 'not again' }))" ($said -eq $told)
+        $null = Run-Hidden (Join-Path $S 'new\TaskbarNet.exe') '--exit' 20; $null = Wait-Until { (TestMeters).Count -eq 0 } 10
+    }
     $code = Run-Hidden $newSetup "/S /update /D=$home1"
     Check 'blocked update: the same update goes through once the file is free' ($code -eq 0 -and (Get-Item $exe).VersionInfo.ProductVersion -eq $newVersion -and (Wait-Until { (TestMeters).Count -eq 1 } 15)) "exit $code, $((Get-Item $exe).VersionInfo.ProductVersion), $((TestMeters).Count) running"
     $null = Run-Hidden $exe '--exit' 20
     $null = Wait-Until { (TestMeters).Count -eq 0 } 10
+
+    # A removal that stopped half-way (the program already has its other name) can be done again. Then everything is put back for the next part.
+    Rename-Item -LiteralPath $exe 'TaskbarNet-remove.exe'
+    $null = Run-Hidden (Join-Path $home1 'Uninstall.exe') '/S' 30
+    Check 'half a removal: the next one finishes it' (Wait-Until { -not (Test-Path $uninstKey) -and -not (Test-Path (Join-Path $home1 'TaskbarNet-remove.exe')) -and -not (Test-Path (Join-Path $home1 'Uninstall.exe')) } 20) "$((Get-ChildItem $home1 -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
+    Start-Sleep -Seconds 1; $code = Run-Hidden $newSetup "/S /D=$home1"
+    Check 'half a removal: installing again works' ($code -eq 0 -and (Test-Path $exe)) "exit $code"
 
     # ---- 4. Uninstall while the installed copy is running ---------------------------------------------------------
     $state.tag = "v$newVersion"
@@ -217,9 +272,11 @@ try {
     $null = Wait-Until { (TestMeters).Count -eq 1 } 10
     # The record of data used by apps, of a normal and of an administrator-run meter: not a setting, so it goes too.
     foreach ($record in (Join-Path $roaming 'data-use.xml'), (Join-Path $roaming 'data-use.xml.tmp'), (Join-Path $home1 'data-use-S-1-5-21-1.xml')) { Set-Content $record '<DayUseFile />' -Encoding UTF8 }
+
     $code = Run-Hidden (Join-Path $home1 'Uninstall.exe') '/S' 30
     # Since 1.3.1 the settings an administrator-run meter saved in the install folder are kept too, so the folder stays
     # with nothing but those in it.
+
     Check 'uninstall: app and uninstaller are gone; only the settings files stay' (Wait-Until { -not (Test-Path $exe) -and -not (Test-Path (Join-Path $home1 'Uninstall.exe')) -and @(Get-ChildItem $home1 -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'settings*.xml' }).Count -eq 0 } 40) "$((Get-ChildItem $home1 -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
     Check 'uninstall: the running copy was closed' ((TestMeters).Count -eq 0)
     Check 'uninstall: record, shortcut and Start with Windows entry are gone' (-not (Test-Path $uninstKey) -and -not (Test-Path $shortcut) -and -not (Get-ItemProperty $runKey).TaskbarNetTest)
@@ -231,17 +288,20 @@ try {
 } catch {
     Check "the test script itself" $false $_.Exception.Message
 } finally {
+    if ($other) { $other.Dispose() }
     $fg = Stop-Fg @($S)
     # Leave nothing behind, whatever happened.
     foreach ($m in TestMeters) { try { $m.Kill() } catch { } }
     if ($feed) { $state.stop = $true; Start-Sleep -Milliseconds 400; $feed.Dispose() }
     Remove-Item $testKey -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item $uninstKey -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $uninstKey, ($uninstKey + '-kept') -Recurse -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty $runKey TaskbarNetTest -ErrorAction SilentlyContinue
     foreach ($leftover in $roaming, $local, $shortcut) { if (Test-Path $leftover) { Remove-Item $leftover -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 $after = Real-State
 foreach ($k in $before.Keys) { Check "the real TaskbarNet is untouched: $k" ($before[$k] -eq $after[$k]) }
+if ($global:FgBad -gt 0) { Check 'no test window came to the front' $false "$($global:FgBad)" }
+Exit-TestTurn
 $results
 $fg
 'windows that were in front during the test:'; [Fg]::Seen.Keys | ForEach-Object { "  $_" }

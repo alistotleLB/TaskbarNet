@@ -51,7 +51,7 @@ public static class Fg {
             // Windows may stretch a short sleep to 15 ms, which would miss a window that is in front only briefly.
             // So the wait is measured: sleep while there is time to spare, then give way in tiny steps.
             long next = watch.ElapsedTicks + Stopwatch.Frequency * 48 / 10000;
-            while (watch.ElapsedTicks < next) Thread.Sleep(next - watch.ElapsedTicks > Stopwatch.Frequency * 20 / 1000 ? 1 : 0);
+            while (watch.ElapsedTicks < next) Thread.Sleep(next - watch.ElapsedTicks > Stopwatch.Frequency * 2 / 1000 ? 1 : 0);
         }
         Seconds = watch.Elapsed.TotalSeconds;
         timeEndPeriod(1);

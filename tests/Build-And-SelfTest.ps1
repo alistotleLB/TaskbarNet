@@ -1,7 +1,7 @@
 # Builds into a work folder (never into the source folder, where a meter may be running) and runs the self-test,
 # watching the foreground window about every 5 ms. Ends with 1 if anything is wrong: a self-test that fails or does not end,
 # a test window in front, an installer that is missing, a test build or another version, or a graphics card that is not found.
-param([int]$Runs = 1, [string]$Project = (Split-Path $PSScriptRoot), [string]$Out = (Join-Path $env:TEMP 'TaskbarNet-tests\out'), [switch]$NoPackage, [switch]$NoBuild, [switch]$AllowOldNsis)
+param([ValidateRange(1, 99)][int]$Runs = 1, [string]$Project = (Split-Path $PSScriptRoot), [string]$Out = (Join-Path $env:TEMP 'TaskbarNet-tests\out'), [switch]$NoPackage, [switch]$NoBuild, [switch]$AllowOldNsis)
 . (Join-Path $PSScriptRoot 'Foreground.ps1')
 # Low priority, inherited by the build and the test copies: the person working on this PC always comes first.
 [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'

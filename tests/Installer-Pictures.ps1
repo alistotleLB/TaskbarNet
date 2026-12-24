@@ -110,8 +110,11 @@ public static class Desk {
 '@
 }
 function Wait-For([scriptblock]$Test, [int]$Seconds = 20) { $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt $Seconds) { $r = & $Test; if ($r) { return $r }; Start-Sleep -Milliseconds 30 }; return $null }
-$null = New-Item -ItemType Directory -Force $Out
-Get-ChildItem $Out -Filter *.png | Remove-Item -Force
+. (Join-Path $PSScriptRoot 'Work-Folder.ps1')
+Assert-TestFolder $Target
+Use-TestFolder $Out
+Enter-TestTurn   # held until this script ends
+Get-ChildItem -LiteralPath $Out -Filter *.png | Remove-Item -Force
 $name = "TaskbarNetShots$PID"
 $desk = [Desk]::Open($name)
 $told = New-Object System.Collections.Generic.List[string]
@@ -149,6 +152,7 @@ try {
     $told.Add('remove controls: ' + (([Desk]::Controls($desk, $u) | Where-Object { $_ -match '\| .+ \|' }) -join '  ||  '))
     $null = [Desk]::Press($desk, $u, 1)
     $done = Wait-For { if ([Desk]::ButtonText($desk, $u, 1) -match '^&?Close$') { $true } } 60
+    if (-not $done) { throw 'The uninstaller did not finish.' }
     Start-Sleep -Milliseconds 300
     $null = [Desk]::Shot($desk, $u, (Join-Path $Out '5-removed.png'))
     $told.Add("removed: main button '" + [Desk]::ButtonText($desk, $u, 1) + "'")
@@ -160,6 +164,7 @@ try {
     foreach ($title in 'TaskbarNet Setup', 'Remove TaskbarNet') { $h = [Desk]::Find($desk, $title); if ($h -ne [IntPtr]::Zero) { $null = [Desk]::Press($desk, $h, 2) } }
     Start-Sleep -Milliseconds 300
     [Desk]::Close($desk)
+    Exit-TestTurn
 }
 # Keep only a few of the "installing" frames: the first, the middle and the last.
 $frames = @(Get-ChildItem $Out -Filter '2-installing-*.png' | Sort-Object Name)

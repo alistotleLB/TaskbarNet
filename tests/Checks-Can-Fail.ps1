@@ -1,19 +1,19 @@
-﻿# Proves that the newer self-test checks (2, 18, 20 to 29, 31, 33, 34, 35, 36, 40) and the build guard can fail: each case is a copy of the source
+﻿# Proves that the newer self-test checks (2, 18, 20 to 29, 31, 33, 34, 35, 36, 37, 40) and the build guard can fail: each case is a copy of the source
 # with one deliberate mistake, built in a work folder, which must end with the expected code.
 param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'), [int]$Part = 1, [int]$Of = 1, [int]$Code = 0)
 # -Part 2 -Of 4 runs the second quarter of the cases, so four windows can share the work; -Code 29 runs only that check's cases.
 . (Join-Path $PSScriptRoot 'Foreground.ps1')
+. (Join-Path $PSScriptRoot 'Work-Folder.ps1')
 # Low priority, inherited by the 50+ builds and test copies: the person working on this PC always comes first.
 [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
 $root = if ($Of -gt 1) { "$Work-$Part" } else { $Work }   # parts running side by side never share a folder
-if (Test-Path $root) { Remove-Item $root -Recurse -Force }
+Use-TestFolder $root -Clear
 $utf8 = New-Object Text.UTF8Encoding($false)
 $source = [IO.File]::ReadAllText((Join-Path $Project 'TaskbarNet.cs'), $utf8)
 $cases = @(
     @{ want = 20; name = 'a look-alike folder counts as inside Program Files'; old = "inner[outer.Length] == '\\' && inner.StartsWith"; new = 'inner.StartsWith' },
     @{ want = 20; name = 'installed without being inside a protected folder'; old = 'foreach (string root in roots ?? new string[0]) if (Within(here, root)) return true;'; new = 'foreach (string root in roots ?? new string[0]) return true;' },
     @{ want = 20; name = 'installed although the record points somewhere else'; old = 'there.Length == 0 || !string.Equals(here, there, StringComparison.OrdinalIgnoreCase)) return false;'; new = 'there.Length == 0) return false;' },
-    @{ want = 20; name = 'a portable copy may start as administrator'; old = 'return !installed ? AdminStart.NeedsInstall :'; new = 'return !installed && !admin ? AdminStart.NeedsInstall :' },
     @{ want = 20; name = 'a path with ".." in it is not tidied first'; old = "return Path.GetFullPath(path).TrimEnd('\\');"; new = "return path.Replace('/', '\\').TrimEnd('\\');" },
     @{ want = 'BUILD'; name = 'a permission-changing call comes back (build guard)'; old = 'internal static int AfterInstall() {'; new = 'internal static int AfterInstall() { Directory.SetAccessControl(Folder, null);' },
     @{ want = 21; name = 'an installer of another version is accepted'; old = ' && !Newer(details.ProductVersion, version) && !Newer(version, details.ProductVersion);'; new = ';' },
@@ -33,7 +33,7 @@ $cases = @(
     @{ want = 27; name = 'any task counts as starting with full rights'; old = '"<RunLevel>HighestAvailable</RunLevel>", StringComparison.Ordinal) >= 0; }'; new = '"<RunLevel>", StringComparison.Ordinal) >= 0; }' },
     @{ want = 27; name = 'a meter started with another account runs anyway'; old = 'return string.Equals(signedIn.Trim(), mine.Trim(), StringComparison.OrdinalIgnoreCase);'; new = 'return true;' },
     @{ want = 27; name = 'IPv4 loopback written the IPv6 way counts as internet'; old = '            if (mapped) return true;'; new = '' },
-    @{ want = 27; name = 'the safety net does not record errors'; old = 'int count = Interlocked.Increment(ref Troubles);'; new = 'int count = Troubles + 1;' },
+    @{ want = 27; name = 'the safety net does not record errors'; old = 'Interlocked.Increment(ref Troubles);'; new = '' },
     @{ want = 21; name = 'no percentage while downloading'; old = ' + Percent + "%";'; new = ';' },
     @{ want = 21; name = '"Restart to update" can be pressed before the download is complete'; old = 'restart, true, phase == Updates.Phase.Downloading));'; new = 'restart, true, false));' },
     @{ want = 21; name = 'a failed download is not reported'; old = 'DownloadFailed = true; return Phase.Available;'; new = 'return Phase.Available;' },
@@ -41,7 +41,7 @@ $cases = @(
     @{ want = 21; name = 'an unencrypted address is trusted'; old = '|| address.Scheme != "https") return false;'; new = ') return false;' },
     @{ want = 21; name = 'a failed later check throws the waiting update away'; old = 'else if (result == Phase.Failed && Fetched()) result = Phase.Ready;'; new = '' },
     @{ want = 21; name = 'a portable copy does not say that it does not update itself'; old = " This is a portable copy: it tells you about a new version but doesn't update itself."; new = '' },
-    @{ want = 22; name = 'a second copy at sign-in shows "already running"'; old = 'return meterFound && unchecked(now - startedAt) >= QuietStartMs;'; new = 'return meterFound;' },
+    @{ want = 22; name = 'a second copy at sign-in shows "already running"'; old = 'return meterFound && passed >= QuietStartMs && passed != uint.MaxValue; }'; new = 'return meterFound; }' },
     @{ want = 22; name = 'the meter does not say when it started'; old = 'Native.SetProp(Handle, Native.StartedProperty, new IntPtr(startedAt));'; new = '' },
     @{ want = 22; name = 'a meter in the Start menu''s layer is not found'; old = 'public static List<IntPtr> TopWindows() {'; new = 'delegate bool Each(IntPtr w, IntPtr d); [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr d); public static List<IntPtr> TopWindows() { List<IntPtr> listed = new List<IntPtr>(); EnumWindows(delegate(IntPtr w, IntPtr d) { listed.Add(w); return true; }, IntPtr.Zero); if (listed.Count > 0) return listed;' },
     @{ want = 22; name = 'the search stops when a window closes meanwhile'; old = 'if (window == IntPtr.Zero && all.Count == before) break;'; new = 'break;' },
@@ -85,7 +85,7 @@ $cases = @(
     @{ want = 31; name = 'a small amount lights a whole segment'; old = 'bytes * (double)PerTick / tick - k)); }'; new = 'Math.Ceiling(bytes * (double)PerTick / tick) - k)); }' },
     @{ want = 31; name = 'a click on a day does nothing'; old = 'if (at >= 0) Choose(at); }'; new = '}' },
     @{ want = 31; name = 'the chosen day jumps at midnight'; old = 'Math.Min(DayChart.Columns - 1, chart.Selected - passed)'; new = 'Math.Min(DayChart.Columns - 1, chart.Selected)' },
-    @{ want = 31; name = 'a day that could not be read offers no retry'; old = 'return readOnce && !reading && Day == null; }'; new = 'return false; }' },
+    @{ want = 31; name = 'a day that could not be read offers no retry'; old = 'internal bool CanRetry { get { return !Busy && Day == null; } }'; new = 'internal bool CanRetry { get { return false; } }' },
     @{ want = 31; name = 'the menu has no "Data used by apps"'; old = 'menu.Items.Add(DataMenuText, null, delegate { ShowDataWindow(); });'; new = '' },
     @{ want = 29; name = 'free hours before midnight are forgotten'; old = 'new[] { new[] { 0, until }, new[] { from, 24 } }'; new = 'new[] { new[] { 0, until } }' },
     @{ want = 29; name = 'more free data than the whole day'; old = 'day.FreeUp = Math.Min(up, day.Up);'; new = 'day.FreeUp = up;' },
@@ -168,11 +168,11 @@ $cases = @(
     @{ want = 33; name = 'the closing line looks like part of the oldest version'; old = 'line.Kind == NewsLine.Sort.Closing ? Fluent.Dim(dark) : Fluent.Ink(dark)'; new = 'Fluent.Ink(dark)' },
     @{ want = 33; name = 'a screen reader is not told the changes'; old = 'new[] { text.Body }.Concat(text.News.Select(line => line.Text))'; new = 'new[] { text.Body }' },
     @{ want = 35; name = 'Restart Explorer does not ask first'; old = 'if (Restarting || AppDialog.Show(Say.RestartExplorer(), DarkText()) != 0 || Restarting) return;'; new = 'if (Restarting) return;' },
-    @{ want = 35; name = 'an Explorer that agreed to close is ended all the same'; old = 'if (!ended && (!agreed || now - began >= Slow))'; new = 'if (!ended)' },
-    @{ want = 35; name = 'an Explorer that refuses to close is left as it is'; old = 'if (!ended && (!agreed || now - began >= Slow))'; new = 'if (!ended && now - began >= Limit)' },
-    @{ want = 35; name = 'nobody starts Explorer when Windows does not'; old = '{ quiet = now; steps.Start(); }'; new = '{ quiet = now; }' },
+    @{ want = 35; name = 'an Explorer that agreed to close is ended all the same'; old = '(!agreed || now - asked >= Slow) && now'; new = 'now' },
+    @{ want = 35; name = 'an Explorer that refuses to close is left as it is'; old = '(!agreed || now - asked >= Slow) && now'; new = 'now - began >= Limit && now' },
+    @{ want = 35; name = 'nobody starts Explorer when Windows does not'; old = '{ quiet = now; startedOne = true; steps.Start(); }'; new = '{ quiet = now; startedOne = true; }' },
     @{ want = 35; name = 'a second Explorer is started beside a slow one'; old = '(steps.Coming(old) ? Starting : Patience)'; new = 'Patience' },
-    @{ want = 35; name = 'a second Explorer is started beside the old one'; old = 'if (old != 0 && steps.Running()) {'; new = 'if (old != 0 && steps.Running() && !ended) {' },
+    @{ want = 35; name = 'a second Explorer is started beside the old one'; old = 'if (old != 0 && (shell == old || steps.Running())) {'; new = 'if (old != 0 && !ended && (shell == old || steps.Running())) {' },
     @{ want = 35; name = 'a new taskbar that vanishes at once counts'; old = 'if (now - since >= Steady) return true;'; new = 'return true;' },
     @{ want = 35; name = 'the old Explorer counts as the new one'; old = 'if (shell != 0 && shell != old) {'; new = 'if (shell != 0) {' },
     @{ want = 35; name = 'a missing taskbar is not reported'; old = 'if (!back) AppDialog.Show(Say.ExplorerFailed(), DarkText());'; new = '' },
@@ -220,7 +220,7 @@ $cases = @(
     @{ want = 2; name = 'the download speed shows the upload'; old = 'result.Down += Speed(old.Received, current.Received, elapsed);'; new = 'result.Down += Speed(old.Sent, current.Sent, elapsed);' },
     @{ want = 2; name = 'an adapter''s sent and received bytes are swapped'; old = 'return new Counter(stats.BytesSent, stats.BytesReceived);'; new = 'return new Counter(stats.BytesReceived, stats.BytesSent);' },
     @{ want = 21; name = '"Restart to update" only checks again'; old = 'DialogRow.Button("Restart to update", restart,'; new = 'DialogRow.Button("Restart to update", check,' },
-    @{ want = 26; name = 'the unticked box for starting as administrator is ignored'; old = 'RestartElevated(ask.Rows.Any(r => r.Kind == DialogRow.Sort.Check && r.Checked));'; new = 'RestartElevated(true);' },
+    @{ want = 26; name = 'the unticked box for starting as administrator is ignored'; old = 'RestartElevated(ask.Rows.Any(r => r.Kind == DialogRow.Sort.Check && r.Checked) ? KeepAdminSwitch : "");'; new = 'RestartElevated(KeepAdminSwitch);' },
     @{ want = 26; name = 'the restarted copy does not hear that the box was ticked'; old = 'args.Contains(Meter.KeepAdminSwitch); }'; new = 'args.Contains("--keep"); }' },
     @{ want = 27; name = 'an older settings file wins over a newer one'; old = 'newestFirst = newestFirst.OrderByDescending('; new = 'newestFirst = newestFirst.OrderBy(' },
     @{ want = 27; name = 'the first settings file in the list wins'; old = 'try { return File.GetLastWriteTimeUtc(p); } catch (Exception) { return DateTime.MinValue; }'; new = 'return DateTime.MinValue;' },
@@ -228,7 +228,46 @@ $cases = @(
     @{ want = 28; name = 'an app''s uploads count as downloads'; old = 'entry[send ? 0 : 1] += size;'; new = 'entry[send ? 1 : 0] += size;' },
     @{ want = 28; name = 'one kind of network event counts for the wrong direction'; old = 'bool send = id == 10 || id == 26 || id == 42 || id == 58;'; new = 'bool send = id == 10 || id == 26 || id == 42 || id == 58 || id == 59;' },
     @{ want = 34; name = 'the meter stays over a full-screen video'; old = 'window.Bottom >= screen.Bottom && !shellFlyout();'; new = 'window.Bottom >= screen.Bottom && shellFlyout();' },
-    @{ want = 34; name = 'the meter hides for a maximized window'; old = ' && window.Bottom >= screen.Bottom && '; new = ' && ' }
+    @{ want = 34; name = 'the meter hides for a maximized window'; old = ' && window.Bottom >= screen.Bottom && '; new = ' && ' },
+    @{ want = 37; name = 'an app''s graphics processes are simply added up'; old = 'apps[app][part] = had + entry.Value; pids'; new = 'apps[app]["all"] = had + entry.Value + (apps[app].ContainsKey("all") ? apps[app]["all"] : 0); pids' },
+    @{ want = 37; name = 'the graphics share goes above 100%'; old = 'group.Sum = Math.Min(100, app.Value.Values.Max());'; new = 'group.Sum = app.Value.Values.Max();' },
+    @{ want = 37; name = 'a taskbar that hides by itself is not recognised'; old = 'return Rectangle.Intersect(bar, work).Height > bar.Height / 2;'; new = 'return false;' },
+    @{ want = 37; name = 'mobile broadband is not a connection'; old = 'type == NetworkInterfaceType.Wwanpp || type == NetworkInterfaceType.Wwanpp2 ? 2 : 3;'; new = '3;' },
+    @{ want = 37; name = 'a chosen adapter that is gone stays at zero'; old = '|| ids.Contains(selected) ? selected : "auto";'; new = '|| ids.Contains(selected) ? selected : selected;' },
+    @{ want = 37; name = 'one disk with two letters fills both places'; old = 'if (instances.Any(instance => IsOn(instance, keys[i])) &&'; new = 'if (keys.Length > 9 && instances.Any(instance => IsOn(instance, keys[i])) &&' },
+    @{ want = 37; name = 'off in Task Manager counts as on'; old = '|| approved.Length == 0 || (approved[0] & 1) == 0);'; new = '|| approved.Length >= 0);' },
+    @{ want = 37; name = 'a sign-in task that is switched off counts'; old = 'RunsElevated(xml) && SwitchedOn(xml) && File'; new = 'RunsElevated(xml) && File' },
+    @{ want = 37; name = 'a sign-in task for a program that is gone counts'; old = 'SwitchedOn(xml) && File.Exists(Install.TaskCommand(xml));'; new = 'SwitchedOn(xml);' },
+    @{ want = 37; name = 'Task Scheduler not answering means no task'; old = 'internal static bool HasTask() { return'; new = 'internal static bool HasTask() { try { ReadTask(TaskName); } catch (Exception) { return false; } return' },
+    @{ want = 37; name = 'the restarted copy does not hear that Start with Windows goes off'; old = 'args.Contains(Meter.StartupOffSwitch); }'; new = 'args.Contains("--off"); }' },
+    @{ want = 37; name = 'a failed update is never told'; old = 'return Updates.Newer(wanted, Program.Version) ? wanted : "";'; new = 'return "";' },
+    @{ want = 37; name = 'a failed update is told at every start'; old = "kept.UpdatingTo = `"`";`r`n        return"; new = 'return' },
+    @{ want = 37; name = 'after 25 days a second copy says nothing'; old = 'return meterFound && passed >= QuietStartMs && passed != uint.MaxValue; }'; new = 'return meterFound && (int)passed >= QuietStartMs; }' },
+    @{ want = 37; name = 'one repeated error fills the log'; old = 'return had < 5;'; new = 'return true;' },
+    @{ want = 37; name = 'permissions are set on any file in the folder'; old = '|| name == "errors.log");'; new = '|| name.Length > 0);' },
+    @{ want = 37; name = 'everybody on the PC can read the settings'; old = 'rules.SetAccessRuleProtection(true, false);'; new = 'rules.SetAccessRuleProtection(false, false);' },
+    @{ want = 37; name = 'a removal follows a folder that was pointed elsewhere'; old = 'if (length == 0 || length >= 1024 || !string.Equals(real.ToString(), @"\\?\" + wanted, StringComparison.OrdinalIgnoreCase)) return false;'; new = 'if (length == 0) return false;' },
+    @{ want = 37; name = 'the uninstaller leaves the data per app behind'; old = 'foreach (string name in new[] { "data-use.xml", "data-use.xml.tmp" }) Drop'; new = 'foreach (string name in new[] { "data-use.xml.tmp" }) Drop' },
+    @{ want = 37; name = 'an account clears away another one''s installer'; old = '|| !Path.GetFileName(file).StartsWith("TaskbarNet-Setup-S-1-", StringComparison.OrdinalIgnoreCase)).ToList();'; new = '|| true).ToList();' },
+    @{ want = 37; name = 'a save waits for the disk on the window''s thread'; old = "        ThreadPool.QueueUserWorkItem(delegate {`r`n            while (true) {`r`n                Exception error"; new = "        new Action<WaitCallback>(work => work(null))(delegate {`r`n            while (true) {`r`n                Exception error" },
+    @{ want = 37; name = 'an older save lands after the last one'; old = 'next = null; last = content; }   // it is on the disk already'; new = '}' },
+    @{ want = 37; name = 'a save that failed is never tried again'; old = 'lock (gate) if (last == now) last = null; }'; new = '}' },
+    @{ want = 37; name = 'unchanged settings are written again and again'; old = 'if (last != null && last.SequenceEqual(content)) return;'; new = '' },
+    @{ want = 37; name = 'an & disappears from the popup'; old = 'const TextFormatFlags Plain = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;'; new = 'const TextFormatFlags Plain = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;' },
+    @{ want = 37; name = 'figures from before midnight pass for the whole day'; old = 'old = old.CutOff();'; new = 'old = old.Without(new string[0]);' },
+    @{ want = 37; name = '"Try again" goes away once a minute'; old = 'return !readOnce || (reading && !quietly);'; new = 'return !readOnce || reading;' },
+    @{ want = 37; name = 'a drag never ends when Windows takes the mouse away'; old = 'EndDrag(); pressed = false; }'; new = 'pressed = false; }' },
+    @{ want = 37; name = 'a hidden reading makes the meter draw again'; old = 'if (settings.ShowMemory) { shown.Add(hardware.Ram);'; new = '{ shown.Add(hardware.Ram);' },
+    @{ want = 37; name = 'unknown memory shows amounts of zero'; old = 'case 4: title = hardware.Ram == "—" ?'; new = 'case 4: title = hardware.Ram == "?" ?' },
+    @{ want = 37; name = 'the popup does not say that the apps are those of all connections'; old = '(listed > 0 ? "Apps: all connections · " : "")'; new = '""' },
+    @{ want = 35; name = 'several new Explorers beside one that can''t be watched'; old = ' && (held || !startedOne)) {'; new = ') {' },
+    @{ want = 35; name = 'the time Windows takes over the question is not counted'; old = 'quiet = asked, since = 0, until = Limit;'; new = 'quiet = asked, since = 0, until = Limit; began = asked;' },
+    @{ want = 19; name = 'Enter on a busy button closes the dialog'; old = 'else if (!waiting) Finish(0);'; new = 'else Finish(0);' },
+    @{ want = 19; name = 'the button never gets the keyboard back'; old = 'waiting = !back.Enabled;'; new = 'waiting = true;' },
+    @{ want = 35; name = 'Explorer is ended as the last thing before giving up'; old = ' && now - began < Limit) { ended = true;'; new = ') { ended = true;' },
+    @{ want = 37; name = 'a drive on only one of two disks counts as the same disk'; old = 'instances.All(instance => IsOn(instance, keys[i]) == IsOn(instance, keys[before]))'; new = 'instances.All(instance => !IsOn(instance, keys[i]) || IsOn(instance, keys[before]))' },
+    @{ want = 37; name = 'a task whose start at sign-in is switched off counts'; old = 'return new[] { "Settings", "Triggers" }.All('; new = 'return new[] { "Settings" }.All(' },
+    @{ want = 37; name = 'a press that Windows took away still counts as a click'; old = 'EndDrag(); pressed = false; }'; new = 'EndDrag(); }' }
 )
 $cases = @($cases | Where-Object { -not $Code -or $_.want -eq $Code })
 if ($Of -gt 1) { $all = $cases; $cases = @(for ($i = $Part - 1; $i -lt $all.Count; $i += $Of) { $all[$i] }) }
@@ -251,7 +290,7 @@ foreach ($case in $cases) {
 Stop-Fg @($root)
 "RESULT: $ok of $($cases.Count) mistakes were caught"
 # The planted copies are only needed while the run lasts (about 30 MB each).
-try { Remove-Item $root -Recurse -Force -ErrorAction Stop } catch { "note: some planted copies could not be removed: $($_.Exception.Message)" }
+try { Assert-TestFolder $root; Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop } catch { "note: some planted copies could not be removed: $($_.Exception.Message)" }
 if ($global:FgBad -gt 0) { "FAILED: a test window came to the front"; exit 1 }
 if ($cases.Count -eq 0) { "FAILED: no case was chosen"; exit 1 }
 if ($ok -ne $cases.Count) { exit 1 }

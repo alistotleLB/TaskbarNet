@@ -72,7 +72,7 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
 **See who is using what.** Point at CPU, GPU, RAM or VRAM to see the top three apps. Apps with many parts are added together, so a browser shows as one line, like `chrome ×18`.
 
 <p align="center">
-  <img src="docs/images/popups.png" alt="Six popups. CPU 42% at 65 °C: Resolve 31.2%, chrome 6.4%, obs64 3.1%. GPU 93% on an RTX 5080 Laptop GPU at 71 °C. RAM 48%, 30.6 GB of 63.7 GB. VRAM 34%, 5.4 GB of 15.9 GB. Download 12.48 MB/s: chrome 11.90 MB/s, OneDrive 0.41, svchost 0.12, and today's total of 3.8 GB down, 410 MB up. Disk C: 42% busy, reading 12.3 MB/s, writing 0.4 MB/s: Resolve 8.1 MB/s, chrome 2.9, MsMpEng 1.2">
+  <img src="docs/images/popups.png" alt="Six popups. CPU 42% at 65 °C: Resolve 31.2%, chrome 6.4%, obs64 3.1%. GPU 93% on an RTX 5080 Laptop GPU at 71 °C. RAM 48%, 30.6 GB of 63.7 GB. VRAM 34%, 5.4 GB of 15.9 GB. Download 12.48 MB/s: chrome 11.90 MB/s, OneDrive 0.41, svchost 0.12, over Wi-Fi, and today's total of 3.8 GB down, 410 MB up. Disk C: 42% busy, reading 12.3 MB/s, writing 0.4 MB/s: Resolve 8.1 MB/s, chrome 2.9, MsMpEng 1.2">
   <br><sub>The popups you get when you point at a number.</sub>
 </p>
 

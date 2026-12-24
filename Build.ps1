@@ -24,7 +24,12 @@ if (Select-String -LiteralPath $source -Pattern 'MessageBox\.Show' -Quiet) { thr
 # The app never changes the permissions or the owner of any folder or file: it once protected whatever folder it
 # was started from, which could lock a stranger's Downloads or Desktop. The installed copy lives in Program Files,
 # which Windows protects by itself. Stop the build if such a call comes back.
-if (Select-String -LiteralPath $source -Pattern 'SetAccessControl|SetAccessRuleProtection|FileSystemAccessRule|DirectorySecurity|FileSecurity|icacls|takeown' -Quiet) { throw 'TaskbarNet.cs changes file or folder permissions. The app must never do that (see docs\DEVELOPING.md, "Installed and portable").' }
+# One exception, since 1.5.1: class PrivateFile limits the settings and data files that the app itself saved in the
+# install folder to their own person and administrators. It works on files only, so folder calls are refused there too.
+$code = [IO.File]::ReadAllText($source).Replace("`r`n", "`n")
+$private = [regex]::Match($code, '(?ms)^public static class PrivateFile \{.*?^\}')
+$anyCall = 'SetAccessControl|SetAccessRuleProtection|FileSystemAccessRule|DirectorySecurity|FileSecurity|icacls|takeown'
+if ($code.Replace($(if ($private.Success) { $private.Value } else { "`0" }), '') -match $anyCall -or $private.Value -match 'Directory\.SetAccessControl|DirectorySecurity|icacls|takeown|SetOwner') { throw 'TaskbarNet.cs changes file or folder permissions outside class PrivateFile. The app must never do that (see docs\DEVELOPING.md, "Installed and portable").' }
 
 # A running program cannot be replaced. Say so plainly instead of failing with a compiler error.
 if (Test-Path -LiteralPath $exe) {
@@ -35,7 +40,7 @@ if (Test-Path -LiteralPath $exe) {
 function Compile {
     $arguments = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Xml.dll', '/r:System.Core.dll',
         ('/r:' + (Join-Path $framework 'WPF/PresentationFramework.dll')), ('/r:' + (Join-Path $framework 'WPF/PresentationCore.dll')),
-        ('/r:' + (Join-Path $framework 'WPF/UIAutomationClient.dll')), ('/r:' + (Join-Path $framework 'WPF/UIAutomationTypes.dll')), ('/r:' + (Join-Path $framework 'WPF/WindowsBase.dll')),
+        ('/r:' + (Join-Path $framework 'WPF/WindowsBase.dll')),
         # Windows' own record of data used per app (Windows.Networking) and the names of Store apps (Windows.Management).
         ('/r:' + (Join-Path $framework 'System.Runtime.dll')), ('/r:' + (Join-Path $framework 'System.Runtime.InteropServices.WindowsRuntime.dll')),
         ('/r:' + (Join-Path $metadata 'Windows.Foundation.winmd')), ('/r:' + (Join-Path $metadata 'Windows.Networking.winmd')), ('/r:' + (Join-Path $metadata 'Windows.ApplicationModel.winmd')), ('/r:' + (Join-Path $metadata 'Windows.Management.winmd')),
