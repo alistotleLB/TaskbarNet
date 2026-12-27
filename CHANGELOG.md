@@ -2,6 +2,11 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.6.0 (27 December 2026)
+
+- Straight to Task Manager: click CPU, GPU, RAM, VRAM or a disk, and Task Manager opens on that page. If Windows doesn't let TaskbarNet choose the page, it tells you which one to pick.
+- The menu is now on the right click only, or on a click on the icon by the clock.
+
 ## 1.5.1 (25 December 2026)
 
 - Safer updates: if an update can't finish, your old version comes back, starts again and tells you.

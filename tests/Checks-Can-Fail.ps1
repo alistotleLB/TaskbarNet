@@ -1,7 +1,8 @@
-﻿# Proves that the newer self-test checks (2, 18, 20 to 29, 31, 33, 34, 35, 36, 37, 40) and the build guard can fail: each case is a copy of the source
+﻿# Proves that the newer self-test checks (2, 18, 20 to 29, 31, 33, 34, 35, 36, 37, 38, 40) and the build guard can fail: each case is a copy of the source
 # with one deliberate mistake, built in a work folder, which must end with the expected code.
-param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'), [int]$Part = 1, [int]$Of = 1, [int]$Code = 0)
-# -Part 2 -Of 4 runs the second quarter of the cases, so four windows can share the work; -Code 29 runs only that check's cases.
+param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'), [int]$Part = 1, [int]$Of = 1, [int]$Code = 0, [string[]]$Name = @())
+# -Part 2 -Of 4 runs the second quarter of the cases, so four windows can share the work; -Code 29 runs only that check's cases,
+# and -Name 'a click on CPU','idle is shown' only those whose name starts that way.
 . (Join-Path $PSScriptRoot 'Foreground.ps1')
 . (Join-Path $PSScriptRoot 'Work-Folder.ps1')
 # Low priority, inherited by the 50+ builds and test copies: the person working on this PC always comes first.
@@ -267,9 +268,27 @@ $cases = @(
     @{ want = 35; name = 'Explorer is ended as the last thing before giving up'; old = ' && now - began < Limit) { ended = true;'; new = ') { ended = true;' },
     @{ want = 37; name = 'a drive on only one of two disks counts as the same disk'; old = 'instances.All(instance => IsOn(instance, keys[i]) == IsOn(instance, keys[before]))'; new = 'instances.All(instance => !IsOn(instance, keys[i]) || IsOn(instance, keys[before]))' },
     @{ want = 37; name = 'a task whose start at sign-in is switched off counts'; old = 'return new[] { "Settings", "Triggers" }.All('; new = 'return new[] { "Settings" }.All(' },
-    @{ want = 37; name = 'a press that Windows took away still counts as a click'; old = 'EndDrag(); pressed = false; }'; new = 'EndDrag(); }' }
+    @{ want = 37; name = 'a press that Windows took away still counts as a click'; old = 'EndDrag(); pressed = false; }'; new = 'EndDrag(); }' },
+    @{ want = 38; name = 'a click on CPU does nothing'; old = 'if (!CellVisible(cell)) { if (ContextMenuStrip'; new = 'if (!OpensData(at)) return; if (!CellVisible(cell)) { if (ContextMenuStrip' },
+    @{ want = 38; name = 'VRAM goes to the Memory page'; old = 'if (cell == 4) { name = "Memory";'; new = 'if (cell == 4 || cell == 5) { name = "Memory";' },
+    @{ want = 38; name = 'the second disk opens the first one''s page'; old = 'int number = DiskAt(cell - 6).Number;'; new = 'int number = DiskAt(0).Number;' },
+    @{ want = 38; name = 'a graphics card''s id is not turned into Task Manager''s'; old = 'low.ToString(CultureInfo.InvariantCulture) : "";'; new = 'low.ToString("X", CultureInfo.InvariantCulture) : "";' },
+    @{ want = 38; name = 'an older click still picks its page'; old = 'delegate { return IsNewest(mine); }'; new = 'delegate { return true; }' },
+    @{ want = 38; name = 'someone who chose another tab is pulled back'; old = 'if (chosen && !there) return Answer.Dropped;'; new = '' },
+    @{ want = 38; name = 'a Task Manager that is still starting ends it'; old = '} catch (Exception) { }   // still starting, or too busy to answer: look again'; new = '} catch (Exception) { return Answer.NotFound; }' },
+    @{ want = 38; name = 'a Task Manager out of reach is tried anyway'; old = 'if (!steps.InReach(window)) return Answer.OutOfReach;'; new = '' },
+    @{ want = 38; name = 'it waits for a closed Task Manager'; old = 'if (window != IntPtr.Zero && now != window) return Answer.Dropped;'; new = '' },
+    @{ want = 38; name = 'the popup opens over Task Manager'; old = 'hushed = true; hoverCell = cell;'; new = 'hushed = OpensData(at); hoverCell = cell;' },
+    @{ want = 38; name = 'an older click picks its page after a newer one'; old = 'if (chosen && go() && steps.Press'; new = 'if (chosen && steps.Press' },
+    @{ want = 38; name = 'any window named like Task Manager''s will do'; old = 'string.Equals(path.ToString(), program, StringComparison.OrdinalIgnoreCase);'; new = 'path.Length > 0;' },
+    @{ want = 38; name = 'letting go beside the meter counts as a click'; old = 'if (!Bounds.Contains(at)) return;   // let go just beside the meter'; new = '' },
+    @{ want = 38; name = 'the popup comes back when the note is gone'; old = 'noticeUntil = 0; if (!hushed) hoverCell = -1;'; new = 'noticeUntil = 0; hoverCell = -1;' },
+    @{ want = 38; name = 'CPU and RAM change places'; old = 'Processor = "dashSidebarCpuButton", Memory = "dashSidebarMemoryButton"'; new = 'Processor = "dashSidebarMemoryButton", Memory = "dashSidebarCpuButton"' },
+    @{ want = 38; name = 'the note does not say which graphics card'; old = 'name = GpuAdapter.All.Length > 1 && GpuAdapter.ShortName != null ? GpuAdapter.ShortName : "GPU";'; new = 'name = "Graphics";' },
+    @{ want = 38; name = 'a click on download leaves an older one running'; old = '        TaskManager.Forget();'; new = '' }
 )
 $cases = @($cases | Where-Object { -not $Code -or $_.want -eq $Code })
+if ($Name.Count) { $cases = @($cases | Where-Object { $case = $_; @($Name | Where-Object { $case.name.StartsWith($_) }).Count }) }
 if ($Of -gt 1) { $all = $cases; $cases = @(for ($i = $Part - 1; $i -lt $all.Count; $i += $Of) { $all[$i] }) }
 Start-Fg
 $ok = 0; $n = 0

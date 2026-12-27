@@ -64,6 +64,7 @@ TaskbarNet puts the six numbers that answer most of those questions where you ca
 4. **Drag the meter** left or right to move it. It will not cover your taskbar buttons.
 5. **Right-click the meter** for the menu: what to show, the text colour, starting with Windows, and About.
 6. **Click the upload or download number** to see how much data your apps used, today and over the past week. Click anywhere else to close that window.
+7. **Click CPU, GPU, RAM, VRAM or a disk** to open Task Manager on that page. Windows only lets TaskbarNet choose the page when it has the same rights as Task Manager; if not, Task Manager still opens and a short note tells you which page to pick.
 
 Can't find it? Look for the small TaskbarNet icon by the clock (it may be under the **^** arrow). Point at it to see the numbers, or to read why the meter is hidden.
 

@@ -217,6 +217,187 @@ public class ShellSteps {
     [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session);
 }
 
+// Opens Task Manager on the page of one number (a left click on it). Windows has no way to ask for a page, so the app opens
+// Task Manager the ordinary way and then picks the page in it through Windows' UI Automation, by the names its buttons have
+// inside. Those are the same in every language: a disk goes by Windows' number for it, a graphics card by its id. In a Task
+// Manager without them (an older Windows, a replacement) nothing is picked and it stays on the page it opened with.
+public static class TaskManager {
+    public enum Answer { Reached, OutOfReach, NotFound, NotOpened, Dropped }
+    public const string Processor = "dashSidebarCpuButton", Memory = "dashSidebarMemoryButton";
+    internal const int Patience = 20000;   // a busy PC can take this long to get Task Manager ready
+    internal static string Disk(int number) { return number < 0 ? "" : "disk_entry_" + number.ToString(CultureInfo.InvariantCulture); }
+    // From the counters' name for a card ("luid_0x00000000_0x00014222") to Task Manager's ("gpu_entry_0_0_82466").
+    internal static string Graphics(string key) {
+        string[] parts = (key ?? "").Split('_');
+        int high; uint low;
+        if (parts.Length != 3 || !Hex(parts[1], out low)) return "";
+        high = unchecked((int)low);
+        return Hex(parts[2], out low) ? "gpu_entry_0_" + high.ToString(CultureInfo.InvariantCulture) + "_" + low.ToString(CultureInfo.InvariantCulture) : "";
+    }
+    static bool Hex(string text, out uint value) { value = 0; return text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && uint.TryParse(text.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value); }
+    internal static Func<TaskManagerSteps> NewSteps = delegate { return new TaskManagerSteps(); };   // a test puts a stand-in here
+    static int newest;
+    static readonly object turn = new object();   // held for one look or action at a time, so an older click can't act after a newer one
+    // Something else on the meter was clicked: what is still on its way for an older click ends.
+    public static void Forget() { Interlocked.Increment(ref newest); }
+    internal static bool IsNewest(int click) { return Thread.VolatileRead(ref newest) == click; }
+    // In the background: Task Manager can take seconds. The newest click wins; an older one that is still waiting gives up.
+    public static int Show(string page, Action<Answer> done) {
+        int mine = Interlocked.Increment(ref newest);
+        TaskManagerSteps steps = NewSteps();
+        Thread work = new Thread(delegate() {
+            Answer answer = Answer.NotOpened;
+            try { using (steps) answer = Run(steps, page, delegate { return IsNewest(mine); }); } catch (Exception) { }
+            done(answer);
+        });
+        work.IsBackground = true; work.Start();
+        return mine;
+    }
+    // page "" = nobody knows which one: only the Performance tab, and the person hears what to choose. It stays with the window
+    // it found; when that is closed or minimized, or the person chooses another tab, it is left alone.
+    internal static Answer Run(TaskManagerSteps steps, string page, Func<bool> wanted) {
+        long began = steps.Now();
+        Func<bool> go = delegate { return wanted() && steps.Now() - began < Patience; };
+        lock (turn) {
+            if (!wanted()) return Answer.Dropped;
+            Answer opened = steps.Open();
+            if (opened != Answer.Reached) return opened;
+            began = steps.Now();   // Windows may have asked the person something first
+        }
+        IntPtr window = IntPtr.Zero;
+        bool chosen = false;
+        while (go()) {
+            lock (turn) if (go()) try {
+                IntPtr now = steps.Window();
+                if (window != IntPtr.Zero && now != window) return Answer.Dropped;
+                window = now;
+                if (window != IntPtr.Zero) {
+                    if (!steps.InReach(window)) return Answer.OutOfReach;
+                    bool there = steps.Performance(window, !chosen, go);
+                    if (chosen && !there) return Answer.Dropped;
+                    chosen = there;
+                    if (chosen && page.Length == 0) return Answer.NotFound;
+                    if (chosen && go() && steps.Press(window, page, go)) return Answer.Reached;
+                }
+            } catch (Exception) { }   // still starting, or too busy to answer: look again
+            steps.Wait(50);
+        }
+        return !wanted() ? Answer.Dropped : window == IntPtr.Zero ? Answer.NotOpened : Answer.NotFound;
+    }
+}
+// What TaskManager does to the real Task Manager; a test has its own.
+public class TaskManagerSteps : IDisposable {
+    [ComImport, Guid("ff48dba4-60ef-4201-aa87-54103eef594e")] class CUIAutomation { }
+    // Only the methods called are typed; the other entries keep the COM method order intact.
+    [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IUIAutomation {
+        void CompareElements(); void CompareRuntimeIds(); void GetRootElement();
+        IUIAutomationElement ElementFromHandle(IntPtr window);
+        void ElementFromPoint(); void GetFocusedElement(); void GetRootElementBuildCache(); void ElementFromHandleBuildCache();
+        void ElementFromPointBuildCache(); void GetFocusedElementBuildCache(); void CreateTreeWalker(); void ControlViewWalker();
+        void ContentViewWalker(); void RawViewWalker(); void RawViewCondition(); void ControlViewCondition(); void ContentViewCondition();
+        void CreateCacheRequest(); void CreateTrueCondition(); void CreateFalseCondition();
+        IUIAutomationCondition CreatePropertyCondition(int property, [MarshalAs(UnmanagedType.Struct)] object value);
+    }
+    [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IUIAutomationElement {
+        void SetFocus(); void GetRuntimeId();
+        IUIAutomationElement FindFirst(int scope, IUIAutomationCondition condition);
+        void FindAll(); void FindFirstBuildCache(); void FindAllBuildCache(); void BuildUpdatedCache();
+        [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int property);
+        void GetCurrentPropertyValueEx(); void GetCachedPropertyValue(); void GetCachedPropertyValueEx(); void GetCurrentPatternAs(); void GetCachedPatternAs();
+        [return: MarshalAs(UnmanagedType.IUnknown)] object GetCurrentPattern(int pattern);
+    }
+    [ComImport, Guid("352ffba8-0973-437c-a61f-f64cafd81df9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IUIAutomationCondition { }
+    [ComImport, Guid("fb377fbe-8ea6-46d5-9c73-6499642d3059"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IUIAutomationInvokePattern { void Invoke(); }
+    [ComImport, Guid("a8efa66a-0fda-421a-9194-38021f3578ea"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IUIAutomationSelectionItemPattern { void Select(); void AddToSelection(); void RemoveFromSelection(); int IsSelected(); }
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint id);
+    [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int kind, out int value, int size, out int written);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, System.Text.StringBuilder path, ref int length);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    internal static bool AllowInTest;
+    static string RealOne { get { return Path.Combine(Environment.SystemDirectory, "Taskmgr.exe"); } }
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    IUIAutomation automation;
+    public virtual long Now() { return clock.ElapsedMilliseconds; }
+    public virtual void Wait(int milliseconds) { Thread.Sleep(milliseconds); }
+    // One that is open already comes to the front, also from the taskbar or the icon by the clock.
+    public virtual TaskManager.Answer Open() {
+        if (!AllowInTest && (Program.SelfTest || Program.TestQuiet)) throw new InvalidOperationException("A test must not open the real Task Manager.");
+        ProcessStartInfo start = new ProcessStartInfo(RealOne);
+        start.WorkingDirectory = Environment.SystemDirectory;   // not the app's own folder: Task Manager would keep that from being removed
+        try { using (Process opened = Process.Start(start)) { } return TaskManager.Answer.Reached; }
+        catch (System.ComponentModel.Win32Exception error) { return error.NativeErrorCode == 1223 ? TaskManager.Answer.Dropped : TaskManager.Answer.NotOpened; }   // 1223: the person said no to Windows' question
+    }
+    public virtual IntPtr Window() {
+        IntPtr window = IntPtr.Zero;
+        for (int i = 0; i < 50 && (window = Native.FindWindowEx(IntPtr.Zero, window, "TaskManagerWindow", null)) != IntPtr.Zero; i++)
+            if (IsWindowVisible(window) && !IsIconic(window) && IsGenuine(window, RealOne)) return window;
+        return IntPtr.Zero;
+    }
+    // Any program can give its window that name. The meter often runs as administrator, so it only deals with this one file.
+    internal static bool IsGenuine(IntPtr window, string program) {
+        uint pid;
+        Native.GetWindowThreadProcessId(window, out pid);
+        IntPtr process = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process == IntPtr.Zero) return false;
+        try {
+            System.Text.StringBuilder path = new System.Text.StringBuilder(1024); int length = path.Capacity;
+            return QueryFullProcessImageNameW(process, 0, path, ref length) && string.Equals(path.ToString(), program, StringComparison.OrdinalIgnoreCase);
+        } finally { CloseHandle(process); }
+    }
+    // Windows keeps a program without administrator rights out of the windows of one that has them.
+    public virtual bool InReach(IntPtr window) {
+        if (Meter.IsAdmin()) return true;
+        uint pid; int elevated, written;
+        IntPtr process = IntPtr.Zero, token = IntPtr.Zero;
+        Native.GetWindowThreadProcessId(window, out pid);
+        try {
+            process = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+            return process != IntPtr.Zero && OpenProcessToken(process, 0x0008, out token) && GetTokenInformation(token, 20, out elevated, 4, out written) && elevated == 0;   // TOKEN_QUERY, TokenElevation
+        } finally { if (token != IntPtr.Zero) CloseHandle(token); if (process != IntPtr.Zero) CloseHandle(process); }
+    }
+    // Finds one part of the window by its inner name and hands it over; false when it isn't there (yet).
+    internal bool With(IntPtr window, string name, Func<IUIAutomationElement, bool> use) {
+        if (automation == null) automation = (IUIAutomation)new CUIAutomation();
+        IUIAutomationElement root = null, found = null; IUIAutomationCondition named = null;
+        try {
+            root = automation.ElementFromHandle(window);
+            named = automation.CreatePropertyCondition(30011, name);   // AutomationId
+            found = root.FindFirst(4, named);                          // anywhere below the window
+            return found != null && use(found);
+        } finally {
+            if (found != null) Marshal.ReleaseComObject(found);
+            if (named != null) Marshal.ReleaseComObject(named);
+            if (root != null) Marshal.ReleaseComObject(root);
+        }
+    }
+    // Whether the Performance tab is showing. choose: go there first. go is asked again right before anything is pressed,
+    // because finding the button can take a while.
+    public virtual bool Performance(IntPtr window, bool choose, Func<bool> go) {
+        return With(window, "PerformanceItem", delegate(IUIAutomationElement tab) {
+            IUIAutomationSelectionItemPattern item = (IUIAutomationSelectionItemPattern)tab.GetCurrentPattern(10010);
+            try {
+                if (choose && item.IsSelected() == 0 && go()) item.Select();
+                return item.IsSelected() != 0;
+            } finally { Marshal.ReleaseComObject(item); }
+        });
+    }
+    public virtual bool Press(IntPtr window, string page, Func<bool> go) {
+        return With(window, page, delegate(IUIAutomationElement button) {
+            IUIAutomationInvokePattern press = (IUIAutomationInvokePattern)button.GetCurrentPattern(10000);
+            try { if (!go()) return false; press.Invoke(); return true; } finally { Marshal.ReleaseComObject(press); }
+        });
+    }
+    public void Dispose() { if (automation != null) Marshal.ReleaseComObject(automation); automation = null; }
+}
+
 // Rectangles of the taskbar's buttons and boxes, read through Windows' native UI Automation (COM) interface.
 // The managed System.Windows.Automation client leaked native memory on every scan (about 20 MB an hour,
 // 2 GB after four days; measured 2026-11-21), and neither a cache request nor forced garbage collection
@@ -756,7 +937,7 @@ public sealed class HardwareUsage {
             foreach (KeyValuePair<string, double> entry in idle) if (DiskList.IsOn(entry.Key, key)) {
                 // A drive that is spread over several disks shows the busiest of them.
                 double busy = 100 - entry.Value, value;
-                if (use.Busy == "—" || busy > use.Share) { use.Share = busy; use.Busy = Percent(busy); }
+                if (use.Busy == "—" || busy > use.Share) { use.Share = busy; use.Busy = Percent(busy); use.Number = DiskList.Number(entry.Key); }
                 use.Read += read.TryGetValue(entry.Key, out value) ? value : double.NaN;   // one unknown part makes the whole unknown
                 use.Written += written.TryGetValue(entry.Key, out value) ? value : double.NaN;
             }
@@ -1022,6 +1203,7 @@ public sealed class HardwareUsage {
 public sealed class DiskUse {
     public string Key = "", Busy = "—";
     public double Share, Read, Written;
+    public int Number = -1;   // Windows' own number for the disk, as Task Manager shows it; -1 = unknown
 }
 // The PC's disks as a person knows them: by drive letter and name. Windows' counters call them "0 C:", or "1 D: E:" when
 // one disk holds two drives. A disk without a letter is left out: there is nothing to recognise it by.
@@ -1036,6 +1218,7 @@ public static class DiskList {
     static bool IsLetter(string text) { return text != null && text.Length == 2 && text[1] == ':' && text[0] >= 'A' && text[0] <= 'Z'; }
     static string[] Letters(string instance) { return instance.ToUpperInvariant().Split(' ').Skip(1).Where(IsLetter).ToArray(); }
     internal static bool IsOn(string instance, string key) { return Letters(instance).Contains(key); }
+    internal static int Number(string instance) { int number; return int.TryParse(instance.Split(' ')[0], NumberStyles.None, CultureInfo.InvariantCulture, out number) ? number : -1; }
     // A second drive letter of the same disk, when both are on the meter ("" = none): the same figures twice.
     internal static string Double(string[] keys, IEnumerable<string> instances) {
         for (int i = 1; i < keys.Length; i++) for (int before = 0; before < i; before++)
@@ -3140,6 +3323,11 @@ public sealed class DialogRow {
 }
 // Every message the app shows, in one place, so the words can be read, tested and photographed together.
 public static class Say {
+    // After a click on a number: "" when Task Manager shows its page, or the person went elsewhere.
+    internal static string TaskManager(global::TaskManager.Answer answer, string page) {
+        return answer == global::TaskManager.Answer.OutOfReach || answer == global::TaskManager.Answer.NotFound ? "In Task Manager, choose Performance, then " + page
+            : answer == global::TaskManager.Answer.NotOpened ? "Couldn't open Task Manager" : "";
+    }
     public static DialogText SaveFailed(string details) { return new DialogText("Couldn't save your settings", "They will work until TaskbarNet closes.", details); }
 
     // "Show which apps use the network…" (audit finding 5): one step in place of two trips through the menu. Only the
@@ -4730,8 +4918,8 @@ public class Meter : Form {
             RefreshAdapters();
             if (isAdmin && !Program.SelfTest) ThreadPool.QueueUserWorkItem(delegate { try { NetworkTrace.StopLeftover(); } catch (Exception) { } });
         }
-        // A left click on the upload or download number opens "Data used by apps"; anywhere else it opens the menu, like a right
-        // click (see Clicked). Pressing and moving drags the meter (unless its position is locked);
+        // A left click on the upload or download number opens "Data used by apps", on any other number its page in Task Manager
+        // (see Clicked); the menu is on the right click. Pressing and moving drags the meter (unless its position is locked);
         // it only counts as a drag once the pointer has moved as far as Windows' own drag distance.
         MouseDown += delegate(object sender, MouseEventArgs e) {
             if (e.Button != MouseButtons.Left) return;
@@ -5841,16 +6029,38 @@ public class Meter : Form {
     bool hushed;   // the number was clicked: no popup over the window that opened, until the pointer moves to another number or away
     internal bool OpensData(Point at) { return CellVisible(0) && HitCell(at) < 2; }
     internal void Clicked(Point at) {
-        if (!OpensData(at)) { if (ContextMenuStrip != null) ContextMenuStrip.Show(this, PointToClient(at)); return; }
-        hushed = true; hoverCell = HitCell(at); hoverGeneration++; cardShown = false; querying = false;
+        if (!Bounds.Contains(at)) return;   // let go just beside the meter
+        int cell = HitCell(at);
+        if (!CellVisible(cell)) { if (ContextMenuStrip != null) ContextMenuStrip.Show(this, PointToClient(at)); return; }   // no number is shown at all
+        hushed = true; hoverCell = cell; hoverGeneration++; cardShown = false; querying = false;
         card.FadeOut();
+        if (!OpensData(at)) { (primary ?? this).CloseDataWindow(); ShowInTaskManager(cell); return; }
+        TaskManager.Forget();
         if (!(primary ?? this).CloseDataWindow()) (primary ?? this).ShowDataWindow();   // a second click closes it again
+    }
+    // The page of Task Manager that belongs to a number, and what it is called there. VRAM is on the graphics card's page.
+    internal string PageOf(int cell, out string name) {
+        if (cell == 2) { name = "CPU"; return TaskManager.Processor; }
+        if (cell == 4) { name = "Memory"; return TaskManager.Memory; }
+        if (cell < 6) { name = GpuAdapter.All.Length > 1 && GpuAdapter.ShortName != null ? GpuAdapter.ShortName : "GPU"; return TaskManager.Graphics(GpuAdapter.Key); }
+        int number = DiskAt(cell - 6).Number;
+        name = number < 0 ? "disk " + DiskKey(cell - 6) : "Disk " + number.ToString(CultureInfo.InvariantCulture) + " (" + DiskKey(cell - 6) + ")";
+        return TaskManager.Disk(number);
+    }
+    void ShowInTaskManager(int cell) {
+        string name, page = PageOf(cell, out name);
+        int click = 0;
+        click = TaskManager.Show(page, delegate(TaskManager.Answer answer) {
+            string said = Say.TaskManager(answer, name);
+            // Not over something the person opened meanwhile.
+            if (said.Length > 0) try { BeginInvoke(new Action(delegate { Meter main = primary ?? this; if (TaskManager.IsNewest(click) && !menuOpen && main.OpenData == null) ShowNotice(said, 5); })); } catch (InvalidOperationException) { }   // the meter closed meanwhile
+        });
     }
     internal void HoverTick() {
         long now = Stopwatch.GetTimestamp();
         if (noticeUntil != 0) {
             if (now < noticeUntil) return;
-            noticeUntil = 0; hoverCell = -1;
+            noticeUntil = 0; if (!hushed) hoverCell = -1;
             card.FadeOut();
         }
         int cell = -1;
@@ -5937,10 +6147,13 @@ public class Meter : Form {
     }
     // A short confirmation above the meter ("TaskbarNet will start with Windows"), in the popup's look, gone after 1.5 s.
     long noticeUntil;
-    void ShowNotice(string text) {
+    internal bool Noticing { get { return noticeUntil != 0; } }                                  // self-test
+    internal void EndNotice() { noticeUntil = 1; }                                               // self-test: its time is up
+    void ShowNotice(string text, double seconds = 1.5) {
         if (!Visible || !IsHandleCreated) return;
         float px = meterFont != null ? meterFont.Size : 12f, scale = px / 12f;
-        hoverCell = -1; hoverGeneration++; cardShown = false; querying = false;
+        if (!hushed) hoverCell = -1;   // a clicked number stays without its popup afterwards too
+        hoverGeneration++; cardShown = false; querying = false;
         card.SetNotice(text, px + scale, DarkText(), scale);
         Rectangle area = Screen.FromRectangle(Bounds).Bounds;
         int x = Math.Max(area.Left + 4, Math.Min(Left + Width / 2 - card.Width / 2, area.Right - card.Width - 4));
@@ -5948,7 +6161,7 @@ public class Meter : Form {
         card.Location = new Point(x, Top > area.Top + area.Height / 2 ? Top - card.Height - gap : Bottom + gap);
         card.ShowOnTop();
         card.Invalidate();
-        noticeUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 2;
+        noticeUntil = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * seconds);
         hoverTimer.Start();
     }
     internal string TitleFor(int cell) {
@@ -6709,7 +6922,7 @@ public static class InstallerArt {
 }
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.5.1";
+    public const string Version = "1.6.0";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
@@ -8265,7 +8478,7 @@ static class Program {
             } finally { Meter.Pointer = realPointer; HoverCard.Quiet = false; }
             // Code 23: the menu at Windows 11's size (14 px text, 32 px rows) at each scaling, and the keyboard while it is open.
             foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f }) if (!m.MenuFits(scale)) return 23;
-            // A left click on upload or download opens "Data used by apps" (see code 31), on the other numbers the menu.
+            // A left click on upload or download opens "Data used by apps" (see code 31), on the other numbers Task Manager (code 38).
             for (int cell = 0; cell < 6; cell++) if (m.CellVisible(cell) && m.OpensData(new Point(m.Left + m.CellCenterX(cell), m.Top + m.Height / 4 + (cell % 2) * m.Height / 2)) != (cell < 2)) return 23;
             // Only a move past Windows' drag distance is a drag. The main menu has no empty left column.
             if (Meter.DragStarted(new Point(100, 100), new Point(101, 100)) || !Meter.DragStarted(new Point(100, 100), new Point(130, 100)) || m.RightClickMenu.ShowImageMargin) return 23;
@@ -8389,6 +8602,8 @@ static class Program {
             if (round != 0) return round;
             int sensors = SensorTest(m);
             if (sensors != 0) return sensors;
+            int pages = PageTest(m);
+            if (pages != 0) return pages;
             // Code 25 again: the tour really running, see-through and off-screen. It marks itself seen, follows its steps
             // with the highlight and the pointer, answers Next, Back, the arrow keys and Escape, and can be skipped.
             TourCard.Quiet = true;
@@ -8448,6 +8663,27 @@ static class Program {
         public override bool Ask(uint pid) { bool done = base.Ask(pid); note("asked to close: " + done); return done; }
         public override void End() { note("ended"); base.End(); }
         public override void Start() { note("started by the app"); base.Start(); }
+    }
+    // The real Task Manager, kept below every other window.
+    sealed class BehindTaskManager : TaskManagerSteps {
+        public long SeenAt = -1;
+        static IntPtr mine;   // the one this test opened: no other is touched
+        public override IntPtr Window() {
+            IntPtr window = base.Window();
+            if (window == IntPtr.Zero) return window;
+            if (mine == IntPtr.Zero) mine = window;
+            if (window != mine) return IntPtr.Zero;
+            Native.SetWindowPos(window, new IntPtr(1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);   // HWND_BOTTOM
+            if (SeenAt < 0) SeenAt = Now();
+            return window;
+        }
+        public string Title() {
+            string title = "?";
+            try { foreach (string part in new[] { "resourceTitle", "resourceName" }) With(Window(), part, delegate(IUIAutomationElement text) { title = (title == "?" ? "" : title + " · ") + text.GetCurrentPropertyValue(30005); return true; }); } catch (Exception error) { title += error.Message; }
+            return title;
+        }
+        public void Minimize() { IntPtr window = Window(); if (window != IntPtr.Zero) Native.PostMessage(window, 0x0112, new IntPtr(0xF020), IntPtr.Zero); }   // WM_SYSCOMMAND, SC_MINIMIZE
+        public void Leave() { IntPtr window = Window(); if (window != IntPtr.Zero) Native.PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero); }   // WM_CLOSE
     }
 #endif
     // A made-up Explorer (number 1) and clock. Times are in milliseconds; -1 = never.
@@ -8526,6 +8762,129 @@ static class Program {
             }
             return 0;
         } finally { hold.Set(); AppDialog.Answer = null; Meter.RestartShell = real; }
+    }
+    // A made-up Task Manager. Times are in milliseconds.
+    sealed class MadeUpTaskManager : TaskManagerSteps {
+        public TaskManager.Answer Opens = TaskManager.Answer.Reached;
+        public int Ready = 1500, Busy = 700, PageAfter = 400, ClosedAt = int.MaxValue, LeftAt = int.MaxValue;   // Busy: how long the window is there but gives no answer
+        public bool Reach = true, HasPages = true;
+        public string Did = "";
+        public ManualResetEvent Hold;
+        public Action OnTab;        // what the person does while it goes to the tab
+        public int OtherAt = int.MaxValue;   // OtherAt: closed and opened again, faster than anybody looks
+        long time, tabAt = -1;
+        public override long Now() { return time; }
+        public override void Wait(int milliseconds) { time += milliseconds; }
+        public override TaskManager.Answer Open() { Did += "open "; if (Hold != null) Hold.WaitOne(10000); return Opens; }
+        public override IntPtr Window() { return time >= Ready && time < ClosedAt ? new IntPtr(time < OtherAt ? 1 : 2) : IntPtr.Zero; }
+        public override bool InReach(IntPtr window) { return Reach; }
+        public override bool Performance(IntPtr window, bool choose, Func<bool> go) {
+            if (time < Ready + Busy) throw new COMException("no answer yet");
+            if (!HasPages) return false;
+            if (choose && tabAt < 0) { tabAt = time; Did += "tab "; if (OnTab != null) OnTab(); }
+            return tabAt >= 0 && time < LeftAt;
+        }
+        public override bool Press(IntPtr window, string page, Func<bool> go) { if (time < tabAt + PageAfter) return false; Did += page; return true; }
+        public bool Goes(TaskManager.Answer wanted, string did, string page = "page") { return TaskManager.Run(this, page, delegate { return true; }) == wanted && Did == did; }
+    }
+    // Code 38: a click on a number opens its page in Task Manager. The real one is never touched.
+    static int PageTest(Meter m) {
+        TaskManager.Answer reached = TaskManager.Answer.Reached, dropped = TaskManager.Answer.Dropped;
+        if (!new MadeUpTaskManager().Goes(reached, "open tab page")) return 38;   // slow, silent at first, and the page comes after the tab
+        if (!new MadeUpTaskManager().Goes(TaskManager.Answer.NotFound, "open tab ", "")) return 38;   // a card or disk nobody can name: the tab alone
+        if (!new MadeUpTaskManager { Reach = false }.Goes(TaskManager.Answer.OutOfReach, "open ")) return 38;
+        if (!new MadeUpTaskManager { HasPages = false }.Goes(TaskManager.Answer.NotFound, "open ")) return 38;
+        if (!new MadeUpTaskManager { Opens = TaskManager.Answer.NotOpened }.Goes(TaskManager.Answer.NotOpened, "open ")) return 38;
+        if (!new MadeUpTaskManager { ClosedAt = 1800 }.Goes(dropped, "open ")) return 38;            // closed again before it was ready
+        if (!new MadeUpTaskManager { PageAfter = 3000, OtherAt = 3000 }.Goes(dropped, "open tab ")) return 38;   // closed and opened again: that one is not its business
+        if (!new MadeUpTaskManager { PageAfter = 3000, LeftAt = 3000 }.Goes(dropped, "open tab ")) return 38;   // the person chose another tab: it is left alone
+        MadeUpTaskManager never = new MadeUpTaskManager { Ready = int.MaxValue };
+        if (!never.Goes(TaskManager.Answer.NotOpened, "open ") || never.Now() > TaskManager.Patience + 1000) return 38;
+        if (TaskManager.Graphics("luid_0x00000000_0x00014222") != "gpu_entry_0_0_82466" || TaskManager.Graphics("luid_0x00000001_0xFFFFFFFF") != "gpu_entry_0_1_4294967295" || TaskManager.Graphics(null) != "" || TaskManager.Graphics("luid") != "") return 38;
+        DiskUse[] disks = HardwareUsage.DisksFrom(new[] { "D:", "S:", "Z:" }, Counted("_Total", 1, "0 C:", 58, "12 D: E:", 40, "3 S:", 91, "4 S:", 20), Counted(), Counted());
+        if (TaskManager.Disk(disks[0].Number) != "disk_entry_12" || disks[1].Number != 4 || TaskManager.Disk(disks[2].Number) != "") return 38;
+        if (Say.TaskManager(reached, "CPU") != "" || Say.TaskManager(dropped, "CPU") != "" || !Say.TaskManager(TaskManager.Answer.OutOfReach, "Disk 1").EndsWith("Performance, then Disk 1", StringComparison.Ordinal)) return 38;
+        if (TaskManagerSteps.IsGenuine(m.Handle, Path.Combine(Environment.SystemDirectory, "Taskmgr.exe")) || !TaskManagerSteps.IsGenuine(m.Handle, Application.ExecutablePath)) return 38;   // a window of another program
+        // The meter itself: every number asks for its own page, the menu stays shut, and no popup covers what opened.
+        Settings s = m.Choices; HardwareUsage h = m.Readings;
+        bool net = s.ShowNetwork, hw = s.ShowCpuGpu, mem = s.ShowMemory; List<string> chosen = s.Disks; int width = m.Width;
+        Func<TaskManagerSteps> real = TaskManager.NewSteps; Func<Point> pointer = Meter.Pointer;
+        GpuAdapter.Info realCard = GpuAdapter.Main, madeUpCard = new GpuAdapter.Info();   // also on a PC without a card
+        madeUpCard.Key = "luid_0x00000000_0x00014222"; madeUpCard.Name = "Test card";
+        HoverCard.Quiet = true; h.Hold(true);
+        try {
+            s.ShowNetwork = s.ShowCpuGpu = s.ShowMemory = true; s.Disks = new List<string> { "D:", "S:" };
+            h.Disks = disks.Take(2).ToArray(); m.Width = m.FreshWidth(1f);
+            GpuAdapter.Use(madeUpCard);
+            string[] pages = { null, null, "dashSidebarCpuButton", "gpu_entry_0_0_82466", "dashSidebarMemoryButton", "gpu_entry_0_0_82466", "disk_entry_12", "disk_entry_4" };
+            for (int cell = 2; cell < 8; cell++) {
+                MadeUpTaskManager made = new MadeUpTaskManager();
+                TaskManager.NewSteps = delegate { return made; };
+                int at = cell;
+                Meter.Pointer = delegate { return new Point(m.Left + m.CellCenterX(at), m.Top + (at % 2 == 0 ? m.Height / 4 : m.Height * 3 / 4)); };   // stays on the number when the meter moves
+                m.Clicked(Meter.Pointer());
+                for (int i = 0; i < 500 && made.Did != "open tab " + pages[cell]; i++) { Application.DoEvents(); Thread.Sleep(10); }
+                if (made.Did != "open tab " + pages[cell] || m.RightClickMenu.Visible || m.OpenData != null) return 38;
+                for (int i = 0; i < 12; i++) { Thread.Sleep(60); m.HoverTick(); }
+                if (m.Card.Open) return 38;
+            }
+            string called;
+            m.PageOf(6, out called); if (called != "Disk 12 (D:)") return 38;
+            m.PageOf(3, out called); if (called != (GpuAdapter.All.Length > 1 ? "Test card" : "GPU")) return 38;   // which of two cards
+            // Out of reach: a note says what to choose. After it the popup stays away while the pointer is still on the number.
+            MadeUpTaskManager far = new MadeUpTaskManager { Reach = false };
+            TaskManager.NewSteps = delegate { return far; };
+            int asked = 0;
+            TaskManager.NewSteps = delegate { asked++; return far; };
+            m.Clicked(new Point(m.Left + m.CellCenterX(2), m.Top - 3));   // let go just above CPU
+            if (asked != 0) return 38;
+            Meter.Pointer = delegate { return new Point(m.Left + m.CellCenterX(2), m.Top + m.Height / 4); };
+            m.Clicked(Meter.Pointer());
+            for (int i = 0; i < 500 && !m.Noticing; i++) { Application.DoEvents(); Thread.Sleep(10); }
+            if (!m.Noticing) return 38;
+            m.EndNotice();
+            for (int i = 0; i < 25; i++) { m.HoverTick(); if (m.Card.Open) return 38; Thread.Sleep(60); }
+            // A second click while the first one is on its way through Task Manager: the first one stops there.
+            MadeUpTaskManager early = new MadeUpTaskManager { PageAfter = 0 }, late = new MadeUpTaskManager();
+            using (ManualResetEvent ready = new ManualResetEvent(false)) {
+                TaskManager.Answer earlyAnswer = reached, lateAnswer = dropped; int left = 2;
+                early.OnTab = delegate {
+                    TaskManager.NewSteps = delegate { return late; };
+                    TaskManager.Show("late", delegate(TaskManager.Answer answer) { lateAnswer = answer; if (Interlocked.Decrement(ref left) == 0) ready.Set(); });
+                };
+                TaskManager.NewSteps = delegate { return early; };
+                TaskManager.Show("early", delegate(TaskManager.Answer answer) { earlyAnswer = answer; if (Interlocked.Decrement(ref left) == 0) ready.Set(); });
+                if (!ready.WaitOne(10000) || earlyAnswer != dropped || lateAnswer != reached || early.Did != "open tab " || late.Did != "open tab late") return 38;
+            }
+            // A click on upload or download, whose window has nothing to do with Task Manager, ends it as well.
+            using (ManualResetEvent hold = new ManualResetEvent(false), ready = new ManualResetEvent(false)) {
+                MadeUpTaskManager waiting = new MadeUpTaskManager { Hold = hold }; TaskManager.Answer ended = reached;
+                TaskManager.NewSteps = delegate { return waiting; };
+                TaskManager.Show("page", delegate(TaskManager.Answer answer) { ended = answer; ready.Set(); });
+                m.Clicked(new Point(m.Left + m.CellCenterX(1), m.Top + m.Height * 3 / 4)); m.CloseDataWindow();
+                hold.Set();
+                if (!ready.WaitOne(10000) || ended != dropped || waiting.Did.Contains("tab")) return 38;
+            }
+            // Two clicks while Task Manager is still opening: only the second one's page is picked.
+            using (ManualResetEvent hold = new ManualResetEvent(false)) {
+                MadeUpTaskManager first = new MadeUpTaskManager { Hold = hold }, second = new MadeUpTaskManager { Hold = hold };
+                List<string> heard = new List<string>();
+                TaskManager.NewSteps = delegate { return first; };
+                TaskManager.Show("first", delegate(TaskManager.Answer answer) { lock (heard) heard.Add("first " + answer); });
+                TaskManager.NewSteps = delegate { return second; };
+                TaskManager.Show("second", delegate(TaskManager.Answer answer) { lock (heard) heard.Add("second " + answer); });
+                hold.Set();
+                for (int i = 0; i < 500; i++) { lock (heard) if (heard.Count == 2) break; Thread.Sleep(10); }
+                lock (heard) if (!heard.OrderBy(line => line).SequenceEqual(new[] { "first Dropped", "second Reached" })) return 38;
+                if (first.Did.Contains("tab") || second.Did != "open tab second") return 38;
+            }
+            return 0;
+        } finally {
+            GpuAdapter.Use(realCard);
+            TaskManager.NewSteps = real; Meter.Pointer = pointer; HoverCard.Quiet = false;
+            s.ShowNetwork = net; s.ShowCpuGpu = hw; s.ShowMemory = mem; s.Disks = chosen;
+            m.FreshWidth(1f); m.Width = width; m.AskFor(); m.HoverTick(); h.Hold(false);
+        }
     }
     static Dictionary<string, double> Counted(params object[] pairs) {
         Dictionary<string, double> all = new Dictionary<string, double>();
@@ -8749,6 +9108,33 @@ static class Program {
             note("folder windows " + folders());
             File.WriteAllLines(args[1], lines.ToArray());
             return back ? 0 : 1;
+        }
+        // Test builds only. Opens the real Task Manager below every other window, goes to the page of every number through the app's
+        // own code and writes what it then showed: --task-manager <file.txt>. Closes it again. Not while one is open already: that is somebody's.
+        if (args.Length >= 2 && args[0] == "--task-manager") {
+            List<string> lines = new List<string> { "administrator: " + Meter.IsAdmin() };
+            File.WriteAllText(args[1], "started\r\n");
+            TaskManagerSteps.AllowInTest = true;
+            DiskList.Refresh(delegate { }); for (int i = 0; i < 100 && !DiskList.Read; i++) Thread.Sleep(100);
+            HardwareUsage sensors = new HardwareUsage(); sensors.DiskKeys = DiskList.Known.Select(disk => disk.Key).ToArray();
+            for (int i = 0; i < 3; i++) { sensors.Refresh(); Thread.Sleep(1000); }
+            List<string> pages = new List<string> { TaskManager.Processor, TaskManager.Graphics(GpuAdapter.Key), TaskManager.Memory };
+            pages.AddRange(sensors.Disks.Select(disk => TaskManager.Disk(disk.Number)));
+            pages.Add(TaskManager.Processor);
+            bool right = sensors.Disks.Length > 0;   // every PC has one
+            if (Process.GetProcessesByName("Taskmgr").Length > 0) { File.WriteAllText(args[1], "Task Manager is open already\r\n"); return 2; }
+            for (int i = 0; i < pages.Count; i++) using (BehindTaskManager steps = new BehindTaskManager()) {
+                if (i == pages.Count - 1) { steps.Minimize(); Thread.Sleep(1000); }   // the last one from the taskbar
+                string page = pages[i];
+                TaskManager.Answer answer = TaskManager.Run(steps, page, delegate { return true; });
+                long took = steps.Now(); Thread.Sleep(1200);
+                string wantedTitle = page == TaskManager.Processor ? "CPU" : page == TaskManager.Memory ? "Memory" : page.StartsWith("disk", StringComparison.Ordinal) ? "Disk " + page.Substring(11) + " (" : "GPU · ";
+                if (page.StartsWith("gpu", StringComparison.Ordinal) && !GpuAdapter.CleanName(steps.Title()).Contains(GpuAdapter.ShortName ?? "?")) right = false;
+                if (answer != TaskManager.Answer.Reached || !steps.Title().StartsWith(wantedTitle, StringComparison.Ordinal)) right = false;
+                lines.Add(page + ": " + answer + " after " + took + " ms (window after " + steps.SeenAt + " ms), showing: " + steps.Title());
+            }
+            using (BehindTaskManager steps = new BehindTaskManager()) steps.Leave();
+            File.WriteAllLines(args[1], lines.ToArray()); return right ? 0 : 1;
         }
         // Test builds only. What's new as after an update from this version, opened below every other window.
         if (args.Length >= 2 && args[0] == "--news-window") {
