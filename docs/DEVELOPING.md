@@ -64,6 +64,7 @@ If you downloaded the source as a ZIP, Windows may ask before it runs the `.bat`
 | `--probe <file.txt>` | Records twelve one-second network samples, then exits. |
 | `--data-probe <file.txt> [23-7]` | Writes the top three apps each way for today and the seven days before, read through the app's own code, and with hours given also the part moved in them. Saves nothing. |
 | `--sensor-probe <file.txt>` | Writes fifteen readings of disks, power and processor temperature, a second apart, the names of the disks, and the apps that read and write most. Read through the meter's own code. |
+| `--cooler-boost <file.txt>` | Test builds only. Turns the real Cooler Boost over for about 8 seconds and back, and writes what the laptop answered and how fast the fans ran. Run it as administrator, and never without the word of the person at the PC. Ends with 2 when nothing was touched (no rights, another laptop), with 1 when something went wrong. |
 | `--task-manager <file.txt>` | Test builds only. Opens the real Task Manager and pushes it below every other window (it can be in front for a moment), goes to every number's page through the app's own code and writes what it showed. Run it as administrator; without those rights every line says `OutOfReach`. Ends with 1 when a page was not right, and with 2, having done nothing, when Task Manager is open already. |
 | `--vram-probe <file.txt>` | Writes the graphics memory of every card in the PC, read through the meter's own code. |
 | `--update-probe <file.txt>` | Runs one real update check (goes online to api.github.com) and writes what the app would show. |
@@ -104,6 +105,18 @@ Windows has no switch or link that opens Task Manager on a page. So `TaskManager
 - **Waiting:** no new step after 20 seconds, in the background (one answer from Windows can take longer). A newer click takes over; closing or minimizing Task Manager or choosing another tab ends it, so it never pulls anyone back.
 - **Only the real one:** any program can name its window like Task Manager's, so the window must belong to `Taskmgr.exe` in Windows' own folder.
 - **Known limit:** on a PC with two NVIDIA cards of the same size, the VRAM number and the page can belong to different ones, because the driver and Windows list them in their own order.
+
+## The Cooler Boost button
+
+`CoolerBoost` turns the fans of some MSI laptops to full speed and back. The switch is bit 7 of address 0x98 in the laptop's fan controller, reached through the firmware's own WMI class (`root\WMI`, `MSI_ACPI`, methods `Get_Data` and `Set_Data`, 32 bytes each way: the address, then the value; the first byte of an answer is 0 when it was refused). MSI Center uses the same switch, and so does the Linux driver [msi-ec](https://github.com/BeardOverflow/msi-ec).
+
+- **Which laptops:** only those in `CoolerBoost.Boards`, by the mainboard name Windows reports. Everybody else sees no button and no menu line. Add a board only after `--cooler-boost` was run on it: a wrong write to a fan controller can do harm.
+- **Writing:** the byte is read, only bit 7 is changed, and it is read back. What it says then is what the button shows. The firmware has no call for a single bit, so a change that another program makes to the other bits in those 20 ms could be undone; MSI Center works the same way.
+- **One call at a time:** the firmware doesn't expect two at once. Clicks during a call are kept, and the last one wins. This also holds between two copies of the app (a named mutex). A call that takes more than five seconds counts as failed and the fan shows a question mark; the next call waits for it to come back, and one given up before it was sent is never sent.
+- **Changes from elsewhere** (MSI Center, a key): the switch is read every ten seconds while the button is shown, and when it is pointed at. One look takes about 20 ms, in the background.
+- **Test builds** never reach the real fans, except with `--cooler-boost`.
+- **Rights:** Windows lets only administrators in. Without them the button offers to restart TaskbarNet with them.
+- **When TaskbarNet closes** the fans stay as they are.
 
 ## Where the numbers come from
 

@@ -1,4 +1,4 @@
-﻿# Proves that the newer self-test checks (2, 18, 20 to 29, 31, 33, 34, 35, 36, 37, 38, 40) and the build guard can fail: each case is a copy of the source
+﻿# Proves that the newer self-test checks (2, 18, 20 to 29, 31, 33, 34, 35, 36, 37, 38, 39, 40) and the build guard can fail: each case is a copy of the source
 # with one deliberate mistake, built in a work folder, which must end with the expected code.
 param([string]$Project = (Split-Path $PSScriptRoot), [string]$Work = (Join-Path $env:TEMP 'TaskbarNet-tests\neg'), [int]$Part = 1, [int]$Of = 1, [int]$Code = 0, [string[]]$Name = @())
 # -Part 2 -Of 4 runs the second quarter of the cases, so four windows can share the work; -Code 29 runs only that check's cases,
@@ -197,7 +197,7 @@ $cases = @(
     @{ want = 36; name = 'the graphics card shows the processor''s watts'; old = 'DrawText(drawing, hardware.GpuPower,'; new = 'DrawText(drawing, hardware.CpuPower,' },
     @{ want = 36; name = 'the temperature is missing in the CPU popup'; old = 'hardware.Cpu, CpuTemperatureText()); break;'; new = 'hardware.Cpu); break;' },
     @{ want = 36; name = 'a disk that is gone cannot be unticked'; old = 'item.Enabled = item.Checked ? !(only && DiskList.With(chosen, disk).Count == 0) : chosen.Count < DiskList.Most;'; new = 'item.Enabled = chosen.Count < DiskList.Most;' },
-    @{ want = 36; name = 'the last disk on the meter can be switched off'; old = 'bool only = ColumnCount() == 1 && chosen.Count > 0;'; new = 'bool only = false;' },
+    @{ want = 36; name = 'the last disk on the meter can be switched off'; old = 'bool only = ColumnCount() - (ColumnShown(4) ? 1 : 0) == 1 && chosen.Count > 0;'; new = 'bool only = false;' },
     @{ want = 36; name = 'a disk whose first letter changed counts as gone'; old = 'return Letters.Any(keys.Contains);'; new = 'return keys.Contains(Key);' },
     @{ want = 36; name = 'an unknown disk speed is shown as 0'; old = 'written.TryGetValue(entry.Key, out value) ? value : double.NaN;'; new = 'written.TryGetValue(entry.Key, out value) ? value : 0;' },
     @{ want = 36; name = 'another heat sensor is believed at once'; old = 'if (zone != trusted) { trusted = zone; seen.Clear(); }'; new = '' },
@@ -285,7 +285,37 @@ $cases = @(
     @{ want = 38; name = 'the popup comes back when the note is gone'; old = 'noticeUntil = 0; if (!hushed) hoverCell = -1;'; new = 'noticeUntil = 0; hoverCell = -1;' },
     @{ want = 38; name = 'CPU and RAM change places'; old = 'Processor = "dashSidebarCpuButton", Memory = "dashSidebarMemoryButton"'; new = 'Processor = "dashSidebarMemoryButton", Memory = "dashSidebarCpuButton"' },
     @{ want = 38; name = 'the note does not say which graphics card'; old = 'name = GpuAdapter.All.Length > 1 && GpuAdapter.ShortName != null ? GpuAdapter.ShortName : "GPU";'; new = 'name = "Graphics";' },
-    @{ want = 38; name = 'a click on download leaves an older one running'; old = '        TaskManager.Forget();'; new = '' }
+    @{ want = 38; name = 'a click on download leaves an older one running'; old = '        TaskManager.Forget();'; new = '' },
+    @{ want = 39; name = 'the switch changes the other bits too'; old = '(byte)(on ? was | Bit : was & ~Bit);'; new = '(byte)(on ? Bit : 0);' },
+    @{ want = 39; name = 'it believes the switch without reading it back'; old = "            State found = StateOf(Read());`r`n            for (int i = 0; i < 5"; new = "            State found = on ? State.On : State.Off;`r`n            for (int i = 0; i < 5" },
+    @{ want = 39; name = 'a wish that is out of date is answered'; old = 'if (mine != wishes) continue;'; new = '' },
+    @{ want = 39; name = 'a failed look keeps the old state'; old = "State found = State.Unknown;`r`n            try { lock (turn) found"; new = "State found = now;`r`n            try { lock (turn) found" },
+    @{ want = 39; name = 'every MSI laptop gets the button'; old = '&& Boards.Contains((board ?? "").Trim(), StringComparer.OrdinalIgnoreCase);'; new = '&& !string.IsNullOrEmpty(board);' },
+    @{ want = 39; name = 'the lower half of the button is something else'; old = 'if (cell > FanCell) return FanCell;'; new = '' },
+    @{ want = 39; name = 'a click on the fan opens Task Manager as well'; old = 'PressFan(); return; }'; new = 'PressFan(); }' },
+    @{ want = 39; name = 'without rights the switch is tried anyway'; old = 'if (!MaySwitch) { AskForNetwork(Say.CoolerAccess'; new = 'if (!MaySwitch && FanRights == null) { AskForNetwork(Say.CoolerAccess' },
+    @{ want = 39; name = 'a refused switch says nothing'; old = 'if (!worked && CoolerBoost.IsNewest(click) && ColumnShown(4)'; new = 'if (!worked && !ColumnShown(4)' },
+    @{ want = 39; name = 'the button does not say what it is'; old = 'if (!settings.HoverDetails && cell != FanCell) cell = -1;'; new = 'if (!settings.HoverDetails) cell = -1;' },
+    @{ want = 39; name = 'the popups for numbers stay on when switched off'; old = 'if (!settings.HoverDetails && cell != FanCell) cell = -1;'; new = '' },
+    @{ want = 39; name = 'on looks like off'; old = 'bool on = fanDrawn == CoolerBoost.State.On, awake'; new = 'bool on = false, awake' },
+    @{ want = 39; name = 'restore display defaults forgets the button'; old = 'settings.ShowCoolerBoost = d.ShowCoolerBoost; '; new = '' },
+    @{ want = 39; name = 'the menu line is there on every PC'; old = 'if (CoolerBoost.Supported) display.DropDownItems'; new = 'display.DropDownItems' },
+    @{ want = 39; name = 'a second quick click is lost'; old = 'if (working) { flips++; return click; }'; new = 'if (working) return click;' },
+    @{ want = 39; name = 'an old look puts the state back after a click'; old = 'if (!working && mine == wishes) { now = found;'; new = '{ now = found;' },
+    @{ want = 39; name = 'a test can reach the real fans'; old = 'return selfTest || testBuild; }'; new = 'return selfTest; }' },
+    @{ want = 39; name = 'with nothing known a click always means on'; old = 'if (start == State.Unknown) try'; new = 'if (start == State.Unknown && flips > 99) try' },
+    @{ want = 39; name = 'a firmware call that hangs blocks the button for good'; old = 'if (!Wait(back)) {'; new = 'if (!back.WaitOne()) {' },
+    @{ want = 39; name = 'calls pile up behind one that hangs'; old = 'if (Interlocked.CompareExchange(ref stage, under, waiting) == waiting) got = Send(method, bytes);'; new = 'got = Send(method, bytes);' },
+    @{ want = 39; name = 'another address of the controller is written'; old = 'const byte Address = 0x98,'; new = 'const byte Address = 0x99,' },
+    @{ want = 39; name = 'a change by another program is never noticed'; old = 'if (MaySwitch && ColumnShown(4)) CoolerBoost.Look('; new = 'if (menuOpen && ColumnShown(4)) CoolerBoost.Look(' },
+    @{ want = 39; name = 'a change is noticed but not drawn'; old = 'FanKey(), ShownKey('; new = 'ShownKey(' },
+    @{ want = 39; name = 'a failure is told after a newer click'; old = 'if (!worked && CoolerBoost.IsNewest(click) &&'; new = 'if (!worked &&' },
+    @{ want = 39; name = 'no answer looks like off'; old = 'if (CoolerBoost.Silent && !CoolerBoost.Busy) {'; new = 'if (CoolerBoost.Silent && CoolerBoost.Busy) {' },
+    @{ want = 39; name = 'a click means something else than the button shows'; old = 'shown.HasValue && drawn == version ? shown.Value : now;'; new = 'now;' },
+    @{ want = 39; name = 'a second click counts from an old picture'; old = 'shown.HasValue && drawn == version ? shown.Value : now;'; new = 'shown.HasValue ? shown.Value : now;' },
+    @{ want = 39; name = 'the failed switch is told over Task Manager'; old = 'CoolerBoost.Forget();'; new = '' },
+    @{ want = 39; name = 'a change by another program is noticed only once'; old = '(lookedAt != 0 && time - lookedAt < Stopwatch.Frequency * every)'; new = '(lookedAt != 0 && every > 0 && now != State.Unknown)' },
+    @{ want = 39; name = 'the last number can be switched off beside the fan'; old = '- (ColumnShown(4) ? 1 : 0) == 1'; new = '== 1' }
 )
 $cases = @($cases | Where-Object { -not $Code -or $_.want -eq $Code })
 if ($Name.Count) { $cases = @($cases | Where-Object { $case = $_; @($Name | Where-Object { $case.name.StartsWith($_) }).Count }) }

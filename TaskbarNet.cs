@@ -6,6 +6,7 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Management;
 using System.Reflection;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
@@ -221,6 +222,157 @@ public class ShellSteps {
 // Task Manager the ordinary way and then picks the page in it through Windows' UI Automation, by the names its buttons have
 // inside. Those are the same in every language: a disk goes by Windows' number for it, a graphics card by its id. In a Task
 // Manager without them (an older Windows, a replacement) nothing is picked and it stays on the page it opened with.
+// Cooler Boost: MSI laptops can run their fans at full speed. The switch is bit 7 of address 0x98 in the laptop's fan
+// controller; MSI Center flips the same bit, and leaves the other seven alone, as here. Windows reaches it through the
+// firmware's own WMI class (root\WMI, MSI_ACPI), for administrators only. Only on laptops where it was tried (Boards).
+public static class CoolerBoost {
+    public enum State { Unknown, Off, On }
+    const byte Address = 0x98, Bit = 0x80;
+    // The mainboard names Windows reports. Add one only after the switch was tried on that laptop.
+    static readonly string[] Boards = { "MS-15M3" };   // Vector 16 HX AI A2XW, tried 2026-12-30
+    internal static bool Fits(string maker, string board) {
+        return (maker ?? "").StartsWith("Micro-Star", StringComparison.OrdinalIgnoreCase) && Boards.Contains((board ?? "").Trim(), StringComparer.OrdinalIgnoreCase);
+    }
+    static readonly Lazy<bool> fits = new Lazy<bool>(delegate {
+        try { using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS")) return key != null && Fits(key.GetValue("BaseBoardManufacturer") as string, key.GetValue("BaseBoardProduct") as string); }
+        catch (Exception) { return false; }
+    });
+    internal static bool? Pretend;   // a test says whether this laptop has it
+    public static bool Supported { get { return Pretend ?? (!Program.SelfTest && fits.Value); } }
+
+    static readonly object gate = new object();   // the fields below
+    static readonly object turn = new object();   // one call at a time: the firmware doesn't expect two
+    static volatile State now = State.Unknown;
+    static bool working, looking, silent;
+    static State from;   // what the button showed at the first of a row of clicks
+    static int flips;    // and how many clicks there were
+    static int wishes, newest, version;
+    static long lookedAt;
+    static Action<bool, bool> tell;
+    public static State Now { get { return now; } }
+    public static bool Busy { get { lock (gate) return working; } }
+    public static bool Silent { get { lock (gate) return silent; } }   // it was asked and didn't answer: the button must not look as if it were off
+    internal static bool IsNewest(int click) { lock (gate) return newest == click; }
+    // Something else on the meter was clicked: how an older click ended isn't told any more. The switch itself still happens.
+    public static void Forget() { lock (gate) newest++; }
+    // Changes with every click and every end of one: a picture drawn before that no longer says what a click means.
+    internal static int Version { get { lock (gate) return version; } }
+    internal static Func<long> Clock = Stopwatch.GetTimestamp;   // a test lets time pass here
+    internal static Action<Exception> Note = delegate(Exception e) { Program.Trouble("cooler boost", e); };   // and counts its made-up failures here
+    internal static int Answered;   // clicks that were told how they ended (self-test)
+    static State StateOf(byte value) { return (value & Bit) != 0 ? State.On : State.Off; }
+
+    // Reads the switch in the background, at most once in so many seconds: MSI Center and the keyboard can change it too.
+    // An answer that was on its way while somebody clicked is dropped.
+    public static void Look(int every) {
+        int mine;
+        lock (gate) {
+            long time = Clock();
+            if (working || looking || (lookedAt != 0 && time - lookedAt < Stopwatch.Frequency * every)) return;
+            looking = true; lookedAt = time; mine = wishes;
+        }
+        ThreadPool.QueueUserWorkItem(delegate {
+            State found = State.Unknown;
+            try { lock (turn) found = StateOf(Read()); } catch (Exception e) { Note(e); }
+            if (Looked != null) Looked(false);
+            lock (gate) { looking = false; if (!working && mine == wishes) { now = found; silent = found == State.Unknown; } }
+            if (Looked != null) Looked(true);
+        });
+    }
+    internal static Action<bool> Looked;   // a test holds an answer back here (false), and hears when it was used or dropped (true)
+    // Turns over what the button shows (shown, drawn at that Version; else the last look); when that is nothing, what the controller says. A click while the last one is
+    // still on its way turns that one round; the newest wish wins. done(turned on or off, worked) is called once, from the
+    // background, when the controller has it. Returns the number of this click (see IsNewest).
+    public static int Toggle(Action<bool, bool> done, State? shown = null, int drawn = 0) {
+        int click;
+        lock (gate) {
+            wishes++; click = ++newest; tell = done;
+            if (working) { flips++; return click; }
+            working = true; flips = 1; from = shown.HasValue && drawn == version ? shown.Value : now; version++;
+        }
+        ThreadPool.QueueUserWorkItem(delegate {
+            State start; lock (gate) start = from;
+            while (true) {
+                bool on; int mine;
+                State found = State.Unknown;
+                Exception trouble = null;
+                if (start == State.Unknown) try { lock (turn) start = StateOf(Read()); } catch (Exception e) { trouble = e; }
+                lock (gate) { on = (start == State.On) == (flips % 2 == 0); mine = wishes; }
+                try { if (trouble != null) throw trouble; found = Switch(on); } catch (Exception e) { Note(e); }
+                Action<bool, bool> then;
+                lock (gate) {
+                    if (mine != wishes) continue;
+                    now = found; silent = found == State.Unknown; working = false; version++; then = tell; tell = null;
+                }
+                if (then != null) then(on, found == (on ? State.On : State.Off));
+                Interlocked.Increment(ref Answered);
+                return;
+            }
+        });
+        return click;
+    }
+    // Changes the one bit and nothing else, then reads it back: what comes back is what it is. The firmware has no call for a
+    // single bit, so between the look and the write (about 20 ms) another program's change to the others could be undone; MSI Center works the same way.
+    internal static State Switch(bool on) {
+        lock (turn) {
+            byte was = Read(), next = (byte)(on ? was | Bit : was & ~Bit);
+            if (next != was) Write(next);
+            State found = StateOf(Read());
+            for (int i = 0; i < 5 && found != (on ? State.On : State.Off); i++) { Thread.Sleep(100); found = StateOf(Read()); }
+            return found;
+        }
+    }
+    static byte Read() { return Ask("Get_Data", Address)[1]; }
+    static void Write(byte value) { Ask("Set_Data", Address, value); }
+    internal static bool AllowInTest;
+    internal static Func<string, byte[], byte[]> Send = Firmware;   // a test puts a made-up laptop here
+    internal static Func<WaitHandle, bool> Wait = delegate(WaitHandle back) { return back.WaitOne(5000); };
+    static string Door { get { return @"Global\TaskbarNet.CoolerBoost" + (Program.SelfTest ? ".SelfTest" + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture) : ""); } }
+    // One call to the firmware: 32 bytes there, 32 back; the first one back is 0 when it refused. .NET has no working time limit
+    // for such a call, so it runs beside this one. While one hangs the next waits for it at the door, as long as somebody waits
+    // for its answer: a call given up before it was sent is never sent. One that comes back late makes the meter look again.
+    internal static byte[] Ask(string method, params byte[] sent) {
+        byte[] bytes = sent.Length > 0 ? new byte[32] : null, got = null;
+        if (bytes != null) sent.CopyTo(bytes, 0);
+        const int waiting = 0, under = 1, givenUp = 2, late = 3;
+        int stage = waiting;
+        Exception trouble = null;
+        ManualResetEvent back = new ManualResetEvent(false);   // not disposed here: a late answer still sets it
+        Thread work = new Thread(delegate() {
+            try {
+                using (Mutex door = new Mutex(false, Door)) {
+                    bool mine;
+                    try { mine = door.WaitOne(20000); } catch (AbandonedMutexException) { mine = true; }
+                    if (mine) try { if (Interlocked.CompareExchange(ref stage, under, waiting) == waiting) got = Send(method, bytes); } finally { door.ReleaseMutex(); }
+                }
+            } catch (Exception e) { trouble = e; }
+            back.Set();
+            if (Thread.VolatileRead(ref stage) == late) lock (gate) lookedAt = 0;
+        });
+        work.IsBackground = true; work.Start();
+        if (!Wait(back)) {
+            if (Interlocked.CompareExchange(ref stage, givenUp, waiting) != waiting) Interlocked.Exchange(ref stage, late);
+            throw new TimeoutException("The laptop's firmware didn't answer " + method + ".");
+        }
+        if (trouble != null) throw new IOException(trouble.Message, trouble);
+        if (got == null || got.Length < 2 || got[0] == 0) throw new IOException("The laptop's firmware refused " + method + ".");
+        return got;
+    }
+    internal static bool Barred(bool selfTest, bool testBuild) { return selfTest || testBuild; }
+    static byte[] Firmware(string method, byte[] bytes) {
+        if (!AllowInTest && Barred(Program.SelfTest, Program.TestBuild)) throw new InvalidOperationException("A test must not touch the real fans.");
+        using (ManagementObject firmware = new ManagementObject(@"root\WMI", @"MSI_ACPI.InstanceName='ACPI\PNP0C14\0_0'", null))
+        using (ManagementClass shape = new ManagementClass(@"root\WMI", "Package_32", null))
+        using (ManagementObject package = shape.CreateInstance())
+        using (ManagementBaseObject question = bytes == null ? null : firmware.GetMethodParameters(method)) {
+            if (question != null) { package["Bytes"] = bytes; question["Data"] = package; }
+            using (ManagementBaseObject answer = firmware.InvokeMethod(method, question, null))
+            using (ManagementBaseObject said = answer == null ? null : answer["Data"] as ManagementBaseObject) return said == null ? null : said["Bytes"] as byte[];
+        }
+    }
+    // For the self-test: as if the app had just started.
+    internal static void Reset() { lock (gate) { now = State.Unknown; working = looking = silent = false; lookedAt = 0; wishes++; version++; tell = null; } }
+}
 public static class TaskManager {
     public enum Answer { Reached, OutOfReach, NotFound, NotOpened, Dropped }
     public const string Processor = "dashSidebarCpuButton", Memory = "dashSidebarMemoryButton";
@@ -502,6 +654,7 @@ public class Settings {
     public bool ShowNetwork = true, ShowCpuGpu = true, ShowMemory = true;
     public bool ShowPower = false;      // watts behind CPU and GPU (this and Disks added in 1.5.0)
     public List<string> Disks = new List<string>();   // up to two disks on the meter, each by its first drive letter ("C:"); none = no disk column. Replaced, never changed in place
+    public bool ShowCoolerBoost = true; // the fan button, on laptops that have Cooler Boost (added in 1.7.0)
     public int Interval = 1000;         // milliseconds: 500, 1000 or 2000
     public bool AllTaskbars = true;     // also show on taskbars of other monitors
     public int SecondaryOffset = 0;     // drag offset for other monitors without their own entry (settings from before 1.1.0)
@@ -2339,6 +2492,7 @@ public sealed class HoverCard : Form {
         }
         Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0400);   // HWND_TOPMOST; no move, size or activation
     }
+    internal string Title { get { return title; } }   // self-test
     internal string Shown { get { return rows.Count > 0 ? rows[0].Name : note; } }   // self-test
     // True when every window above the popup is also always on top (it is not hidden under an ordinary window).
     internal bool OnTop() {
@@ -3334,7 +3488,18 @@ public static class Say {
     // installed copy may start as administrator at every sign-in, so only it offers to keep it that way.
     public const string KeepAdmin = "Keep it this way each time I sign in";
     public static DialogText NetworkAccess(bool installed, Action getInstaller) {
-        DialogText text = new DialogText("Show which apps use the network", "Windows only shares per-app network use with apps that run as administrator. TaskbarNet will restart with administrator rights.", null);
+        return WithRights("Show which apps use the network", "Windows only shares per-app network use with apps that run as administrator. TaskbarNet will restart with administrator rights.", installed, getInstaller);
+    }
+    // The fan button, pressed in a copy without those rights.
+    public static DialogText CoolerAccess(bool installed, Action getInstaller) {
+        return WithRights("Turn Cooler Boost on and off here", "Windows only lets apps that run as administrator switch the fans. TaskbarNet will restart with administrator rights. Then click the fan again.", installed, getInstaller);
+    }
+    public static string CoolerNote(CoolerBoost.State state, bool rights, bool silent) {
+        return !rights ? "Click to set it up." : state == CoolerBoost.State.On ? "The fans run at full speed. Click to turn it off." : state == CoolerBoost.State.Off ? "Click to run the fans at full speed." : silent ? "Couldn't read it just now." : "Measuring…";
+    }
+    public static string CoolerFailed(bool on) { return "Couldn't turn Cooler Boost " + (on ? "on" : "off"); }
+    static DialogText WithRights(string heading, string why, bool installed, Action getInstaller) {
+        DialogText text = new DialogText(heading, why, null);
         text.Buttons = new[] { "Restart as administrator", "Cancel" };
         if (installed) text.Rows.Add(DialogRow.Tick(KeepAdmin, true));
         else {
@@ -4693,7 +4858,7 @@ public class Meter : Form {
         } catch (Exception) { }
     }
     readonly HardwareUsage hardware;
-    int hardwareWidth, memoryWidth, diskWidth, valueWidthCache, arrowWidthCache;
+    int fanWidth, hardwareWidth, memoryWidth, diskWidth, valueWidthCache, arrowWidthCache;
     int neededValue, neededHardware, neededMemory, neededDisk, shrinkValue, shrinkHardware, shrinkMemory, shrinkDisk;
     // innerPx: label to its own number. colGapPx: between the three groups. Labels end on one line (labelHardware / labelMemory wide).
     int innerPx = 4, outerPx = 2, colGapPx = 12, labelHardware, labelMemory, labelDisk;
@@ -4739,7 +4904,7 @@ public class Meter : Form {
     }
     readonly HoverCard card = new HoverCard();
     readonly System.Windows.Forms.Timer hoverTimer = new System.Windows.Forms.Timer();
-    static readonly string[] CellNames = { "Upload", "Download", "CPU", "GPU", "RAM", "VRAM", "Disk", "Disk" };
+    static readonly string[] CellNames = { "Upload", "Download", "CPU", "GPU", "RAM", "VRAM", "Disk", "Disk", "Cooler Boost" };
     int hoverCell = -1, hoverGeneration;
     long hoverSince, lastQuery;
     bool cardShown, querying;
@@ -5521,7 +5686,7 @@ public class Meter : Form {
         ToolStripMenuItem head = new ToolStripMenuItem(!DiskList.Read ? "Looking for disks…" : all.Count == 0 ? "No disks found" : "Choose up to two"); head.Enabled = false;
         list.DropDownItems.Add(head);
         list.Checked = chosen.Count > 0;
-        bool only = ColumnCount() == 1 && chosen.Count > 0;
+        bool only = ColumnCount() - (ColumnShown(4) ? 1 : 0) == 1 && chosen.Count > 0;
         foreach (DiskList.Entry one in all) {
             DiskList.Entry disk = one;
             ToolStripMenuItem item = Toggle(disk.Name.Replace("&", "&&"), disk.In(chosen), delegate { settings.Disks = DiskList.With(settings.Disks, disk); });
@@ -5530,6 +5695,7 @@ public class Meter : Form {
             list.DropDownItems.Add(item);
         }
     }
+    internal const string CoolerMenuText = "Show the Cooler Boost button";
     internal void FillMenu() { BuildMenu(); }   // self-test
     void BuildMenu() {
         // Dispose removed items so rebuilding the adapter list does not leak handles.
@@ -5562,6 +5728,7 @@ public class Meter : Form {
         List<ToolStripMenuItem> ticked = new[] { showNet, showHw, showPower, showMem }.Where(one => one.Checked).ToList();
         if (ticked.Count <= 1 && settings.Disks.Count == 0) foreach (ToolStripMenuItem one in ticked) one.Enabled = false;
         display.DropDownItems.Add(showNet); display.DropDownItems.Add(showHw); display.DropDownItems.Add(showPower); display.DropDownItems.Add(showMem); display.DropDownItems.Add(showDisks);
+        if (CoolerBoost.Supported) display.DropDownItems.Add(Toggle(CoolerMenuText, settings.ShowCoolerBoost, delegate { settings.ShowCoolerBoost = !settings.ShowCoolerBoost; }));
         display.DropDownItems.Add(new ToolStripSeparator());
         ToolStripMenuItem speed = new ToolStripMenuItem("Update speed");
         AddInterval(speed, "Fast (0.5 s)", 500); AddInterval(speed, "Normal (1 s)", 1000); AddInterval(speed, "Slow (2 s)", 2000);
@@ -5579,7 +5746,7 @@ public class Meter : Form {
         defaults.Click += delegate {
             Settings d = new Settings();
             settings.AutoTheme = d.AutoTheme; settings.Light = d.Light; settings.ColorAlerts = d.ColorAlerts; settings.HoverDetails = d.HoverDetails;
-            settings.ShowNetwork = d.ShowNetwork; settings.ShowCpuGpu = d.ShowCpuGpu; settings.ShowMemory = d.ShowMemory; settings.ShowPower = d.ShowPower; settings.Disks = d.Disks; settings.Interval = d.Interval; settings.AllTaskbars = d.AllTaskbars;
+            settings.ShowNetwork = d.ShowNetwork; settings.ShowCpuGpu = d.ShowCpuGpu; settings.ShowMemory = d.ShowMemory; settings.ShowPower = d.ShowPower; settings.Disks = d.Disks; settings.ShowCoolerBoost = d.ShowCoolerBoost; settings.Interval = d.Interval; settings.AllTaskbars = d.AllTaskbars;
             timer.Interval = settings.Interval; Changed();
         };
         display.DropDownItems.Add(defaults);
@@ -5831,6 +5998,7 @@ public class Meter : Form {
     // something under the menu waits.
     void UpdateMeter() {
         AskFor(); hardware.Refresh();
+        if (MaySwitch && ColumnShown(4)) CoolerBoost.Look(CoolerBoost.Now == CoolerBoost.State.Unknown ? 60 : 10);
         long nowStamp = Stopwatch.GetTimestamp();
         if (nextUpdateCheck != 0 && nowStamp > nextUpdateCheck) { nextUpdateCheck = nowStamp + Stopwatch.Frequency * 86400; Updates.Check(); }   // once a day
         if (network.Running && nowStamp - network.LastUse > Stopwatch.Frequency * 30) { network.LastUse = nowStamp; ThreadPool.QueueUserWorkItem(delegate { try { network.Stop(); } catch (Exception e) { Program.Trouble("network stop", e); } }); }
@@ -5956,11 +6124,12 @@ public class Meter : Form {
     string CpuTemperatureText() { int t = hardware.CpuTemperature; return t >= 0 ? t.ToString(CultureInfo.InvariantCulture) + " °C" : ""; }
     // Cells: 0 upload, 1 download, 2 CPU, 3 GPU, 4 RAM, 5 VRAM, 6 and 7 the chosen disks. Two to a column, top and bottom.
     // Power has no cell of its own: the watts stand behind CPU and GPU, in the same rows.
-    const int Columns = 4;
-    bool ColumnShown(int column) { return column == 0 ? settings.ShowNetwork : column == 1 ? settings.ShowCpuGpu || settings.ShowPower : column == 2 ? settings.ShowMemory : settings.Disks.Count > 0; }
-    int ColumnWidth(int column) { return column == 0 ? arrowWidthCache + valueWidthCache : column == 1 ? hardwareWidth : column == 2 ? memoryWidth : diskWidth; }
+    // Cell 8 is no number but the fan button: both rows high, after the last column.
+    const int Columns = 5, FanCell = 8;
+    bool ColumnShown(int column) { return column == 0 ? settings.ShowNetwork : column == 1 ? settings.ShowCpuGpu || settings.ShowPower : column == 2 ? settings.ShowMemory : column == 3 ? settings.Disks.Count > 0 : settings.ShowCoolerBoost && CoolerBoost.Supported; }
+    int ColumnWidth(int column) { return column == 0 ? arrowWidthCache + valueWidthCache : column == 1 ? hardwareWidth : column == 2 ? memoryWidth : column == 3 ? diskWidth : fanWidth; }
     int ColumnCount() { return Enumerable.Range(0, Columns).Count(ColumnShown); }
-    string ColumnKey() { return (settings.ShowNetwork ? "N" : "-") + (settings.ShowCpuGpu ? "C" : "-") + (settings.ShowPower ? "P" : "-") + (settings.ShowMemory ? "M" : "-") + string.Join("", settings.Disks.ToArray()); }
+    string ColumnKey() { return (settings.ShowNetwork ? "N" : "-") + (settings.ShowCpuGpu ? "C" : "-") + (settings.ShowPower ? "P" : "-") + (settings.ShowMemory ? "M" : "-") + (ColumnShown(4) ? "F" : "-") + string.Join("", settings.Disks.ToArray()); }
     // Left/right edges of the columns, relative to the window; hidden ones are -1.
     void ColumnEdges(out int[] left, out int[] right) {
         left = new int[Columns]; right = new int[Columns];
@@ -5971,7 +6140,7 @@ public class Meter : Form {
             right[column] = edge; left[column] = edge - ColumnWidth(column); edge = left[column] - colGapPx;
         }
     }
-    internal bool CellVisible(int cell) { return ColumnShown(cell / 2) && (cell != 7 || settings.Disks.Count > 1); }
+    internal bool CellVisible(int cell) { return ColumnShown(cell / 2) && (cell != 7 || settings.Disks.Count > 1) && cell <= FanCell; }
     internal int HitCell(Point screenPoint) {
         int x = screenPoint.X - Left, y = screenPoint.Y - Top, half = colGapPx / 2;
         int[] left, right;
@@ -5979,6 +6148,7 @@ public class Meter : Form {
         int first = Enumerable.Range(0, Columns).First(column => left[column] >= 0 || column == Columns - 1), at = first;
         for (int column = first; column < Columns; column++) if (left[column] >= 0 && x >= left[column] - half) at = column;
         int cell = at * 2 + (y >= Height / 2 ? 1 : 0);
+        if (cell > FanCell) return FanCell;
         return cell == 7 && !CellVisible(7) ? 6 : cell;   // one disk: the empty row below it belongs to it
     }
     internal int CellCenterX(int cell) {
@@ -6034,9 +6204,24 @@ public class Meter : Form {
         if (!CellVisible(cell)) { if (ContextMenuStrip != null) ContextMenuStrip.Show(this, PointToClient(at)); return; }   // no number is shown at all
         hushed = true; hoverCell = cell; hoverGeneration++; cardShown = false; querying = false;
         card.FadeOut();
+        if (cell == FanCell) { TaskManager.Forget(); (primary ?? this).CloseDataWindow(); PressFan(); return; }
+        CoolerBoost.Forget();
         if (!OpensData(at)) { (primary ?? this).CloseDataWindow(); ShowInTaskManager(cell); return; }
         TaskManager.Forget();
         if (!(primary ?? this).CloseDataWindow()) (primary ?? this).ShowDataWindow();   // a second click closes it again
+    }
+    internal bool? FanRights;   // self-test
+    internal string DrawnFor { get { return lastRenderKey ?? ""; } }   // self-test
+    CoolerBoost.State fanDrawn; int fanVersion = -1;   // what this meter's button shows, and since when
+    bool MaySwitch { get { return FanRights ?? isAdmin; } }
+    void PressFan() {
+        if (!MaySwitch) { AskForNetwork(Say.CoolerAccess(Install.Installed, delegate { OpenPage(Updates.Page + "/releases/latest"); })); return; }
+        int click = 0;
+        click = CoolerBoost.Toggle(delegate(bool on, bool worked) {
+            // Not when it was clicked again meanwhile, and not over something the person opened.
+            try { BeginInvoke(new Action(delegate { Place(); if (!worked && CoolerBoost.IsNewest(click) && ColumnShown(4) && !menuOpen && (primary ?? this).OpenData == null) ShowNotice(Say.CoolerFailed(on), 4); })); } catch (InvalidOperationException) { }   // the meter closed meanwhile
+        }, fanDrawn, fanVersion);
+        Place();
     }
     // The page of Task Manager that belongs to a number, and what it is called there. VRAM is on the graphics card's page.
     internal string PageOf(int cell, out string name) {
@@ -6065,7 +6250,8 @@ public class Meter : Form {
         }
         int cell = -1;
         Point at = Pointer();
-        if (Visible && IsHandleCreated && !menuOpen && !dragging && settings.HoverDetails && Bounds.Contains(at)) cell = HitCell(at);
+        if (Visible && IsHandleCreated && !menuOpen && !dragging && Bounds.Contains(at)) cell = HitCell(at);
+        if (!settings.HoverDetails && cell != FanCell) cell = -1;   // the button always says what it does
         if (cell != hoverCell) {
             hushed = false; hoverCell = cell; hoverSince = now; hoverGeneration++; cardShown = false; querying = false; measured = false; lastQuery = 0;
             card.FadeOut();
@@ -6079,7 +6265,8 @@ public class Meter : Form {
         if (!querying && (lastQuery == 0 || now - lastQuery > Stopwatch.Frequency * 3 / 2)) {
             lastQuery = now;
             if (cell < 2 && cardShown) FreshenToday();
-            if (cell < 2 && !isAdmin) Deliver(cell, null, AdminNote);
+            if (cell == FanCell) { if (MaySwitch) CoolerBoost.Look(1); Deliver(cell, null, ""); }   // its words are chosen when they are shown
+            else if (cell < 2 && !isAdmin) Deliver(cell, null, AdminNote);
             else StartQuery(cell);
         }
         if (!cardShown) {
@@ -6164,6 +6351,7 @@ public class Meter : Form {
         noticeUntil = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * seconds);
         hoverTimer.Start();
     }
+    string FanTitle(CoolerBoost.State state) { return !MaySwitch || state == CoolerBoost.State.Unknown ? CellNames[FanCell] : CardTitle(CellNames[FanCell], state == CoolerBoost.State.On ? "On" : "Off"); }
     internal string TitleFor(int cell) {
         string title;
         switch (cell) {
@@ -6172,6 +6360,7 @@ public class Meter : Form {
             case 2: title = CardTitle(CellNames[cell], hardware.Cpu, CpuTemperatureText()); break;
             case 3: title = CardTitle(CellNames[cell], hardware.Gpu, GpuAdapter.ShortName, GpuTemperatureText()); break;
             case 4: title = hardware.Ram == "—" ? CardTitle(CellNames[cell], "—") : CardTitle(CellNames[cell], hardware.Ram, ProcessUsage.Bytes(hardware.RamUsed) + " of " + ProcessUsage.Bytes(hardware.RamTotal)); break;
+            case FanCell: title = FanTitle(CoolerBoost.Now); break;
             case 6: case 7:
                 DiskUse disk = DiskAt(cell - 6);
                 title = disk.Busy == "—" ? CardTitle(CellNames[cell] + " " + DiskKey(cell - 6), disk.Busy) : CardTitle(CellNames[cell] + " " + DiskKey(cell - 6), disk.Busy + " busy", "reading " + ProcessUsage.DiskSpeed(disk.Read), "writing " + ProcessUsage.DiskSpeed(disk.Written)); break;
@@ -6181,13 +6370,14 @@ public class Meter : Form {
     }
     // The grey line at the bottom of the popup.
     internal string FooterFor(int cell, int listed) {
-        return cell < 2 ? (listed > 0 ? "Apps: all connections · " : "") + TodayText() : cell == 5 ? VramFootnote(GpuAdapter.Main, hardware.Vram) : cell >= 6 && listed > 0 ? "Apps: all disks together, and some network use" : "";
+        return cell < 2 ? (listed > 0 ? "Apps: all connections · " : "") + TodayText() : cell == 5 ? VramFootnote(GpuAdapter.Main, hardware.Vram) : cell >= 6 && cell != FanCell && listed > 0 ? "Apps: all disks together, and some network use" : "";
     }
     void ShowReport(int cell, List<UsageRow> rows, string note) {
         if (!Visible || cell != hoverCell) return;
         string title = TitleFor(cell);
+        if (cell == FanCell) { CoolerBoost.State state = CoolerBoost.Now; title = FanTitle(state); note = Say.CoolerNote(state, MaySwitch, CoolerBoost.Silent); }   // both from one look
         float px = meterFont != null ? meterFont.Size : 12f, scale = px / 12f;
-        card.NoteBright = (rows == null || rows.Count == 0) && note == AdminNote;
+        card.NoteBright = (rows == null || rows.Count == 0) && (note == AdminNote || cell == FanCell);
         card.SetContent(title, rows ?? new List<UsageRow>(), note, FooterFor(cell, rows == null ? 0 : rows.Count), px + scale, DarkText(), scale);
         Rectangle area = Screen.FromRectangle(Bounds).Bounds;
         int x = Left + CellCenterX(cell) - card.Width / 2;
@@ -6210,7 +6400,7 @@ public class Meter : Form {
             meterFont = new Font("Segoe UI Variable Small", systemSize, FontStyle.Regular, GraphicsUnit.Pixel);
         }
         int padding = Math.Max(3, (int)(4 * scale));
-        outerPx = Math.Max(2, padding / 2); innerPx = Math.Max(2, (int)Math.Round(4 * scale)); colGapPx = Math.Max(6, (int)Math.Round(12 * scale));
+        outerPx = Math.Max(2, padding / 2); innerPx = Math.Max(2, (int)Math.Round(4 * scale)); colGapPx = Math.Max(6, (int)Math.Round(12 * scale)); fanWidth = (int)Math.Round(28 * scale);
         string cpuText = hardware.Cpu, gpuText = hardware.Gpu, ramText = hardware.Ram, vramText = hardware.Vram;
         string measureKey = meterFont.Size.ToString("R", CultureInfo.InvariantCulture) + "|" + innerPx + "|" + ColumnKey() + "|" + ShownKey(upText, downText);
         if (measureKey != lastMeasureKey) {
@@ -6294,7 +6484,7 @@ public class Meter : Form {
         // Redraw only when something visible changed (previously every 250 ms).
         RefreshTheme(Stopwatch.GetTimestamp());
         if (trayDirty && primary == null) UpdateTrayIcon();
-        string renderKey = string.Join("|", new[] { nextBounds.ToString(), DarkText().ToString(), ColumnKey(), pointCell.ToString(CultureInfo.InvariantCulture), tourCell.ToString(CultureInfo.InvariantCulture), ShownKey(upText, downText) });
+        string renderKey = string.Join("|", new[] { nextBounds.ToString(), DarkText().ToString(), ColumnKey(), pointCell.ToString(CultureInfo.InvariantCulture), tourCell.ToString(CultureInfo.InvariantCulture), FanKey(), ShownKey(upText, downText) });
         if (!Visible || renderKey != lastRenderKey) lastRenderKey = RenderLayered() ? renderKey : null;
         if (!Visible) Show();
         RaiseMeter();
@@ -6508,8 +6698,43 @@ public class Meter : Form {
         int[] lefts, rights;
         ColumnEdges(out lefts, out rights);
         int left = lefts[cell / 2], right = rights[cell / 2];
+        if (cell == FanCell) { int high = Math.Min(Height, right - left); return new Rectangle(left, (Height - high) / 2, right - left, high); }   // the button itself
         int side = Math.Max(1, Math.Min(colGapPx / 2 - 1, (int)Math.Round(4 * (meterFont != null ? meterFont.Size / 12f : 1f)))), half = Height / 2;
         return Rectangle.FromLTRB(Math.Max(0, left - side), cell % 2 == 0 ? 0 : half, Math.Min(Width, right + side), cell % 2 == 0 ? half : Height);
+    }
+    string FanKey() { return !ColumnShown(4) ? "" : CoolerBoost.Now + (CoolerBoost.Busy ? "+" : "") + (CoolerBoost.Silent ? "?" : "") + (CoolerBoost.Now == CoolerBoost.State.On ? Fluent.Accent(!DarkText()).ToArgb().ToString(CultureInfo.InvariantCulture) : ""); }
+    // The fan button. Off: a fan as grey as the labels; pointed at or being switched: Windows' highlight and full strength;
+    // on: a tile in the accent colour, as a switched-on tile in Windows' own quick settings; no answer: a question mark in place of the blades.
+    static readonly Media.Geometry Blade = Media.Geometry.Parse("M-1.1,-1.2 C-4.2,-2.6 -5,-6 -2.2,-6.9 C1,-7.8 4.4,-6.3 4.9,-3.4 C3.4,-4.3 1.6,-3.4 1.4,-0.8 Z");
+    void DrawFan(Media.DrawingContext drawing, Media.Brush bright, Media.Brush dim) {
+        Rectangle tile = HighlightBounds(FanCell);
+        double round = 4 * (meterFont != null ? meterFont.Size / 12f : 1f), size = tile.Height * 19 / 28.0;
+        fanVersion = CoolerBoost.Version; fanDrawn = CoolerBoost.Now;
+        bool on = fanDrawn == CoolerBoost.State.On, awake = pointCell == FanCell || CoolerBoost.Busy;
+        Wpf.Rect area = new Wpf.Rect(tile.X, tile.Y, tile.Width, tile.Height);
+        Media.Brush ink = awake ? bright : dim;
+        if (on) {
+            Color accent = Fluent.Accent(!DarkText());
+            drawing.DrawRoundedRectangle(Solid((byte)(awake ? 215 : 255), accent.R, accent.G, accent.B), null, area, round, round);
+            ink = BlackOn(accent, !DarkText()) ? Solid(255, 0, 0, 0) : Solid(255, 255, 255, 255);
+        } else if (awake) drawing.DrawRoundedRectangle(DarkText() ? Solid(10, 0, 0, 0) : Solid(15, 255, 255, 255), null, area, round, round);
+        drawing.PushTransform(new Media.TranslateTransform(tile.X + tile.Width / 2.0, tile.Y + tile.Height / 2.0));
+        drawing.PushTransform(new Media.ScaleTransform(size / 20, size / 20));
+        drawing.DrawEllipse(null, new Media.Pen(ink, 1.35), new Wpf.Point(0, 0), 9.2, 9.2);
+        if (CoolerBoost.Silent && !CoolerBoost.Busy) {
+            Media.FormattedText mark = new Media.FormattedText("?", CultureInfo.InvariantCulture, Wpf.FlowDirection.LeftToRight, MeterTypeface, 13, ink, 1.0);
+            drawing.DrawText(mark, new Wpf.Point(-mark.Width / 2, -mark.Height / 2));
+        } else {
+            for (int i = 0; i < 3; i++) { drawing.PushTransform(new Media.RotateTransform(i * 120)); drawing.DrawGeometry(ink, null, Blade); drawing.Pop(); }
+            drawing.DrawEllipse(ink, null, new Wpf.Point(0, 0), 1.7, 1.7);
+        }
+        drawing.Pop(); drawing.Pop();
+    }
+    // Black on the accent colour of a dark taskbar and white on that of a light one, as Windows does, unless the accent is so
+    // dark or so light that an icon would drop under 3:1 (WCAG's relative luminance 0.1 and 0.3).
+    internal static bool BlackOn(Color c, bool dark) {
+        Func<byte, double> line = delegate(byte part) { double v = part / 255.0; return v <= 0.03928 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4); };
+        return 0.2126 * line(c.R) + 0.7152 * line(c.G) + 0.0722 * line(c.B) > (dark ? 0.1 : 0.3);
     }
     void DrawMeter(Media.DrawingContext drawing) {
         Media.Color ink = DarkText() ? Media.Color.FromRgb(20,20,25) : Media.Colors.White;
@@ -6522,7 +6747,8 @@ public class Meter : Form {
         // background remains visually transparent, including between the rows.
         drawing.DrawRectangle(new Media.SolidColorBrush(Media.Color.FromArgb(1,0,0,0)), null, new Wpf.Rect(0,0,Width,Height));
         int lit = pointCell >= 0 ? pointCell : tourCell;   // the pair under the pointer, or the one the tour is talking about
-        if (lit >= 0 && CellVisible(lit)) {
+        if (ColumnShown(4)) DrawFan(drawing, brush, dim);
+        if (lit >= 0 && lit != FanCell && CellVisible(lit)) {
             // White at 6% on a dark taskbar, black at 4% on a light one, corners rounded 4 px: as Windows draws it.
             Rectangle spot = HighlightBounds(lit);
             double round = 4 * (meterFont != null ? meterFont.Size / 12f : 1f);
@@ -6922,7 +7148,7 @@ public static class InstallerArt {
 }
 static class Program {
     // Version history is in PROJECT.md. 1.0.0 = first build, 1.0.1 = taskbar-scan memory leak fix.
-    public const string Version = "1.6.0";
+    public const string Version = "1.7.0";
     public const string Author = "Ali Chehade Farhat";
     // The app's page on GitHub (owner/name). The update check and the links in About use it, and nothing else goes online.
     public const string Repo = "alistotleLB/TaskbarNet";
@@ -6945,6 +7171,7 @@ static class Program {
         catch (Exception) { return ""; }
     }
     public static readonly bool TestQuiet = TestSetting("Quiet") != "0";
+    public static readonly bool TestBuild = true;
     public static void TestLog(string line) {
         try { string file = TestSetting("Log"); if (file.Length > 0) File.AppendAllText(file, DateTime.Now.ToString("HH:mm:ss.fff") + " " + Version + " " + line + "\r\n"); } catch (Exception) { }
     }
@@ -6952,6 +7179,7 @@ static class Program {
     public const string Id = "TaskbarNet";
     public static string TestSetting(string name) { return ""; }
     public static readonly bool TestQuiet = false;
+    public static readonly bool TestBuild = false;
     public static void TestLog(string line) { }
 #endif
     // ---- The safety net's record ----
@@ -7993,7 +8221,7 @@ static class Program {
             if (Meter.MakeTaskOnStart(asked, installed, admin) != (asked && installed && admin)) return 26;
             if (Meter.StartupMode("on", installed, admin) != (installed && admin ? "admin" : "on") || Meter.StartupMode("off", installed, admin) != "off") return 26;
         }
-        foreach (DialogText ask in new[] { installedAsk, portableAsk, Say.StartupNeedsAdmin() }) foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f })
+        foreach (DialogText ask in new[] { installedAsk, portableAsk, Say.StartupNeedsAdmin(), Say.CoolerAccess(false, nothing) }) foreach (bool lightTheme in new[] { false, true }) foreach (float scale in new[] { 1f, 1.5f, 2f })
             using (AppDialog dialog = new AppDialog(ask, lightTheme, scale)) {
                 if (!dialog.LayoutOk() || !dialog.HandleKey(Keys.Escape, null) || dialog.Result != 1) return 26;
                 DialogCheck tick = dialog.rowControls.OfType<DialogCheck>().FirstOrDefault();
@@ -8604,6 +8832,8 @@ static class Program {
             if (sensors != 0) return sensors;
             int pages = PageTest(m);
             if (pages != 0) return pages;
+            int cooler = CoolerTest(m, Path.GetDirectoryName(Path.GetFullPath(args[1])));
+            if (cooler != 0) return cooler;
             // Code 25 again: the tour really running, see-through and off-screen. It marks itself seen, follows its steps
             // with the highlight and the pointer, answers Next, Back, the arrow keys and Escape, and can be skipped.
             TourCard.Quiet = true;
@@ -8786,6 +9016,222 @@ static class Program {
         }
         public override bool Press(IntPtr window, string page, Func<bool> go) { if (time < tabAt + PageAfter) return false; Did += page; return true; }
         public bool Goes(TaskManager.Answer wanted, string did, string page = "page") { return TaskManager.Run(this, page, delegate { return true; }) == wanted && Did == did; }
+    }
+    // Code 39: the Cooler Boost button, with a made-up fan controller. The real one is never touched.
+    static int CoolerTest(Meter m, string pictures) {
+        const CoolerBoost.State unknown = CoolerBoost.State.Unknown, off = CoolerBoost.State.Off, on = CoolerBoost.State.On;
+        if (CoolerBoost.Supported) return 39;   // a self-test never knows the real laptop
+        try { CoolerBoost.Ask("Get_Data", 0x98); return 39; } catch (IOException e) { if (!(e.InnerException is InvalidOperationException)) return 39; }   // nor reaches its fans
+        if (!CoolerBoost.Barred(true, false) || !CoolerBoost.Barred(false, true) || CoolerBoost.Barred(false, false)) return 39;
+        if (!CoolerBoost.Fits("Micro-Star International Co., Ltd.", "MS-15M3") || CoolerBoost.Fits("Micro-Star International Co., Ltd.", "MS-1824") || CoolerBoost.Fits("ASUSTeK COMPUTER INC.", "MS-15M3") || CoolerBoost.Fits(null, null) || CoolerBoost.Fits("Micro-Star", "")) return 39;
+        Func<string, byte[], byte[]> send = CoolerBoost.Send; Func<WaitHandle, bool> patience = CoolerBoost.Wait; Func<long> clock = CoolerBoost.Clock; Action<Exception> noted = CoolerBoost.Note; Func<Point> pointer = Meter.Pointer;
+        Settings s = m.Choices; HardwareUsage h = m.Readings;
+        bool net = s.ShowNetwork, hw = s.ShowCpuGpu, mem = s.ShowMemory, power = s.ShowPower, details = s.HoverDetails, shown = s.ShowCoolerBoost, light = s.Light, auto = s.AutoTheme; List<string> disks = s.Disks; int width = m.Width;
+        byte chip = 0x56; int writes = 0; bool stuck = false, broken = false, strange = false;
+        Action<byte> put = delegate(byte value) { writes++; if (!stuck) chip = value; };
+        Func<byte> get = delegate { return chip; };
+        // A made-up laptop: it knows one address, and notes anything else that is sent.
+        Func<string, byte[], byte[]> laptop = delegate(string method, byte[] bytes) {
+            if (broken) throw new IOException("no answer");
+            if (bytes.Length != 32 || bytes[0] != 0x98 || bytes.Skip(method == "Set_Data" ? 2 : 1).Any(one => one != 0) || (method != "Get_Data" && method != "Set_Data")) { strange = true; return new byte[32]; }
+            byte[] answer = new byte[32]; answer[0] = 1;
+            if (method == "Set_Data") put(bytes[1]); else answer[1] = get();
+            return answer;
+        };
+        Func<Func<bool>, bool> soon = delegate(Func<bool> there) { for (int i = 0; i < 500 && !there(); i++) { Application.DoEvents(); Thread.Sleep(10); } return there(); };
+        HoverCard.Quiet = true; h.Hold(true);
+        try {
+            CoolerBoost.Send = laptop;
+            CoolerBoost.Note = delegate(Exception e) { if (!(e is TimeoutException) && e.Message != "no answer") strange = true; };   // only the made-up failures are expected
+            // One bit is turned over and the other seven stay; nothing is written when it is right already.
+            if (CoolerBoost.Switch(true) != on || chip != 0xD6 || CoolerBoost.Switch(true) != on || writes != 1) return 39;
+            if (CoolerBoost.Switch(false) != off || chip != 0x56 || writes != 2) return 39;
+            stuck = true; if (CoolerBoost.Switch(true) != off) return 39;   // what counts is what it says afterwards
+            stuck = false;
+
+            // An answer that was on its way while somebody clicked must not put the old state back, however late it comes.
+            CoolerBoost.Reset();
+            using (ManualResetEvent asked = new ManualResetEvent(false), hold = new ManualResetEvent(false), done = new ManualResetEvent(false), over = new ManualResetEvent(false)) {
+                CoolerBoost.Looked = delegate(bool used) { if (used) { over.Set(); return; } asked.Set(); hold.WaitOne(10000); };
+                CoolerBoost.Look(0);
+                if (!asked.WaitOne(10000)) return 39;
+                CoolerBoost.Toggle(delegate { done.Set(); }, off, CoolerBoost.Version);
+                if (!done.WaitOne(10000) || CoolerBoost.Now != on) return 39;
+                hold.Set();
+                if (!over.WaitOne(10000) || CoolerBoost.Now != on || chip != 0xD6) return 39;
+                CoolerBoost.Looked = null;
+            }
+            // Nothing known yet: the click turns over what the laptop says, not what the button seemed to show.
+            CoolerBoost.Reset(); int turned = 0;
+            CoolerBoost.Toggle(delegate { turned++; });
+            if (!soon(delegate { return turned == 1; }) || CoolerBoost.Now != off || chip != 0x56) return 39;
+            // A call that hangs: the click ends, a later one that is given up as well is never sent, and afterwards all is well again.
+            using (ManualResetEvent began = new ManualResetEvent(false), hang = new ManualResetEvent(false), over = new ManualResetEvent(false)) {
+                int calls = 0, ended = 0;
+                CoolerBoost.Send = delegate(string method, byte[] bytes) { Interlocked.Increment(ref calls); began.Set(); hang.WaitOne(20000); return laptop(method, bytes); };
+                CoolerBoost.Wait = delegate(WaitHandle back) { return !began.WaitOne(10000) || back.WaitOne(50); };
+                for (int i = 1; i <= 2; i++) { CoolerBoost.Toggle(delegate(bool wish, bool well) { if (!well) ended++; }); if (!soon(delegate { return ended == i && !CoolerBoost.Busy; })) return 39; }
+                if (calls != 1 || CoolerBoost.Now != unknown || !CoolerBoost.Silent) return 39;
+                CoolerBoost.Wait = patience; CoolerBoost.Looked = delegate(bool used) { if (used) over.Set(); }; hang.Set(); CoolerBoost.Look(0);
+                if (!over.WaitOne(10000) || CoolerBoost.Now != off || CoolerBoost.Silent) return 39;
+                CoolerBoost.Looked = null; Thread.Sleep(100);
+                if (calls != 2) return 39;
+            }
+            // A write that takes effect after it was given up: the click made meanwhile waits for it, and has the last word.
+            CoolerBoost.Send = laptop;
+            using (ManualResetEvent began = new ManualResetEvent(false), hang = new ManualResetEvent(false)) {
+                int waits = 0, sent = 0, ended = 0; bool first = true, second = false;
+                put = delegate(byte value) { if (Interlocked.Increment(ref sent) == 1) { began.Set(); hang.WaitOne(20000); } chip = value; };
+                CoolerBoost.Wait = delegate(WaitHandle back) { return Interlocked.Increment(ref waits) == 2 ? !began.WaitOne(10000) || back.WaitOne(50) : back.WaitOne(10000); };
+                CoolerBoost.Toggle(delegate(bool wish, bool well) { first = well; ended++; });
+                if (!soon(delegate { return ended == 1 && !CoolerBoost.Busy; }) || first || CoolerBoost.Now != unknown) return 39;
+                CoolerBoost.Toggle(delegate(bool wish, bool well) { second = well; ended++; });
+                hang.Set();
+                if (!soon(delegate { return ended == 2; }) || !second || CoolerBoost.Now != off || chip != 0x56 || sent != 2) return 39;
+                CoolerBoost.Wait = patience;
+            }
+            // Three quick clicks while the first is still on its way: the last wish wins and is answered once.
+            foreach (int clicks in new[] { 2, 3 }) {
+                CoolerBoost.Reset(); chip = 0x56; CoolerBoost.Look(0); if (!soon(delegate { return CoolerBoost.Now == off; })) return 39;
+                using (ManualResetEvent began = new ManualResetEvent(false), hold = new ManualResetEvent(false)) {
+                    int first = 0, answers = 0; bool wished = false, worked = false;
+                    put = delegate(byte value) { if (Interlocked.Increment(ref first) == 1) { began.Set(); hold.WaitOne(10000); } chip = value; };
+                    Action<bool, bool> told = delegate(bool wish, bool well) { wished = wish; worked = well; Interlocked.Increment(ref answers); };
+                    CoolerBoost.Toggle(told);
+                    if (!began.WaitOne(10000)) return 39;
+                    for (int i = 1; i < clicks; i++) CoolerBoost.Toggle(told);
+                    if (!CoolerBoost.Busy) return 39;
+                    hold.Set();
+                    if (!soon(delegate { return answers > 0; })) return 39;
+                    Thread.Sleep(50);
+                    if (answers != 1 || !worked || wished != (clicks == 3) || CoolerBoost.Now != (clicks == 3 ? on : off) || chip != (clicks == 3 ? 0xD6 : 0x56) || CoolerBoost.Busy) return 39;
+                }
+            }
+            put = delegate(byte value) { writes++; if (!stuck) chip = value; };
+            // A switch or a look that fails leaves "unknown", never an old answer.
+            broken = true; bool failed = false; int heard = 0;
+            CoolerBoost.Toggle(delegate(bool wish, bool well) { failed = !well; heard++; });
+            if (!soon(delegate { return heard > 0; }) || !failed || CoolerBoost.Now != unknown) return 39;
+            broken = false; chip = 0xD6; CoolerBoost.Reset(); CoolerBoost.Look(10);
+            if (!soon(delegate { return CoolerBoost.Now == on; })) return 39;
+            chip = 0x56; CoolerBoost.Look(10); Thread.Sleep(50); if (CoolerBoost.Now != on) return 39;   // not again so soon
+            broken = true; CoolerBoost.Look(0); if (!soon(delegate { return CoolerBoost.Now == unknown; })) return 39;
+            broken = false; CoolerBoost.Reset(); chip = 0x56;
+            if (strange) return 39;
+
+            // The meter. Another laptop sees no button, no line in the menu and no wider meter.
+            s.ShowNetwork = s.ShowCpuGpu = s.ShowMemory = true; s.ShowPower = false; s.Disks = new List<string>(); s.HoverDetails = true; s.ShowCoolerBoost = new Settings().ShowCoolerBoost;
+            Func<ToolStripMenuItem> line = delegate { m.FillMenu(); return m.RightClickMenu.Items.OfType<ToolStripMenuItem>().First(item => item.Text == "Display").DropDownItems.OfType<ToolStripMenuItem>().FirstOrDefault(item => item.Text == Meter.CoolerMenuText); };
+            int without = m.FreshWidth(1f);
+            if (m.CellVisible(8) || line() != null) return 39;
+            CoolerBoost.Pretend = true;
+            if (!m.CellVisible(8) || m.CellVisible(9) || m.FreshWidth(1f) != without + 40 || line() == null || !line().Checked) return 39;
+            line().PerformClick(); if (s.ShowCoolerBoost || m.CellVisible(8) || m.FreshWidth(1f) != without) return 39;
+            m.FillMenu(); m.RightClickMenu.Items.OfType<ToolStripMenuItem>().First(item => item.Text == "Display").DropDownItems.OfType<ToolStripMenuItem>().First(item => item.Text == "Restore display defaults").PerformClick();
+            if (!s.ShowCoolerBoost) return 39;
+            DiskList.Entry[] known = DiskList.Known; bool knownRead = DiskList.Read;
+            try {
+                DiskList.Known = new[] { Lettered("D:") }; DiskList.Read = true; s.ShowNetwork = s.ShowCpuGpu = s.ShowMemory = false; s.Disks = new List<string> { "D:" };
+                if (m.DiskMenu().DropDownItems.OfType<ToolStripMenuItem>().Single(item => item.Checked).Enabled) return 39;
+            } finally { DiskList.Known = known; DiskList.Read = knownRead; s.ShowNetwork = s.ShowCpuGpu = s.ShowMemory = true; s.Disks = new List<string>(); }
+            m.Width = m.FreshWidth(1f);
+            // Both rows of it are the same button, and the number beside it stays a number.
+            Func<int, Point> spot = delegate(int row) { return new Point(m.Left + m.CellCenterX(8), m.Top + m.Height * (row * 2 + 1) / 4); };
+            if (m.HitCell(spot(0)) != 8 || m.HitCell(spot(1)) != 8 || m.HitCell(new Point(m.Left + m.CellCenterX(5), spot(1).Y)) != 5) return 39;
+            Rectangle tile = m.HighlightBounds(8);
+            if (tile.Left < m.HighlightBounds(5).Right || tile.Right > m.Width || tile.Top < 0 || tile.Bottom > m.Height || tile.Width != tile.Height) return 39;
+            // Changed by another program: the meter notices by itself, and draws it.
+            m.FanRights = true; CoolerBoost.Reset(); chip = 0xD6;
+            if (!soon(delegate { return CoolerBoost.Now == on && m.DrawnFor.Contains("|On"); })) return 39;
+            long later = 0; CoolerBoost.Clock = delegate { return clock() + Interlocked.Read(ref later); };
+            chip = 0x56; Interlocked.Exchange(ref later, Stopwatch.Frequency * 11);   // eleven seconds on, with a state that is known
+            if (!soon(delegate { return CoolerBoost.Now == off && m.DrawnFor.Contains("|Off|"); })) return 39;
+            // Turned on elsewhere, looked at, but not drawn yet: a click on the button that still looks off means on.
+            chip = 0xD6; CoolerBoost.Look(0); for (int i = 0; i < 500 && CoolerBoost.Now != on; i++) Thread.Sleep(10);
+            if (!m.DrawnFor.Contains("|Off|")) return 39;
+            m.Clicked(spot(0)); if (!soon(delegate { return !CoolerBoost.Busy; }) || CoolerBoost.Now != on || chip != 0xD6) return 39;
+            m.Clicked(spot(0)); if (!soon(delegate { return !CoolerBoost.Busy; }) || CoolerBoost.Now != off || chip != 0x56) return 39;
+            // A click turns it on, the next one off. No menu, no window, no Task Manager.
+            m.FanRights = true;
+            int managers = 0; Func<TaskManagerSteps> steps = TaskManager.NewSteps; TaskManager.NewSteps = delegate { managers++; return new MadeUpTaskManager(); };
+            try {
+                Meter.Pointer = delegate { return spot(0); };
+                foreach (CoolerBoost.State wantedNow in new[] { on, off, on }) {
+                    m.Clicked(spot(wantedNow == off ? 1 : 0));
+                    if (!soon(delegate { return CoolerBoost.Now == wantedNow && !CoolerBoost.Busy; }) || chip != (wantedNow == on ? 0xD6 : 0x56)) return 39;
+                    for (int i = 0; i < 12; i++) { Thread.Sleep(60); m.HoverTick(); }
+                    if (m.Card.Open || m.Noticing || m.RightClickMenu.Visible || m.OpenData != null || managers != 0) return 39;
+                }
+                // Refused: a note says so.
+                stuck = true; m.Clicked(spot(0));
+                if (!soon(delegate { return m.Noticing; }) || m.Card.Title != Say.CoolerFailed(false) || CoolerBoost.Now != on) return 39;
+                m.EndNotice(); m.HoverTick();
+                // Refused, but clicked again before that was told: nothing is said about the older click.
+                int told = CoolerBoost.Answered; m.Clicked(spot(0)); for (int i = 0; i < 500 && CoolerBoost.Answered == told; i++) Thread.Sleep(10);
+                stuck = false; m.Clicked(spot(0)); Application.DoEvents();
+                if (m.Noticing || !soon(delegate { return CoolerBoost.Answered == told + 2; }) || CoolerBoost.Now != off) return 39;
+                Application.DoEvents(); if (m.Noticing) return 39;
+                // Nor over Task Manager, when a number was clicked meanwhile.
+                stuck = true; m.Clicked(spot(0)); for (int i = 0; i < 500 && CoolerBoost.Answered == told + 2; i++) Thread.Sleep(10);
+                int opened = managers; m.Clicked(new Point(m.Left + m.CellCenterX(2), m.Top + m.Height / 4)); Application.DoEvents(); stuck = false;
+                if (managers != opened + 1 || m.Noticing && m.Card.Title == Say.CoolerFailed(true)) return 39;
+                TaskManager.Forget(); m.EndNotice(); Thread.Sleep(100); Application.DoEvents(); m.EndNotice();
+                m.Clicked(spot(0)); if (!soon(delegate { return !CoolerBoost.Busy && CoolerBoost.Now == on; })) return 39;
+                // Without administrator rights it asks for them and touches nothing.
+                int before = writes; List<string> asked = new List<string>();
+                m.FanRights = false; AppDialog.Answer = delegate(DialogText text) { asked.Add(text.Heading); return 1; };
+                m.Clicked(spot(0));
+                if (asked.Count != 1 || asked[0] != Say.CoolerAccess(true, null).Heading || writes != before || CoolerBoost.Busy) return 39;
+                if (m.TitleFor(8) != "Cooler Boost") return 39;
+            } finally { TaskManager.NewSteps = steps; AppDialog.Answer = null; m.FanRights = true; }
+            // Pointed at, it says what it is and what a click does, also with the popups for numbers switched off.
+            s.HoverDetails = false;
+            Meter.Pointer = delegate { return new Point(m.Left - 50, m.Top - 50); }; m.HoverTick();
+            Meter.Pointer = delegate { return spot(1); };
+            if (!soon(delegate { m.HoverTick(); return m.Card.Open; }) || m.Card.Shown != Say.CoolerNote(on, true, false) || m.Card.Title != "Cooler Boost" + " · On" || m.TitleFor(8) != "Cooler Boost · On" || m.FooterFor(8, 0) != "") return 39;
+            using (Bitmap card = new Bitmap(m.Card.Width, m.Card.Height)) { m.Card.DrawToBitmap(card, new Rectangle(Point.Empty, card.Size)); card.Save(Path.Combine(pictures, "fan-popup.png")); }
+            Meter.Pointer = delegate { return new Point(m.Left + m.CellCenterX(2), m.Top + m.Height / 4); };
+            for (int i = 0; i < 15; i++) { m.HoverTick(); Thread.Sleep(60); }
+            if (m.Card.Open) return 39;
+            // What is drawn: each state looks different, and only inside the button.
+            if (!Meter.BlackOn(Color.FromArgb(96, 205, 255), true) || Meter.BlackOn(Color.FromArgb(0, 120, 212), false) || !Meter.BlackOn(Color.FromArgb(255, 185, 0), false) || Meter.BlackOn(Color.FromArgb(40, 40, 60), true)) return 39;
+            s.AutoTheme = false; Thread.Sleep(300);
+            foreach (bool dark in new[] { true, false }) foreach (float scale in new[] { 1f, 1.5f, 2f }) {
+                s.Light = !dark; m.Size = new Size(m.FreshWidth(scale), (int)(34 * scale)); tile = m.HighlightBounds(8);
+                List<Bitmap> looks = new List<Bitmap>();
+                try {
+                    foreach (int look in new[] { 0, 1, 2, 3 }) {   // off, pointed at, on, no answer
+                        chip = (byte)(look == 2 ? 0xD6 : 0x56); broken = look == 3; CoolerBoost.Reset(); CoolerBoost.Look(0);
+                        for (int i = 0; i < 500 && CoolerBoost.Now == unknown && !CoolerBoost.Silent; i++) Thread.Sleep(10);   // no events here: a new network figure would change the picture too
+                        if (CoolerBoost.Silent != (look == 3)) return 39;
+                        m.PointAt(look == 1 ? 8 : -1); m.Size = new Size(m.FreshWidth(scale), (int)(34 * scale));
+                        looks.Add(m.RenderBitmap());
+                    }
+                    broken = false;
+                    for (int one = 0; one < 4; one++) for (int other = one + 1; other < 4; other++) {
+                        int inside = 0;
+                        for (int y = 0; y < looks[one].Height; y++) for (int x = 0; x < looks[one].Width; x++) {
+                            if (looks[one].GetPixel(x, y) == looks[other].GetPixel(x, y)) continue;
+                            if (!tile.Contains(x, y)) return 39;
+                            inside++;
+                        }
+                        if (inside < tile.Width * tile.Height / 20) return 39;
+                    }
+                    if (scale != 1.5f) using (Bitmap sheet = new Bitmap(looks[0].Width + 20, looks[0].Height * 4 + 50)) using (Graphics g = Graphics.FromImage(sheet)) {
+                        g.Clear(dark ? Color.FromArgb(28, 28, 28) : Color.FromArgb(230, 233, 238));
+                        for (int i = 0; i < 4; i++) g.DrawImageUnscaled(looks[i], 10, 10 + i * (looks[i].Height + 10));
+                        sheet.Save(Path.Combine(pictures, "fan-" + (dark ? "dark" : "light") + "-" + (int)scale + "x.png"));
+                    }
+                } finally { foreach (Bitmap look in looks) look.Dispose(); }
+            }
+            return strange ? 39 : 0;
+        } catch (IOException) { return 39;   // the made-up laptop refused what it was sent
+        } finally {
+            CoolerBoost.Pretend = null; CoolerBoost.Looked = null; CoolerBoost.Send = send; CoolerBoost.Wait = patience; CoolerBoost.Clock = clock; CoolerBoost.Note = noted; CoolerBoost.Reset(); m.FanRights = null;
+            Meter.Pointer = pointer; HoverCard.Quiet = false; m.PointAt(-1);
+            s.ShowNetwork = net; s.ShowCpuGpu = hw; s.ShowMemory = mem; s.ShowPower = power; s.Disks = disks; s.HoverDetails = details; s.ShowCoolerBoost = shown; s.Light = light; s.AutoTheme = auto;
+            m.FreshWidth(1f); m.Width = width; m.AskFor(); m.HoverTick(); m.FillMenu(); h.Hold(false);
+        }
     }
     // Code 38: a click on a number opens its page in Task Manager. The real one is never touched.
     static int PageTest(Meter m) {
@@ -9108,6 +9554,46 @@ static class Program {
             note("folder windows " + folders());
             File.WriteAllLines(args[1], lines.ToArray());
             return back ? 0 : 1;
+        }
+        // Test builds only. Turns the real Cooler Boost over for a few seconds and back, and writes what the laptop answered and how
+        // fast the fans ran: --cooler-boost <file.txt>. Needs administrator rights. Never without the word of the person at the PC.
+        if (args.Length >= 2 && args[0] == "--cooler-boost") {
+            List<string> lines = new List<string>();
+            Stopwatch clock = Stopwatch.StartNew();
+            Action<string> note = delegate(string line) { lines.Add(clock.ElapsedMilliseconds + " ms  " + line); File.WriteAllLines(args[1], lines.ToArray()); };
+            note("administrator: " + Meter.IsAdmin() + ", this laptop: " + CoolerBoost.Supported);
+            if (!Meter.IsAdmin() || !CoolerBoost.Supported) return 2;
+            CoolerBoost.AllowInTest = true;
+            Func<string> fans = delegate {
+                try { byte[] got = CoolerBoost.Ask("Get_Fan", 0); return string.Join(" and ", Enumerable.Range(0, 2).Select(i => got[1 + i * 2] * 256 + got[2 + i * 2]).Select(raw => raw == 0 ? "0" : (480000 / raw).ToString(CultureInfo.InvariantCulture)).ToArray()) + " turns a minute"; }
+                catch (Exception e) { return "not readable (" + e.Message + ")"; }
+            };
+            bool right = false; byte before = 0; bool known = false;
+            Func<byte> chip = delegate { return CoolerBoost.Ask("Get_Data", 0x98)[1]; };
+            try {
+                try { note("controller: " + new string(CoolerBoost.Ask("Get_EC").Skip(2).Select(b => (char)b).Where(c => c >= ' ' && c <= '~').ToArray())); } catch (Exception e) { note("controller: " + e.Message); }
+                before = chip(); known = true;
+                bool wasOn = (before & 0x80) != 0;
+                note("before: 0x" + before.ToString("X2") + ", fans " + fans());
+                long start = clock.ElapsedMilliseconds;
+                for (int i = 0; i < 20; i++) chip();
+                note("one look takes " + ((clock.ElapsedMilliseconds - start) / 20.0).ToString("0.0", CultureInfo.InvariantCulture) + " ms");
+                CoolerBoost.State turned = CoolerBoost.Switch(!wasOn);
+                note("switched: " + turned + ", 0x" + chip().ToString("X2"));
+                for (int i = 0; i < 4; i++) { Thread.Sleep(2000); note("fans " + fans() + ", 0x" + chip().ToString("X2")); }
+                CoolerBoost.State back = CoolerBoost.Switch(wasOn);
+                byte after = chip();
+                note("switched back: " + back + ", 0x" + after.ToString("X2"));
+                right = turned == (wasOn ? CoolerBoost.State.Off : CoolerBoost.State.On) && back == (wasOn ? CoolerBoost.State.On : CoolerBoost.State.Off) && after == before;
+                for (int i = 0; i < 3; i++) { Thread.Sleep(2000); note("fans " + fans() + ", 0x" + chip().ToString("X2")); }
+            } catch (Exception e) { right = false; note("failed: " + e.Message); }
+            finally {
+                CoolerBoost.State was = (before & 0x80) != 0 ? CoolerBoost.State.On : CoolerBoost.State.Off, last = CoolerBoost.State.Unknown;
+                for (int i = 0; known && i < 3 && last != was; i++) try { last = CoolerBoost.Switch(was == CoolerBoost.State.On); } catch (Exception e) { note("putting back: " + e.Message); }
+                if (known && last != was) { note("NOT PUT BACK"); right = false; }
+            }
+            note("right: " + right);
+            return right ? 0 : 1;
         }
         // Test builds only. Opens the real Task Manager below every other window, goes to the page of every number through the app's
         // own code and writes what it then showed: --task-manager <file.txt>. Closes it again. Not while one is open already: that is somebody's.

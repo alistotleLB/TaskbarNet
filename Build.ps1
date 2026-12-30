@@ -38,7 +38,7 @@ if (Test-Path -LiteralPath $exe) {
 }
 
 function Compile {
-    $arguments = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Xml.dll', '/r:System.Core.dll',
+    $arguments = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Xml.dll', '/r:System.Core.dll', '/r:System.Management.dll',
         ('/r:' + (Join-Path $framework 'WPF/PresentationFramework.dll')), ('/r:' + (Join-Path $framework 'WPF/PresentationCore.dll')),
         ('/r:' + (Join-Path $framework 'WPF/WindowsBase.dll')),
         # Windows' own record of data used per app (Windows.Networking) and the names of Store apps (Windows.Management).

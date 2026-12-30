@@ -2,6 +2,10 @@
 
 Only what you would notice. The newest version is first.
 
+## 1.7.0 (30 December 2026)
+
+- Cooler Boost button: on the MSI Vector 16 HX AI, click the fan on the meter to run the fans at full speed, and click it again to stop. It lights up while Cooler Boost is on. Hide it under Display.
+
 ## 1.6.0 (27 December 2026)
 
 - Straight to Task Manager: click CPU, GPU, RAM, VRAM or a disk, and Task Manager opens on that page. If Windows doesn't let TaskbarNet choose the page, it tells you which one to pick.

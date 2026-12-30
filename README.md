@@ -84,6 +84,7 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
 - **Check the heat.** Point at GPU to see the card's name and, on NVIDIA cards, how hot it is. Point at CPU to see how hot the processor is, if your PC reports it.
 - **Watch your disks.** Right-click the meter, choose **Display**, then **Show disk activity**, and tick one or two disks. The meter shows how busy each one is. Point at it to see how fast it reads and writes.
 - **See how much power your PC's main parts use.** Choose **Display**, then **Show power use**. The watts appear behind CPU and GPU.
+- **Cool an MSI laptop with one click.** On the MSI Vector 16 HX AI, a fan sits at the end of the meter. Click it to turn on Cooler Boost, which runs the fans at full speed. Click it again to stop. See [the picture below](#cooler-boost-on-an-msi-laptop).
 - **Works with any graphics card.** VRAM (graphics memory) shows on NVIDIA, Intel and AMD. AMD is experimental: it has not been tried on a real AMD card yet, and the popup says so.
 - **Fits your taskbar.** The text turns light or dark to match your taskbar, and the meter shows on every screen's taskbar if you have more than one.
 - **Show only what you want.** Turn each group of numbers on or off, and pick how often the numbers update (every 0.5, 1 or 2 seconds).
@@ -95,6 +96,18 @@ Can't find it? Look for the small TaskbarNet icon by the clock (it may be under 
   <img src="docs/images/data.png" width="520" alt="The window Data used by apps: a level meter with one column per day and a numbered scale in GB, downloads above the line and uploads below it. Under it, today: 6.8 GB down, 2.1 GB up. Downloaded most: Google Chrome 3.9 GB, Steam 1.6 GB, OneDrive 640 MB. Uploaded most: OneDrive 1.4 GB, Google Chrome 310 MB, Zoom 180 MB">
   <br><sub>Your week at a glance. Click a day to see which apps used the data.</sub>
 </p>
+
+### Cooler Boost on an MSI laptop
+
+<p align="center">
+  <img src="docs/images/cooler-boost.png" width="480" alt="The meter twice. Above, the fan at the right end is grey: Cooler Boost is off. Below, the fan is lit in a coloured tile, and a popup says: Cooler Boost, On. The fans run at full speed. Click to turn it off">
+  <br><sub>Above: off. Below: on, with the popup you get when you point at the fan.</sub>
+</p>
+
+- The fan lights up while Cooler Boost is on, also when you turned it on in MSI Center.
+- It needs administrator rights. If TaskbarNet doesn't have them yet, a click on the fan offers to restart it with them.
+- **It only appears on the MSI Vector 16 HX AI (A2XW) for now,** because that is the only laptop it has been tried on. On every other PC there is no fan button.
+- Don't want it? Right-click the meter, choose **Display**, and untick **Show the Cooler Boost button**.
 
 ### Screenshots
 
@@ -158,12 +171,17 @@ Windows only tells administrators which app is using the network at this moment.
 **My laptop has Intel graphics and VRAM shows a very low number. Is that wrong?**
 No. Built-in graphics borrow memory from the PC instead of having their own, and Windows lets them borrow a lot, so the share in use is usually small. The popup marks it "shared".
 
+**I have another MSI laptop. Why is there no fan button?**
+Laptop models can control their fans in different ways, and a wrong command could do harm. So the button only appears on a model it has been tried on. If you would like yours added, [tell me which model you have](https://github.com/alistotleLB/TaskbarNet/issues).
+
 **How do I remove it?**
 If you used the installer: open Windows **Settings**, then **Apps**, then **Installed apps**, find TaskbarNet and choose **Uninstall**. If you run a copy without an installer: right-click the meter, set **Start with Windows** to **Off**, choose **Exit**, then delete its folder.
 
 ## Known limits
 
 - GPU temperature and GPU watts show on NVIDIA cards only.
+- If you close TaskbarNet while Cooler Boost is on, the fans keep running at full speed. Turn it off first, or use MSI Center.
+- MSI Center's own screen may not follow at once when you use the fan button.
 - Not every PC reports the processor's temperature or watts to Windows. Then the temperature is left out and the watts show a dash. On some PCs the only heat sensor sits near the processor, not in it, so take the temperature as a good guide. The temperature appears about half a minute after TaskbarNet starts.
 - The disk popup lists the apps that read and write the most on all disks together, and it can include some network use. Windows doesn't say which disk an app is using.
 - AMD graphics memory is experimental until someone has tried it on an AMD card. If you have one, [tell me how it goes](https://github.com/alistotleLB/TaskbarNet/issues).
